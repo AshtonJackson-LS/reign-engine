@@ -1196,10 +1196,11 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
             if let Some(bench) = bench {
                 let settings = Settings::read(root);
                 let size = bench.size.unwrap_or((settings.window.width, settings.window.height));
-                let measured = match run_bench(db, &world.scene, settings.background, size, bench.frames) {
-                    Ok(m) => m,
-                    Err(e) => return fail(format!("--bench: {e}")),
-                };
+                let measured =
+                    match run_bench(db, &world.scene, settings.background, size, bench.frames) {
+                        Ok(m) => m,
+                        Err(e) => return fail(format!("--bench: {e}")),
+                    };
                 if let Json::Map(fields) = &mut report {
                     fields.insert(4, ("bench", measured));
                 }

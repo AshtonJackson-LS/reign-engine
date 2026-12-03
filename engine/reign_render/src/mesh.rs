@@ -3040,7 +3040,12 @@ impl MeshPass {
             normal: [
                 [x[0], x[1], x[2], camera as f32],
                 // 2: casts, but only into shadow maps.
-                [y[0], y[1], y[2], flag(flags.cast_shadows) * if flags.shadow_only { 2.0 } else { 1.0 }],
+                [
+                    y[0],
+                    y[1],
+                    y[2],
+                    flag(flags.cast_shadows) * if flags.shadow_only { 2.0 } else { 1.0 },
+                ],
                 [z[0], z[1], z[2], flag(flags.receive_shadows)],
             ],
             color: tint.to_linear(),
@@ -3493,8 +3498,8 @@ impl MeshPass {
                 (d.start, d.end, indices.start, indices.end - indices.start)
             })
             .collect();
-        let camera = (self.cameras.len() == 1)
-            .then(|| (Mat4 { cols: self.cameras[0].view_projection }, 0));
+        let camera =
+            (self.cameras.len() == 1).then(|| (Mat4 { cols: self.cameras[0].view_projection }, 0));
         let mut runs: Vec<u32> = opaque.iter().map(|d| d.run).collect();
         runs.dedup();
         runs.sort_unstable();
@@ -3565,9 +3570,7 @@ impl MeshPass {
     /// Whether this run is drawn in two phases, with occlusion culling.
     fn occlusion_run(&self, draws: &[MeshDraw]) -> bool {
         let run = draws.iter().find(|d| d.start < d.end).map(|d| d.run);
-        self.gpu
-            .as_ref()
-            .is_some_and(|g| g.active && run.is_some() && g.hiz_run == run)
+        self.gpu.as_ref().is_some_and(|g| g.active && run.is_some() && g.hiz_run == run)
     }
 
     /// Occlusion culling's phase two for a run phase one has drawn: builds
@@ -3640,26 +3643,24 @@ impl MeshPass {
             } else {
                 self.spot_shadows.get(cascade - MAX_CASCADES).copied()
             };
-            let all_on_gpu = self
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.active && g.shadow_slot(cascade).is_some());
+            let all_on_gpu =
+                self.gpu.as_ref().is_some_and(|g| g.active && g.shadow_slot(cascade).is_some());
             let min_radius = self.min_caster_radius(cascade);
             let casts: Vec<bool> = if all_on_gpu {
                 Vec::new()
             } else {
                 self.instances
-                .iter()
-                .zip(&self.spheres)
-                .map(|(instance, s)| {
-                    instance.normal[1][3] != 0.0
-                        && s[3] >= min_radius
-                        && (s[3].is_infinite()
-                            || view.is_none_or(|vp| {
-                                sphere_in_view_far(&vp, Vec3::new(s[0], s[1], s[2]), s[3])
-                            }))
-                })
-                .collect()
+                    .iter()
+                    .zip(&self.spheres)
+                    .map(|(instance, s)| {
+                        instance.normal[1][3] != 0.0
+                            && s[3] >= min_radius
+                            && (s[3].is_infinite()
+                                || view.is_none_or(|vp| {
+                                    sphere_in_view_far(&vp, Vec3::new(s[0], s[1], s[2]), s[3])
+                                }))
+                    })
+                    .collect()
             };
             let gpu = self
                 .gpu

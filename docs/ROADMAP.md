@@ -341,9 +341,9 @@ in the renderer first, then into scenes and the editor.
   tile under the pointer: Windows doesn't report the pointer during an
   OS drag.
 - [ ] Linux under Wayland: winit doesn't deliver file drops yet.
-- [ ] `peers_agree_over_a_lossy_jittery_link` fails now and then on macOS
-  CI: it compares ticks a peer has confirmed but not yet simulated. Fix
-  stashed as `net-test-fix`.
+- [x] `peers_agree_over_a_lossy_jittery_link` failed now and then on macOS
+  CI: it compared ticks a peer had confirmed but not yet simulated. It now
+  compares only ticks both peers have confirmed and saved.
 
 - [ ] The README's hub section only describes macOS
   (`scripts/bundle-macos.sh`, `~/Library/...`); Windows and Linux need the

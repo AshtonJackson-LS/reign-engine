@@ -281,8 +281,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_micros(1_000_000 / TICK_HZ as u64));
         }
+        // A peer can have confirmed a tick's inputs before it has simulated
+        // that tick, so compare only ticks both have confirmed and saved.
         let confirmed = peers.iter().map(|p| p.0.confirmed_frame()).min().unwrap();
-        for frame in 0..=confirmed {
+        let saved = peers.iter().map(|p| p.2.keys().max().copied().unwrap_or(-1)).min().unwrap();
+        let last = confirmed.min(saved);
+        for frame in 0..=last {
             assert_eq!(peers[0].2.get(&frame), peers[1].2.get(&frame), "tick {frame} differs");
         }
         assert!(peers.iter().any(|p| p.3 > 0), "late inputs should have rolled back");

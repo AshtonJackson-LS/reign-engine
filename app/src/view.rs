@@ -501,7 +501,12 @@ impl Sprites {
                             let lparts = (0..r.submesh_count(lm))
                                 .map(|sub| (sub, self.part_material(r, db, &own_m, &lown, sub)))
                                 .collect();
-                            levels.push(LodPick { min_share, mesh: lm, parts: lparts, waiting: None });
+                            levels.push(LodPick {
+                                min_share,
+                                mesh: lm,
+                                parts: lparts,
+                                waiting: None,
+                            });
                             continue;
                         }
                         let (lm, waiting) = self.lod_mesh(r, db, &m, mesh, level);
@@ -548,9 +553,9 @@ impl Sprites {
         match (chosen, own.get(submesh).copied().flatten()) {
             (Some(h), _) => self.material_of(r, db, h),
             (None, _) if !m.material.is_none() => self.material_of(r, db, m.material),
-            (None, Some(index)) => self
-                .model_material(r, db, m.mesh, index)
-                .unwrap_or_else(|| r.default_material()),
+            (None, Some(index)) => {
+                self.model_material(r, db, m.mesh, index).unwrap_or_else(|| r.default_material())
+            }
             (None, None) => r.default_material(),
         }
     }
@@ -1662,7 +1667,15 @@ impl Sprites {
                         None => (e.mesh, &e.parts),
                     };
                     for &(submesh, material) in parts {
-                        r.draw_submesh_skinned(mesh, submesh, material, &e.model, e.tint, flags, &[]);
+                        r.draw_submesh_skinned(
+                            mesh,
+                            submesh,
+                            material,
+                            &e.model,
+                            e.tint,
+                            flags,
+                            &[],
+                        );
                     }
                     continue;
                 }

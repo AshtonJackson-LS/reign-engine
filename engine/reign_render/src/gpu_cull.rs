@@ -77,11 +77,18 @@ fn planes(vp: &Mat4) -> [[f32; 4]; 6] {
     let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
     let add =
         |a: [f32; 4], b: [f32; 4], k: f32| std::array::from_fn::<f32, 4, _>(|i| a[i] + b[i] * k);
-    [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), r2, add(r3, r2, -1.0)]
-        .map(|p| {
-            let len = Vec3::new(p[0], p[1], p[2]).length();
-            if len > 0.0 { p.map(|v| v / len) } else { [0.0, 0.0, 0.0, 1.0] }
-        })
+    [
+        add(r3, r0, 1.0),
+        add(r3, r0, -1.0),
+        add(r3, r1, 1.0),
+        add(r3, r1, -1.0),
+        r2,
+        add(r3, r2, -1.0),
+    ]
+    .map(|p| {
+        let len = Vec3::new(p[0], p[1], p[2]).length();
+        if len > 0.0 { p.map(|v| v / len) } else { [0.0, 0.0, 0.0, 1.0] }
+    })
 }
 
 /// The hierarchical depth buffer.
@@ -154,7 +161,11 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+    multisampled: bool,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -180,7 +191,12 @@ fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
@@ -250,7 +266,9 @@ impl GpuCull {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<GpuView>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<GpuView>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -259,11 +277,17 @@ impl GpuCull {
         });
         let seed_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz seed layout"),
-            entries: &[texture_entry(0, wgpu::TextureSampleType::Depth, false), storage_texture_entry(1)],
+            entries: &[
+                texture_entry(0, wgpu::TextureSampleType::Depth, false),
+                storage_texture_entry(1),
+            ],
         });
         let seed_ms_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz seed layout (multisampled)"),
-            entries: &[texture_entry(0, wgpu::TextureSampleType::Depth, true), storage_texture_entry(1)],
+            entries: &[
+                texture_entry(0, wgpu::TextureSampleType::Depth, true),
+                storage_texture_entry(1),
+            ],
         });
         let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz reduce layout"),
@@ -406,12 +430,15 @@ impl GpuCull {
             self.draw_capacity = (draws.len() * MAX_VIEWS).next_power_of_two();
             let c = self.draw_capacity as u64;
             self.starts = buffer(device, "cull starts", c * 4, U::STORAGE);
-            self.args = buffer(device, "cull args", c * ARGS_SIZE, U::STORAGE | U::INDIRECT | U::COPY_SRC);
+            self.args =
+                buffer(device, "cull args", c * ARGS_SIZE, U::STORAGE | U::INDIRECT | U::COPY_SRC);
             self.group = None;
         }
         if dst_size > self.dst_capacity {
-            self.dst_capacity = dst_size.next_power_of_two().min(device.limits().max_storage_buffer_binding_size);
-            self.dst = buffer(device, "culled instances", self.dst_capacity, U::STORAGE | U::VERTEX);
+            self.dst_capacity =
+                dst_size.next_power_of_two().min(device.limits().max_storage_buffer_binding_size);
+            self.dst =
+                buffer(device, "culled instances", self.dst_capacity, U::STORAGE | U::VERTEX);
             self.group = None;
         }
         // Each instance's draw, and each draw's arguments in every view.
@@ -493,7 +520,8 @@ impl GpuCull {
                 _pad: [0.0; 4],
             };
             let at = slot * VIEW_STRIDE as usize;
-            bytes[at..at + std::mem::size_of::<GpuView>()].copy_from_slice(bytemuck::bytes_of(&gpu));
+            bytes[at..at + std::mem::size_of::<GpuView>()]
+                .copy_from_slice(bytemuck::bytes_of(&gpu));
         }
         queue.write_buffer(&self.views, 0, &bytes);
         self.views_used = views as u32;
@@ -592,7 +620,10 @@ impl GpuCull {
             label: Some("hiz seed"),
             layout: if multisampled { &self.seed_ms_layout } else { &self.seed_layout },
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&hiz.mips[0]),
@@ -604,7 +635,11 @@ impl GpuCull {
                 label: Some("hiz"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(if multisampled { &self.seed_ms_pipeline } else { &self.seed_pipeline });
+            pass.set_pipeline(if multisampled {
+                &self.seed_ms_pipeline
+            } else {
+                &self.seed_pipeline
+            });
             pass.set_bind_group(0, &seed, &[]);
             pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
             pass.set_pipeline(&self.reduce_pipeline);
@@ -684,7 +719,6 @@ impl GpuCull {
             .collect();
         Hiz { _texture: texture, all, mips, size, reduce_groups }
     }
-
 }
 
 fn hiz_mips(size: (u32, u32)) -> u32 {

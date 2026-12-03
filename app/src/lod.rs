@@ -45,8 +45,8 @@ impl Default for LodBuilder {
         for i in 0..workers {
             let inbox = Arc::clone(&inbox);
             let outbox = outbox.clone();
-            let spawned = std::thread::Builder::new().name(format!("reign-lod-{i}")).spawn(
-                move || {
+            let spawned =
+                std::thread::Builder::new().name(format!("reign-lod-{i}")).spawn(move || {
                     loop {
                         let job = { inbox.lock().ok().and_then(|rx| rx.recv().ok()) };
                         let Some(job) = job else { return };
@@ -54,14 +54,16 @@ impl Default for LodBuilder {
                         let low = job.data.simplified(ratio);
                         // Barely simpler: not worth its own mesh (or batch).
                         let worth = low.indices.len() * 10 < job.data.indices.len() * 9;
-                        let built =
-                            Built { key: job.key, version: job.version, mesh: worth.then_some(low) };
+                        let built = Built {
+                            key: job.key,
+                            version: job.version,
+                            mesh: worth.then_some(low),
+                        };
                         if outbox.send(built).is_err() {
                             return;
                         }
                     }
-                },
-            );
+                });
             if let Err(e) = spawned {
                 log::warn!("couldn't start a level-of-detail worker: {e}");
             }

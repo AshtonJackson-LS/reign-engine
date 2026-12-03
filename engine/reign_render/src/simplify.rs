@@ -477,10 +477,8 @@ fn check(
     // Link condition: u and v share no neighbours beyond the faces
     // between them, or the surface would pinch.
     let neighbours = |p: u32| {
-        let mut n: Vec<u32> = live(p)
-            .flat_map(|t| tris[t as usize].map(pos))
-            .filter(|&q| q != p)
-            .collect();
+        let mut n: Vec<u32> =
+            live(p).flat_map(|t| tris[t as usize].map(pos)).filter(|&q| q != p).collect();
         n.sort_unstable();
         n.dedup();
         n
