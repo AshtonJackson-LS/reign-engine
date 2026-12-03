@@ -8,7 +8,7 @@ use std::fmt;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Fx, FxVec2};
+use crate::{Fx, FxVec2, FxVec3};
 
 impl Serialize for Fx {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -63,5 +63,30 @@ impl<'de> Deserialize<'de> for FxVec2 {
         }
         let Raw { x, y } = Raw::deserialize(d)?;
         Ok(FxVec2 { x, y })
+    }
+}
+
+impl Serialize for FxVec3 {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut v = s.serialize_struct("FxVec3", 3)?;
+        v.serialize_field("x", &self.x)?;
+        v.serialize_field("y", &self.y)?;
+        v.serialize_field("z", &self.z)?;
+        v.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FxVec3 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "FxVec3", deny_unknown_fields)]
+        struct Raw {
+            x: Fx,
+            y: Fx,
+            z: Fx,
+        }
+        let Raw { x, y, z } = Raw::deserialize(d)?;
+        Ok(FxVec3 { x, y, z })
     }
 }

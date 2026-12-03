@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Rect, Sense, Stroke, Vec2};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use reign_app::winit::application::ApplicationHandler;
-use reign_app::winit::event::{ElementState, WindowEvent};
+use reign_app::winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use reign_app::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use reign_app::winit::keyboard::{KeyCode, PhysicalKey};
 use reign_app::winit::window::{Fullscreen, Icon, Window, WindowId};
@@ -66,6 +66,7 @@ enum Tab {
     Animation,
     Particles,
     Lighting,
+    Material,
 }
 
 impl Tab {
@@ -73,7 +74,12 @@ impl Tab {
     fn is_tool(self) -> bool {
         matches!(
             self,
-            Tab::Tilemap | Tab::Sprites | Tab::Animation | Tab::Particles | Tab::Lighting
+            Tab::Tilemap
+                | Tab::Sprites
+                | Tab::Animation
+                | Tab::Particles
+                | Tab::Lighting
+                | Tab::Material
         )
     }
 }
@@ -87,6 +93,16 @@ struct Panels {
     view_map: Option<ViewMap>,
     scene_camera: Option<SceneView>,
     drawn_scene: Option<SceneView>,
+    /// The Scene view's 3D mode: the mouse moves its orbit camera, and 3D
+    /// is drawn through it. Kept through Reset view.
+    scene_3d: bool,
+    /// Which handles the 3D mode shows on the selection.
+    tool_3d: crate::Tool3D,
+    /// Whether the move and rotate handles follow the world's axes or the
+    /// selection's own.
+    handle_space: crate::HandleSpace,
+    /// A 3D handle being dragged.
+    handle_drag: Option<crate::handles3d::HandleDrag>,
     /// What the edit this frame was, for its undo step.
     edit_label: Option<String>,
     /// The app's Create menu items, read each frame.
@@ -133,6 +149,7 @@ struct Panels {
     slicer: Slicer,
     anim: AnimEditor,
     particles: ParticleEditor,
+    material: crate::material_editor::MaterialEditor,
     lighting: LightingEditor,
     /// The Inspector shows the selected asset rather than the object.
     inspect_asset: bool,
@@ -182,6 +199,11 @@ struct Session<A: EditorApp> {
     game_texture: Option<(egui::TextureId, (u32, u32))>,
     /// The texture is sampled smoothly: it's being shrunk to fill.
     game_texture_smooth: bool,
+    /// The Material tab's preview: a renderer of its own on the same GPU
+    /// and its frame's texture in egui. `None` until first wanted, and for
+    /// good once the app says it can't draw one.
+    material_preview: Option<(Renderer, egui::TextureId)>,
+    material_preview_unsupported: bool,
     /// The fullscreen state last given to the window, and when.
     fullscreen_applied: bool,
     fullscreen_applied_at: Instant,
@@ -262,6 +284,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             Tab::Animation,
             Tab::Particles,
             Tab::Lighting,
+            Tab::Material,
         ]);
         let surface = dock.main_surface_mut();
         let [game, _] = surface.split_left(NodeIndex::root(), 0.18, vec![Tab::Hierarchy]);
@@ -284,6 +307,8 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             egui_wgpu,
             game_texture: None,
             game_texture_smooth: false,
+            material_preview: None,
+            material_preview_unsupported: false,
             fullscreen_applied: false,
             fullscreen_applied_at: Instant::now(),
             dock,
@@ -293,6 +318,10 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 view_map: None,
                 scene_camera: None,
                 drawn_scene: None,
+                scene_3d: false,
+                tool_3d: crate::Tool3D::Move,
+                handle_space: crate::HandleSpace::Global,
+                handle_drag: None,
                 edit_label: None,
                 create_items: Vec::new(),
                 create: None,
@@ -318,6 +347,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 slicer: Slicer::default(),
                 anim: AnimEditor::default(),
                 particles: ParticleEditor::default(),
+                material: crate::material_editor::MaterialEditor::default(),
                 lighting: LightingEditor::default(),
                 inspect_asset: false,
                 tool_hover: None,
@@ -369,11 +399,29 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         }
     }
 
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        let Some(s) = self.session.as_mut() else { return };
+        // Mouse look belongs to the game only while it plays and has the
+        // Game view's focus (a click there gives it).
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && s.play.mode() == PlayMode::Playing
+            && s.panels.game_focused
+        {
+            let view = s.panels.game_rect_px(s.egui.pixels_per_point());
+            let mut ctx = Ctx::hosted(&s.window, &mut s.renderer, &s.pads, event_loop, view);
+            s.app.mouse_motion(&mut ctx, dx, dy);
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(s) = &self.session else { return };
         if self.config.app.exit_after.is_some_and(|limit| s.started.elapsed() >= limit) {
             event_loop.exit();
             return;
+        }
+        // A game can lock the cursor only while it plays with the focus.
+        if s.play.mode() != PlayMode::Playing || !s.panels.game_focused {
+            reign_app::set_cursor_locked(&s.window, false);
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         s.window.request_redraw();
@@ -517,7 +565,11 @@ impl<A: EditorApp> Session<A> {
                 && let Some(camera) = camera
                 && self.app.draw_scene(
                     &mut self.renderer,
-                    SceneView { selected: self.panels.selected, ..camera },
+                    SceneView {
+                        selected: self.panels.selected,
+                        three_d: self.panels.scene_3d,
+                        ..camera
+                    },
                 )
             {
                 self.panels.drawn_scene = Some(camera);
@@ -663,6 +715,7 @@ impl<A: EditorApp> Session<A> {
         self.apply_create();
         self.after_panels(selected_before);
         self.prefab_requests();
+        self.draw_material_preview();
         let quit = requests.quit;
         self.track_edits(base, base_hash, requests);
         self.answer_switch();
@@ -712,6 +765,35 @@ impl<A: EditorApp> Session<A> {
         });
         for id in textures.free.drain() {
             self.egui_wgpu.free_texture(&id);
+        }
+    }
+
+    /// Draws the Material tab's preview with the game's renderer when the
+    /// tab asks (it was shown and something changed), into a frame of its
+    /// own that the tab shows next frame.
+    fn draw_material_preview(&mut self) {
+        if self.material_preview_unsupported {
+            return;
+        }
+        let Some(db) = self.app.assets() else { return };
+        let Some((material, setup)) = self.panels.material.gpu_request(db) else { return };
+        if self.material_preview.is_none() {
+            // 16:9 like every frame the renderer draws, at twice the view.
+            let renderer = self.renderer.sibling((VIEW_WIDTH * 2, VIEW_HEIGHT * 2));
+            let Some(offscreen) = renderer.offscreen() else { return };
+            let id = self.egui_wgpu.register_native_texture(
+                self.renderer.device(),
+                &offscreen.raw_view,
+                wgpu::FilterMode::Linear,
+            );
+            self.material_preview = Some((renderer, id));
+        }
+        let Some((renderer, id)) = &mut self.material_preview else { return };
+        if self.app.draw_material_preview(renderer, &material, &setup) {
+            self.panels.material.gpu_preview = Some(*id);
+        } else {
+            self.material_preview_unsupported = true;
+            self.panels.material.gpu_preview = None;
         }
     }
 
@@ -873,6 +955,7 @@ impl<A: EditorApp> Session<A> {
             self.panels.anim.reloaded(db, change.guid);
             self.panels.particles.reloaded(db, change.guid);
             self.panels.lighting.reloaded(db, change.guid);
+            self.panels.material.reloaded(db, change.guid);
         }
     }
 
@@ -889,7 +972,8 @@ impl<A: EditorApp> Session<A> {
             }
             None => {
                 let (x, y) = self.app.view_origin().unwrap_or((0.0, 0.0));
-                (x + VIEW_WIDTH as f32 / 2.0, y + VIEW_HEIGHT as f32 / 2.0)
+                let zoom = self.app.view_zoom();
+                (x + VIEW_WIDTH as f32 / 2.0 / zoom, y + VIEW_HEIGHT as f32 / 2.0 / zoom)
             }
         };
         let at = (at.0.round() as i32, at.1.round() as i32);
@@ -958,6 +1042,10 @@ impl<A: EditorApp> Session<A> {
             Open::Lighting(guid) => {
                 panels.lighting.open(db, guid);
                 Tab::Lighting
+            }
+            Open::Material(guid) => {
+                panels.material.open(db, guid);
+                Tab::Material
             }
             Open::Prefab(guid) => {
                 self.enter_prefab_mode(guid);
@@ -1124,7 +1212,54 @@ impl<A: EditorApp> Session<A> {
             return;
         }
         let folder = self.panels.project.folder.clone();
-        let imported = assets_ui::import(db, &folder, &paths);
+        let mut imported = assets_ui::import(db, &folder, &paths);
+        // A model's textures come along when they sit where it says (as
+        // Unity users drop a model from its export folder): an FBX file's
+        // `<name>.fbm` folder, and the image files it names by a path
+        // relative to it (into the same place under the panel's folder) or
+        // by an absolute path (next to it, where the importer looks too).
+        // Ones already in the project are left alone.
+        let root = db.root().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let at = |relative: &str| match (folder.as_str(), relative) {
+            ("", r) | (r, "") => r.to_owned(),
+            (f, r) => format!("{f}/{r}"),
+        };
+        let mut extra: Vec<(String, PathBuf)> = Vec::new();
+        for model in &paths {
+            let fbx = model.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
+            let (true, Some(beside), Some(stem)) = (fbx, model.parent(), model.file_stem()) else {
+                continue;
+            };
+            let fbm = format!("{}.fbm", stem.to_string_lossy());
+            extra.push((String::new(), beside.join(&fbm)));
+            let bytes = std::fs::read(model).unwrap_or_default();
+            for written in reign_assets::fbx_texture_files(&bytes) {
+                let absolute = written.starts_with('/') || written.as_bytes().get(1) == Some(&b':');
+                let parts: Vec<&str> =
+                    written.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+                let Some((name, dirs)) = parts.split_last() else { continue };
+                if absolute {
+                    extra.push((String::new(), PathBuf::from(&written)));
+                } else if !dirs.contains(&"..") {
+                    extra.push((dirs.join("/"), beside.join(parts.join("/"))));
+                }
+                // A texture moved next to the model, whatever the path says.
+                extra.push((String::new(), beside.join(name)));
+            }
+        }
+        for (sub, source) in extra {
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let into = at(&sub);
+            let target = root.join(at(format!("{sub}/{name}").trim_start_matches('/')));
+            if !source.exists() || target.exists() || paths.iter().any(|p| source.starts_with(p)) {
+                continue;
+            }
+            let more = assets_ui::import(db, &into, std::slice::from_ref(&source));
+            imported.files += more.files;
+            imported.errors.extend(more.errors);
+        }
         for error in &imported.errors {
             log::warn!("import: {error}");
         }
@@ -1507,6 +1642,8 @@ fn shortcuts<A: EditorApp>(
             (Tab::Animation, _, true) => panels.anim.redo(),
             (Tab::Particles, true, _) => panels.particles.undo(),
             (Tab::Particles, _, true) => panels.particles.redo(),
+            (Tab::Material, true, _) => panels.material.undo(),
+            (Tab::Material, _, true) => panels.material.redo(),
             (Tab::Lighting, true, _) => panels.lighting.undo(),
             (Tab::Lighting, _, true) => panels.lighting.redo(),
             _ => false,
@@ -1763,6 +1900,7 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
             Tab::Animation => self.panels.anim.editing().is_some_and(|(_, d)| d),
             Tab::Particles => self.panels.particles.editing().is_some_and(|(_, d)| d),
             Tab::Lighting => self.panels.lighting.editing().is_some_and(|(_, d)| d),
+            Tab::Material => self.panels.material.editing().is_some_and(|(_, d)| d),
             _ => false,
         };
         if *tab == Tab::Game && self.play.mode() != PlayMode::Playing {
@@ -1782,9 +1920,12 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
             Tab::Game | Tab::Console | Tab::Project => [false, false],
-            Tab::Tilemap | Tab::Sprites | Tab::Animation | Tab::Particles | Tab::Lighting => {
-                [false, false]
-            }
+            Tab::Tilemap
+            | Tab::Sprites
+            | Tab::Animation
+            | Tab::Particles
+            | Tab::Lighting
+            | Tab::Material => [false, false],
             _ => [false, true],
         }
     }
@@ -1882,7 +2023,8 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
             | Tab::Sprites
             | Tab::Animation
             | Tab::Particles
-            | Tab::Lighting => {
+            | Tab::Lighting
+            | Tab::Material => {
                 let Some(db) = self.assets else {
                     ui.weak("This app has no asset database.");
                     return;
@@ -1902,6 +2044,7 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
                     Tab::Sprites => panels.slicer.ui(ui, db, &mut panels.project.thumbs),
                     Tab::Particles => panels.particles.ui(ui, db, &mut panels.project.thumbs),
                     Tab::Lighting => panels.lighting.ui(ui, db),
+                    Tab::Material => panels.material.ui(ui, db),
                     _ => panels.anim.ui(ui, db, &mut panels.project.thumbs),
                 }
                 if tab.is_tool() && ui.ui_contains_pointer() {
@@ -1921,27 +2064,74 @@ impl<A: EditorApp> Viewer<'_, A> {
         if !playing && self.panels.drawn_scene.is_some() {
             let mut focus = false;
             ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.panels.scene_3d, false, "2D")
+                    .on_hover_text("The mouse pans and zooms the 2D view");
+                ui.selectable_value(&mut self.panels.scene_3d, true, "3D")
+                    .on_hover_text("The mouse orbits an editor camera round the 3D objects");
                 focus = ui
                     .add_enabled(self.panels.selected.is_some(), egui::Button::new("Focus (F)"))
                     .clicked();
                 if ui.button("Reset view").clicked() {
                     self.panels.scene_camera = None;
                 }
-                if let Some(camera) = self.panels.scene_camera {
+                if let Some(camera) = self.panels.scene_camera
+                    && !self.panels.scene_3d
+                {
                     ui.label(format!("{:.0}%", camera.zoom * 100.0));
                 }
                 self.app.scene_view_ui(ui);
-                ui.weak("Middle-drag / Space-drag: pan · Scroll: zoom · Drag object: move");
+                if self.panels.scene_3d {
+                    ui.separator();
+                    let tool = &mut self.panels.tool_3d;
+                    ui.selectable_value(tool, crate::Tool3D::Move, "Move (W)");
+                    ui.selectable_value(tool, crate::Tool3D::Rotate, "Rotate (E)");
+                    ui.selectable_value(tool, crate::Tool3D::Scale, "Scale (R)");
+                    let space = self.panels.handle_space;
+                    if ui
+                        .button(space.label())
+                        .on_hover_text(
+                            "Move and rotate along the world's axes (Global) or the \
+                             object's own (Local). Scale is always local. (X)",
+                        )
+                        .clicked()
+                    {
+                        self.panels.handle_space = space.toggled();
+                    }
+                    ui.weak(
+                        "Right-drag / Alt-drag: orbit · Middle-drag / Space-drag: pan · \
+                         Scroll: zoom · Click: select · Ctrl/Cmd-drag a handle: snap",
+                    );
+                } else {
+                    ui.weak("Middle-drag / Space-drag: pan · Scroll: zoom · Drag object: move");
+                }
             });
-            focus |= (self.panels.game_focused || ui.ui_contains_pointer())
-                && !ui.ctx().egui_wants_keyboard_input()
-                && ui.input(|i| i.key_pressed(egui::Key::F));
+            let keys = (self.panels.game_focused || ui.ui_contains_pointer())
+                && !ui.ctx().egui_wants_keyboard_input();
+            focus |= keys && ui.input(|i| i.key_pressed(egui::Key::F));
+            if keys && self.panels.scene_3d {
+                if ui.input(|i| i.key_pressed(egui::Key::W)) {
+                    self.panels.tool_3d = crate::Tool3D::Move;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::E)) {
+                    self.panels.tool_3d = crate::Tool3D::Rotate;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                    self.panels.tool_3d = crate::Tool3D::Scale;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::X)) {
+                    self.panels.handle_space = self.panels.handle_space.toggled();
+                }
+            }
             if focus
                 && let (Some(camera), Some(scene), Some(id)) =
                     (&mut self.panels.scene_camera, self.app.scene(), self.panels.selected)
                 && scene.contains(id)
             {
-                camera.focus(gizmo::world_box(scene, id));
+                if !self.panels.scene_3d {
+                    camera.focus(gizmo::world_box(scene, id));
+                } else if let Some((centre, radius)) = self.app.object_3d(id) {
+                    camera.orbit.focus(centre, radius);
+                }
             }
         }
         let space = ui.available_rect_before_wrap();
@@ -1981,19 +2171,117 @@ impl<A: EditorApp> Viewer<'_, A> {
         let map = self.app.view_origin().map(|origin| ViewMap {
             image: rect,
             origin,
-            zoom: self.panels.drawn_scene.map_or(1.0, |v| v.zoom),
+            zoom: self.panels.drawn_scene.map_or_else(|| self.app.view_zoom(), |v| v.zoom),
         });
         let space_held = ui.input(|i| i.key_down(egui::Key::Space));
-        let panning = !playing
-            && self.panels.drawn_scene.is_some()
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        let three_d = self.panels.scene_3d;
+        let scene_tools = !playing && self.panels.drawn_scene.is_some();
+        let panning = scene_tools
             && (response.dragged_by(egui::PointerButton::Middle)
                 || (space_held && response.dragged_by(egui::PointerButton::Primary)));
-        if !playing
-            && self.panels.drawn_scene.is_some()
-            && let Some(camera) = &mut self.panels.scene_camera
+        let orbiting = scene_tools
+            && three_d
+            && (response.dragged_by(egui::PointerButton::Secondary)
+                || (alt_held && response.dragged_by(egui::PointerButton::Primary)));
+        let mut picked = false;
+        // The selection's 3D handles, which win over picking and 2D moves.
+        let tool = self.panels.tool_3d;
+        // Scale is always along the object's own axes; move and rotate
+        // follow the Global / Local switch.
+        let local =
+            tool == crate::Tool3D::Scale || self.panels.handle_space == crate::HandleSpace::Local;
+        let handles = match (three_d && scene_tools, self.panels.selected, self.panels.scene_camera)
         {
-            if panning {
-                camera.pan(ui.input(|i| i.pointer.delta()), rect);
+            (true, Some(id), Some(camera)) => self.app.object_3d(id).map(|(centre, _)| {
+                let axes = local
+                    .then(|| self.app.axes_3d(id))
+                    .flatten()
+                    .unwrap_or(crate::handles3d::WORLD_AXES);
+                (id, crate::handles3d::Handles::new(&camera.orbit, centre, axes, rect))
+            }),
+            _ => None,
+        };
+        let pointer = response.hover_pos().or(response.interact_pointer_pos());
+        let snapping = ui.input(|i| i.modifiers.command);
+        let hot = match (&handles, self.panels.handle_drag) {
+            (_, Some(drag)) => Some(drag.axis),
+            (Some((_, h)), None) if !alt_held && !space_held => {
+                pointer.and_then(|p| h.hit(tool, p))
+            }
+            _ => None,
+        };
+        let mut handling = false;
+        if let Some((id, h)) = &handles {
+            let id = *id;
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && let (Some(axis), Some(p)) = (hot, response.interact_pointer_pos())
+            {
+                let world_axis = h.axis(axis);
+                self.panels.handle_drag = Some(crate::handles3d::HandleDrag {
+                    object: id,
+                    tool,
+                    axis,
+                    world_axis,
+                    start: p,
+                    last_angle: h.angle(p),
+                    turned: 0.0,
+                });
+                match tool {
+                    crate::Tool3D::Move => self.app.move_3d(id, true, [0.0; 3]),
+                    crate::Tool3D::Rotate => self.app.rotate_3d(id, true, world_axis, 0.0),
+                    crate::Tool3D::Scale => self.app.scale_3d(id, true, [1.0; 3]),
+                };
+            }
+            if let Some(mut drag) = self.panels.handle_drag
+                && drag.object == id
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                handling = true;
+                let a = drag.world_axis;
+                let changed = match drag.tool {
+                    crate::Tool3D::Move => {
+                        let units = h.moved_along(drag.axis, p - drag.start);
+                        let units = crate::handles3d::move_units(units, snapping);
+                        self.app.move_3d(id, false, a.map(|v| v * units))
+                    }
+                    crate::Tool3D::Rotate => {
+                        let angle = h.angle(p);
+                        drag.turned += crate::handles3d::angle_step(drag.last_angle, angle);
+                        drag.last_angle = angle;
+                        self.panels.handle_drag = Some(drag);
+                        let radians = drag.turned * h.turn_sign(drag.axis);
+                        let radians = crate::handles3d::turn_radians(radians, snapping);
+                        self.app.rotate_3d(id, false, a, radians)
+                    }
+                    crate::Tool3D::Scale => {
+                        let factor = h.scale_factor(drag.axis, p - drag.start);
+                        let factors = crate::handles3d::scale_factors(drag.axis, factor, snapping);
+                        self.app.scale_3d(id, false, factors)
+                    }
+                };
+                if changed {
+                    self.panels.edit_label = Some(match drag.tool {
+                        crate::Tool3D::Move => "Move".into(),
+                        crate::Tool3D::Rotate => "Rotate".into(),
+                        crate::Tool3D::Scale => "Scale".into(),
+                    });
+                }
+            }
+            h.draw(ui.painter(), tool, hot);
+        }
+        if self.panels.handle_drag.is_some() && !response.dragged() {
+            self.panels.handle_drag = None;
+        }
+        handling |= hot.is_some();
+        if scene_tools && let Some(camera) = &mut self.panels.scene_camera {
+            let delta = ui.input(|i| i.pointer.delta());
+            if panning || orbiting {
+                match (three_d, orbiting) {
+                    (true, true) => camera.orbit.orbit(delta),
+                    (true, false) => camera.orbit.pan(delta, rect),
+                    _ => camera.pan(delta, rect),
+                }
                 self.panels.drag = None;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
@@ -2002,7 +2290,39 @@ impl<A: EditorApp> Viewer<'_, A> {
                 if scroll != 0.0
                     && let Some(p) = response.hover_pos()
                 {
-                    camera.zoom_at((scroll * 0.003).exp(), (p - rect.min) / rect.size());
+                    let factor = (scroll * 0.003).exp();
+                    if three_d {
+                        camera.orbit.dolly(factor);
+                    } else {
+                        camera.zoom_at(factor, (p - rect.min) / rect.size());
+                    }
+                }
+            }
+            // A click on a 3D object selects it, over anything 2D there.
+            if three_d
+                && !alt_held
+                && !space_held
+                && !handling
+                && response.clicked()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let uv = (p - rect.min) / rect.size();
+                let at = (uv.x * VIEW_WIDTH as f32, uv.y * VIEW_HEIGHT as f32);
+                let (origin, dir) = camera.orbit.ray(at);
+                let hit = match self.app.pick_3d(origin, dir) {
+                    // The app picks by the meshes themselves.
+                    Some(hit) => hit,
+                    None => self.app.scene().and_then(|scene| {
+                        let spheres: Vec<_> = scene
+                            .ids()
+                            .filter_map(|id| self.app.object_3d(id).map(|(c, r)| (id, c, r)))
+                            .collect();
+                        camera.orbit.pick(at, spheres)
+                    }),
+                };
+                if let Some(id) = hit {
+                    self.panels.selected = Some(id);
+                    picked = true;
                 }
             }
         }
@@ -2037,7 +2357,14 @@ impl<A: EditorApp> Viewer<'_, A> {
             );
         }
         let (Some(map), Some(scene)) = (map, self.app.scene_mut()) else { return };
-        if !playing && !panning && !space_held {
+        if !playing
+            && !panning
+            && !orbiting
+            && !picked
+            && !handling
+            && !space_held
+            && !(three_d && alt_held)
+        {
             let snap = ui.input(|i| i.modifiers.command);
             let moved = gizmo::interact(
                 &response,

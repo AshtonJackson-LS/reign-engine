@@ -10,11 +10,11 @@ use reign::assets::{AssetDb, AssetKind, Guid, Handle, Prefabs};
 use reign::behaviour::{
     Behaviour, BehaviourState, Behaviours, Flow, Game, Schedule, Stage, System,
 };
-use reign::core::{Button, FxVec2, InputBuffer, InputFrame, Rng};
+use reign::core::{Button, Fx, FxVec2, FxVec3, InputBuffer, InputFrame, Rng};
 use reign::scene::{Component, ComponentRegistry, ObjectId, Scene};
 
 use crate::components::{Animator, AudioSource, ParticleSystem, Text, TrailRenderer};
-use crate::{components, physics};
+use crate::{components, physics, script3d};
 
 /// Fixed ticks per second: divide a per-second speed by this for one tick.
 pub const TICKS_PER_SECOND: i32 = reign::core::TICK_HZ as i32;
@@ -111,6 +111,17 @@ impl Message {
         }
     }
 
+    /// What a [`CharacterController3D`](crate::CharacterController3D)
+    /// bumped into, if this is its "ControllerColliderHit".
+    pub fn controller_collider_hit(&self) -> Option<ObjectId> {
+        match self {
+            Message::Custom { name, value } if name == "ControllerColliderHit" => {
+                Some(crate::physics3d::character3d::decode(*value))
+            }
+            _ => None,
+        }
+    }
+
     pub fn trigger_exit(&self) -> Option<ObjectId> {
         match self {
             Message::TriggerExit(other) => Some(*other),
@@ -123,10 +134,22 @@ impl Message {
 /// back by the simulation, so replaying a tick only replays the noise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Play a sound once. `volume` is a percentage.
+    /// Play a sound once. `volume` is a percentage; `pan` runs from -100
+    /// (left) to 100 (right).
     Sound {
         clip: Guid,
         volume: u8,
+        pan: i8,
+    },
+    /// Play a sound once at a point in 3D, heard from the scene's
+    /// [`AudioListener3D`](crate::audio3d::AudioListener3D) as it is when
+    /// it plays. `volume` and `pitch` are percentages.
+    Sound3D {
+        clip: Guid,
+        volume: u8,
+        pitch: u16,
+        at: FxVec3,
+        spatial: crate::audio3d::Spatial3D,
     },
     /// Switch the music to this, looping.
     Music {
@@ -134,6 +157,27 @@ pub enum Event {
         volume: u8,
     },
     StopMusic,
+    /// The player's volume settings, in percent: everything, the music,
+    /// and sound effects. The mixer keeps them; the game doesn't.
+    Volumes {
+        master: u8,
+        music: u8,
+        effects: u8,
+    },
+}
+
+/// Where `at` is across the view, as a [`Event::Sound`] pan: -100 at the
+/// view's left edge, 100 at its right, 0 in the middle (held at the edges
+/// beyond them). Whole numbers, so the same everywhere.
+pub fn pan_at(scene: &Scene, at: FxVec2) -> i8 {
+    use reign::render::VIEW_WIDTH;
+    let centre = scene
+        .iter::<crate::components::Camera>()
+        .min_by_key(|(id, camera)| (std::cmp::Reverse(camera.priority), *id))
+        .map_or(Fx::from_px(VIEW_WIDTH as i32 / 2), |(id, _)| scene.world_position(id).x);
+    let half = i64::from(Fx::from_px(VIEW_WIDTH as i32 / 2).raw());
+    let off = i64::from(at.x.raw()) - i64::from(centre.raw());
+    (off * 100 / half).clamp(-100, 100) as i8
 }
 
 /// Everything the simulation is: the scene, player input and the random
@@ -156,6 +200,12 @@ pub struct World {
     /// How many scenes have been entered: drawing notices a new scene by
     /// it, and starts its particle effects afresh.
     entered: u32,
+    /// Objects `ctx.keep_across_scenes` marked: copied into each scene
+    /// entered, with everything under them.
+    kept: Vec<ObjectId>,
+    /// Whether a script asked for the cursor hidden and held, for mouse
+    /// look. Hosts apply it; it's here so a replay asks the same.
+    cursor_locked: bool,
 }
 
 /// The prefabs `ctx.spawn` stamps, parsed once and shared by every copy of
@@ -193,6 +243,8 @@ impl World {
             next_scene: None,
             prefabs: PrefabCache::default(),
             entered: 0,
+            kept: Vec::new(),
+            cursor_locked: false,
         }
     }
 
@@ -206,12 +258,57 @@ impl World {
 
     /// Replaces the scene, as `ctx.load_scene` does once its scene is
     /// loaded: Behaviours start again, nothing is touching yet. Input, the
-    /// tick count and the random numbers carry on.
+    /// tick count and the random numbers carry on, and so do the objects
+    /// [`World::keep`] marked: they're copied in at the top level, with new
+    /// ids (ids between them follow; ids of objects left behind don't),
+    /// and their Behaviours don't `start` again.
     pub fn enter(&mut self, scene: Scene) {
-        self.scene = scene;
-        self.behaviours = BehaviourState::default();
+        let old = std::mem::replace(&mut self.scene, scene);
+        let mut pairs = Vec::new();
+        let mut kept = Vec::new();
+        for &id in &self.kept {
+            // Under another kept object it comes along with that one.
+            let mut above = old.parent(id);
+            let mut covered = false;
+            while let Some(p) = above {
+                covered |= self.kept.contains(&p);
+                above = old.parent(p);
+            }
+            if !old.contains(id) || covered {
+                continue;
+            }
+            let copied = self.scene.copy_tree_from(&old, id, None);
+            kept.push(copied[0].1);
+            pairs.extend(copied);
+        }
+        let lookup = |id: ObjectId| pairs.iter().find(|(o, _)| *o == id).map_or(id, |(_, n)| *n);
+        for &(_, copy) in &pairs {
+            for name in self.scene.component_names(copy) {
+                if let Some(c) = self.scene.component_mut(copy, name) {
+                    reign::scene::path::remap_objects(c, &mut |o| lookup(o));
+                }
+            }
+        }
+        kept.sort();
+        self.kept = kept;
+        self.behaviours = self.behaviours.carried(&pairs);
         self.contacts.clear();
         self.entered = self.entered.wrapping_add(1);
+    }
+
+    /// Marks `id` (and everything under it) to be carried into every scene
+    /// entered from now on, like Unity's `DontDestroyOnLoad`.
+    pub fn keep(&mut self, id: ObjectId) {
+        if self.scene.contains(id)
+            && let Err(at) = self.kept.binary_search(&id)
+        {
+            self.kept.insert(at, id);
+        }
+    }
+
+    /// Whether [`World::keep`] marked `id`.
+    pub fn is_kept(&self, id: ObjectId) -> bool {
+        self.kept.binary_search(&id).is_ok()
     }
 
     /// How many scenes [`World::enter`] has entered.
@@ -226,7 +323,26 @@ impl World {
 
     /// What `id` is touching right now: solid contacts and trigger overlaps.
     pub fn touching(&self, id: ObjectId) -> Vec<ObjectId> {
-        self.contacts.iter().filter_map(|c| c.other(id)).collect()
+        let mut objects: Vec<_> = self.contacts.iter().filter_map(|c| c.other(id)).collect();
+        objects.sort();
+        objects.dedup();
+        objects
+    }
+
+    /// Whether `a` is touching `b` right now (a solid contact or a trigger
+    /// overlap), without making a list.
+    pub fn is_touching(&self, a: ObjectId, b: ObjectId) -> bool {
+        self.contacts.iter().any(|c| c.other(a) == Some(b))
+    }
+
+    /// Whether `id` is touching anything right now, without making a list.
+    pub fn touches_anything(&self, id: ObjectId) -> bool {
+        self.contacts.iter().any(|c| c.other(id).is_some())
+    }
+
+    /// Whether a script locked the cursor with `ctx.lock_cursor`.
+    pub fn cursor_locked(&self) -> bool {
+        self.cursor_locked
     }
 
     /// One fixed tick: input, then the schedule. Returns the sounds it
@@ -303,9 +419,35 @@ pub fn schedule() -> Schedule<World> {
         .then(Stage::Systems("trails"))
         .then(Stage::Messages)
         .then(Stage::Commands)
+        .system(System::new("navigation", "physics", -2, navigation_system))
+        .system(System::new("ocean", "physics", -1, ocean_system))
         .system(System::new("physics", "physics", 0, physics_system))
+        .system(System::new("characters", "physics", 1, character_system))
         .system(System::new("animation", "animation", 0, animation_system))
+        .system(System::new("animation 3D", "animation", 1, animation3d_system))
+        .system(System::new("day night", "animation", 2, crate::daynight::system))
         .system(System::new("trails", "trails", 0, trail_system))
+        .system(System::new("decals", "trails", 1, crate::decal::system))
+}
+
+/// Moves every [`crate::NavAgent3D`] along its path, before physics, and
+/// tells agents that arrive (`DestinationReached`) or have no way
+/// (`PathFailed`). Nothing in a scene without agents.
+fn navigation_system(ctx: &mut Ctx) -> Flow {
+    for (id, name) in crate::navmesh::tick(ctx.game.scene_mut()) {
+        ctx.send(id, Message::new(name));
+    }
+    Flow::Continue
+}
+
+/// Runs every [`crate::Ocean3D`]'s waves on a tick and floats every
+/// [`crate::Buoyancy3D`] on them, before physics moves anything. Nothing
+/// in a scene without an ocean.
+fn ocean_system(ctx: &mut Ctx) -> Flow {
+    if ctx.game.scene.iter::<crate::Ocean3D>().next().is_some() {
+        crate::ocean::tick(ctx.game.scene_mut());
+    }
+    Flow::Continue
 }
 
 /// Adds each [`TrailRenderer`]'s object's position to its trail, after
@@ -363,6 +505,43 @@ fn warn_once(message: String) {
 
 /// Advances every playing [`Animator`], and tells its object about the
 /// frame events it reaches and the end of a clip that doesn't loop.
+/// Runs every playing [`crate::Animator3D`]'s clock on by its speed. The
+/// pose is worked out from the clock when the model is drawn.
+/// Runs each [`Animator3D`](crate::scene3d::Animator3D) on by a tick
+/// (clocks, crossfades, its controller's transitions), and sends
+/// `AnimationFinished` when a clip that doesn't loop reaches its end.
+fn animation3d_system(ctx: &mut Ctx) -> Flow {
+    use crate::scene3d::{Animator3D, MeshRenderer};
+    let ids: Vec<ObjectId> = ctx.game.scene.iter::<Animator3D>().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(mut animator) = ctx.game.scene.get::<Animator3D>(id).cloned() else { continue };
+        let db = ctx.assets();
+        let mesh = ctx
+            .game
+            .scene
+            .get::<MeshRenderer>(id)
+            .map(|m| m.mesh)
+            .filter(|m| !m.is_none())
+            .and_then(|m| db?.load(m).ok());
+        let controller =
+            Some(animator.controller).filter(|c| !c.is_none()).and_then(|c| db?.load(c).ok());
+        let length = |clip: &str| crate::animation3d::clip_length(mesh.as_deref()?, clip);
+        let ticked = crate::animation3d::advance(&mut animator, controller.as_deref(), length);
+        if let Some(a) = ctx.game.scene.get_mut::<Animator3D>(id)
+            && *a != animator
+        {
+            *a = animator;
+        }
+        for event in ticked.events {
+            ctx.send(id, Message::with(event, 0));
+        }
+        if ticked.finished {
+            ctx.send(id, Message::new("AnimationFinished"));
+        }
+    }
+    Flow::Continue
+}
+
 fn animation_system(ctx: &mut Ctx) -> Flow {
     let playing: Vec<(ObjectId, Animator)> = ctx
         .game
@@ -416,30 +595,68 @@ impl Behaviour<World> for AudioSource {
 /// The built-in Behaviours, before a project's own.
 pub fn register_builtin_behaviours(behaviours: &mut Behaviours<World>) {
     behaviours.behaviour::<AudioSource>();
+    behaviours.behaviour::<crate::audio3d::AudioSource3D>();
+    behaviours.behaviour::<crate::physics3d::PlayerController3D>();
 }
 
-/// Moves the bodies, then tells both objects in each contact that began or
-/// ended: [`Message::CollisionEnter`], [`Message::TriggerExit`] and so on,
-/// delivered in the Messages stage right after.
-fn physics_system(ctx: &mut Ctx) -> Flow {
-    let now = physics::step(ctx.game.scene_mut(), &components::sprite_size);
-    let before = std::mem::replace(&mut ctx.game.contacts, now.clone());
-    // Both lists are sorted, so ends and starts come out in a fixed order.
-    for c in before.iter().filter(|c| now.binary_search(c).is_err()) {
-        let exit = if c.trigger { Message::TriggerExit } else { Message::CollisionExit };
-        notify(ctx, c, exit);
-    }
-    for c in now.iter().filter(|c| before.binary_search(c).is_err()) {
-        let enter = if c.trigger { Message::TriggerEnter } else { Message::CollisionEnter };
-        notify(ctx, c, enter);
+/// Moves each [`CharacterController3D`](crate::CharacterController3D)
+/// with what it stands on, after physics has moved that. Nothing in a
+/// scene without controllers.
+fn character_system(ctx: &mut Ctx) -> Flow {
+    if ctx.game.scene.iter::<crate::physics3d::CharacterController3D>().next().is_some() {
+        crate::physics3d::character3d::carry(&mut ctx.game.scene);
     }
     Flow::Continue
 }
 
-fn notify(ctx: &mut Ctx, contact: &physics::Contact, event: fn(ObjectId) -> Message) {
+/// Moves the bodies, then tells both objects in each contact that began or
+/// ended: [`Message::CollisionEnter`], [`Message::TriggerExit`] and so on,
+/// delivered in the Messages stage right after. A collider on a child
+/// object without a Rigidbody belongs to its nearest ancestor's body, so
+/// that body hears about the child's contacts too (like Unity), once per
+/// message each tick however many of its colliders touch. An object whose
+/// [`Joint3D`](crate::Joint3D) was pulled apart hears "JointBreak" first.
+fn physics_system(ctx: &mut Ctx) -> Flow {
+    let mut now = physics::step(ctx.game.scene_mut(), &components::sprite_size);
+    let (touching, broke) = crate::physics3d::step_with_breaks(ctx.game.scene_mut());
+    now.extend(touching);
+    for (id, force) in broke {
+        ctx.send(id, Message::with("JointBreak", force));
+    }
+    now.sort();
+    now.dedup();
+    let before = std::mem::replace(&mut ctx.game.contacts, now.clone());
+    // Both lists are sorted, so ends and starts come out in a fixed order.
+    let mut forwarded = Vec::new();
+    for c in before.iter().filter(|c| now.binary_search(c).is_err()) {
+        let exit = if c.trigger { Message::TriggerExit } else { Message::CollisionExit };
+        notify(ctx, c, exit, &mut forwarded);
+    }
+    for c in now.iter().filter(|c| before.binary_search(c).is_err()) {
+        let enter = if c.trigger { Message::TriggerEnter } else { Message::CollisionEnter };
+        notify(ctx, c, enter, &mut forwarded);
+    }
+    Flow::Continue
+}
+
+/// Tells both objects in `contact`, and the body a child collider belongs
+/// to (each message once per tick, kept in `forwarded`).
+fn notify(
+    ctx: &mut Ctx,
+    contact: &physics::Contact,
+    event: fn(ObjectId) -> Message,
+    forwarded: &mut Vec<(ObjectId, ObjectId)>,
+) {
     for (me, other) in [(contact.a, contact.b), (contact.b, contact.a)] {
-        if ctx.game.scene.contains(me) {
-            ctx.send(me, event(other));
+        if !ctx.game.scene.contains(me) {
+            continue;
+        }
+        ctx.send(me, event(other));
+        if let Some(body) = physics::body_of(&ctx.game.scene, me).filter(|&b| b != me && b != other)
+            && !forwarded.contains(&(body, other))
+        {
+            forwarded.push((body, other));
+            ctx.send(body, event(other));
         }
     }
 }
@@ -457,6 +674,11 @@ pub trait CtxExt {
     /// What this object is touching right now: solid contacts and trigger
     /// overlaps, by object id.
     fn touching(&self, id: ObjectId) -> Vec<ObjectId>;
+    /// Whether `a` is touching `b` right now. Cheaper than searching
+    /// [`touching`](CtxExt::touching) when that's all you ask.
+    fn is_touching(&self, a: ObjectId, b: ObjectId) -> bool;
+    /// Whether an object is touching anything right now.
+    fn touches_anything(&self, id: ObjectId) -> bool;
     /// Whether a button is held this tick.
     fn held(&self, button: Button) -> bool;
     /// Whether a button went down this tick.
@@ -480,6 +702,12 @@ pub trait CtxExt {
     fn axis_x(&self) -> i32;
     /// -1 (up), 0 or 1 (down): world y grows downwards.
     fn axis_y(&self) -> i32;
+    /// How far the mouse moved this tick, in device counts: x right, y
+    /// down. Recorded with the input, so replays and rollback see it too.
+    fn mouse_delta(&self) -> FxVec2;
+    /// Hides the cursor and holds it in place while `true` (mouse look);
+    /// the editor lets it go when Play stops.
+    fn lock_cursor(&mut self, locked: bool);
     /// Switches an object's [`Animator`] to the clip it lists under `name`,
     /// from the start. Asking for the clip that's already playing leaves it
     /// running, so it's safe to call every tick. False if the object has no
@@ -493,8 +721,25 @@ pub trait CtxExt {
     /// Plays a sound once, by its path in `assets/`:
     /// `ctx.play_sound("sounds/jump.wav")`.
     fn play_sound(&mut self, path: &str);
-    /// Plays an object's [`AudioSource`].
+    /// Plays a sound once, panned left or right by where `at` (a world
+    /// position) is in the view: `ctx.play_sound_at("sounds/boom.wav", at)`.
+    fn play_sound_at(&mut self, path: &str, at: FxVec2);
+    /// Plays a sound once at a point in 3D: quieter the further it is from
+    /// the [`AudioListener3D`](crate::audio3d::AudioListener3D) (or the
+    /// camera), and panned to its side.
+    /// `ctx.play_sound3d("sounds/boom.wav", ctx.world_position3d(me))`.
+    fn play_sound3d(&mut self, path: &str, at: FxVec3);
+    /// The player's volume settings, in percent (100 is full, up to 100):
+    /// everything, the music, and sound effects. For an options menu; the
+    /// mixer keeps them, outside the game's state.
+    fn set_volumes(&mut self, master: u8, music: u8, effects: u8);
+    /// Plays an object's [`AudioSource`] or
+    /// [`AudioSource3D`](crate::audio3d::AudioSource3D): a one-shot once, a
+    /// looping one until [`stop_audio`](CtxExt::stop_audio).
     fn play(&mut self, id: ObjectId);
+    /// Stops an object's looping
+    /// [`AudioSource3D`](crate::audio3d::AudioSource3D).
+    fn stop_audio(&mut self, id: ObjectId);
     /// Starts an object's [`ParticleSystem`] again from the start (the
     /// particles still out finish).
     fn play_particles(&mut self, id: ObjectId);
@@ -504,12 +749,21 @@ pub trait CtxExt {
     /// Empties an object's [`TrailRenderer`], so a teleport doesn't draw a
     /// streak across the screen: `ctx.set_position(me, spawn); ctx.clear_trail(me);`
     fn clear_trail(&mut self, id: ObjectId);
+    /// Lets the object's Rigidbody fall through one-way platforms (`-`
+    /// tiles and one-way BoxColliders) for a quarter of a second: press
+    /// down and jump to drop off a platform.
+    fn drop_through(&mut self, id: ObjectId);
     /// Switches the music to a `.wav` by its path in `assets/`, looping.
     fn play_music(&mut self, path: &str);
     fn stop_music(&mut self);
     /// Leaves this scene for another when the tick ends, by its path in
     /// `assets/`: `ctx.load_scene("scenes/level2.scene.ron")`.
     fn load_scene(&mut self, path: &str);
+    /// Carries `id` and everything under it into each scene loaded from
+    /// now on (Unity's `DontDestroyOnLoad`): a player, a score. It arrives
+    /// at the top level with a new id (find it again with `ctx.find`); its
+    /// Behaviours don't `start` again. Despawning it ends that.
+    fn keep_across_scenes(&mut self, id: ObjectId);
     /// The first object called `name`, active or not, searching parents
     /// before children: `ctx.find("Player")`. Look it up in `start` and
     /// keep the id if you need it every tick.
@@ -530,6 +784,159 @@ pub trait CtxExt {
     /// now; its Behaviours `start` before their first update. `None` (and a
     /// warning) if there's no prefab at that path.
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId>;
+
+    /// Where a 3D object is: its [`Transform3D`](crate::Transform3D)'s
+    /// position, relative to its nearest ancestor with one (for an object
+    /// without one, that's the world). Zero if it has no Transform3D.
+    fn position3d(&self, id: ObjectId) -> FxVec3;
+    /// Moves a 3D object to `at`, relative to its parent as in
+    /// [`position3d`](CtxExt::position3d). Adds a Transform3D if it has
+    /// none.
+    fn set_position3d(&mut self, id: ObjectId, at: FxVec3);
+    /// Moves a 3D object by `delta` units, relative to its parent. To go
+    /// the way it faces: `ctx.translate3d(me, ctx.forward3d(me) * step)`.
+    fn translate3d(&mut self, id: ObjectId, delta: FxVec3);
+    /// Where a 3D object is in the world, after its parents have moved,
+    /// turned and scaled it.
+    fn world_position3d(&self, id: ObjectId) -> FxVec3;
+    /// A 3D object's rotation in degrees about x, y and z (applied z, then
+    /// x, then y, as in Unity).
+    fn rotation3d(&self, id: ObjectId) -> FxVec3;
+    /// Sets a 3D object's rotation in degrees; each angle is kept in
+    /// (-180, 180], so 270 becomes -90. Adds a Transform3D if it has none.
+    fn set_rotation3d(&mut self, id: ObjectId, degrees: FxVec3);
+    /// Adds `delta` degrees to each of a 3D object's angles, kept in
+    /// (-180, 180]: `ctx.rotate3d(me, FxVec3::from_units(0, 1, 0))` turns
+    /// it a degree left every tick.
+    fn rotate3d(&mut self, id: ObjectId, delta: FxVec3);
+    /// The way a 3D object faces (its -z, like a [`Camera3D`](crate::Camera3D)),
+    /// in the world, about one unit long.
+    fn forward3d(&self, id: ObjectId) -> FxVec3;
+    /// A 3D object's right (its +x), in the world, about one unit long.
+    fn right3d(&self, id: ObjectId) -> FxVec3;
+    /// A 3D object's up (its +y), in the world, about one unit long.
+    fn up3d(&self, id: ObjectId) -> FxVec3;
+    /// Turns a 3D object to face a point in the world:
+    /// `ctx.look_at3d(me, ctx.world_position3d(player))`. It turns left or
+    /// right and up or down, never rolls.
+    fn look_at3d(&mut self, id: ObjectId, target: FxVec3);
+    /// How far apart two 3D objects are in the world, in units.
+    fn distance3d(&self, a: ObjectId, b: ObjectId) -> Fx;
+    /// The nearest 3D collider entered by a world-space ray. Direction is
+    /// normalized internally; zero direction or nonpositive distance misses.
+    /// `mask` selects collider layers. Shapes containing the origin are skipped.
+    fn raycast3d(
+        &self,
+        origin: FxVec3,
+        direction: FxVec3,
+        max_distance: Fx,
+        mask: u32,
+        include_triggers: bool,
+    ) -> Option<crate::RaycastHit3D>;
+    /// Moves a collider one tick using world units per second, sliding along
+    /// solids and returning the remaining velocity and grounded state. Adds
+    /// no gravity. Use for script-controlled characters; see physics3d's
+    /// movement documentation before combining with a moving Rigidbody3D.
+    fn move_and_slide3d(&mut self, id: ObjectId, velocity: FxVec3) -> crate::MoveResult3D;
+    /// Moves a [`CharacterController3D`](crate::CharacterController3D) by
+    /// `motion` (world units, this tick), like Unity's `Move`: it slides
+    /// along walls, steps up kerbs, keeps to the ground and shoves Dynamic
+    /// bodies. No gravity. Returns its collision flags
+    /// (`CharacterController3D::SIDES`, `ABOVE`, `BELOW`); the object
+    /// hears "ControllerColliderHit" for each thing it touched
+    /// ([`Message::controller_collider_hit`]).
+    fn move_character3d(&mut self, id: ObjectId, motion: FxVec3) -> u8;
+    /// Walks a [`CharacterController3D`](crate::CharacterController3D) at
+    /// `velocity` (units a second; y is ignored) and lets it fall with
+    /// gravity, like Unity's `SimpleMove`. Returns whether it's grounded.
+    fn simple_move3d(&mut self, id: ObjectId, velocity: FxVec3) -> bool;
+    /// Pushes a Dynamic [`Rigidbody3D`](crate::Rigidbody3D) with a force
+    /// for this tick (mass times units a second squared, like Unity's
+    /// `AddForce`): `ctx.add_force3d(me, FxVec3::from_units(0, 20, 0))`.
+    fn add_force3d(&mut self, id: ObjectId, force: FxVec3);
+    /// Pushes a Dynamic Rigidbody3D with a force at a point in the world,
+    /// like Unity's `AddForceAtPosition`: off centre, it spins a body
+    /// whose `freeze_rotation` is off.
+    fn add_force_at3d(&mut self, id: ObjectId, force: FxVec3, point: FxVec3);
+    /// Twists a Dynamic Rigidbody3D whose `freeze_rotation` is off, for this
+    /// tick, about the world's x, y and z (right-handed: positive y spins
+    /// it counter-clockwise seen from above), like Unity's `AddTorque`.
+    fn add_torque3d(&mut self, id: ObjectId, torque: FxVec3);
+    /// How fast a Rigidbody3D spins, in degrees a second about the world's
+    /// axes. Zero without one.
+    fn angular_velocity3d(&self, id: ObjectId) -> FxVec3;
+    /// Sets how fast a Rigidbody3D spins, in degrees a second (it turns
+    /// only with `freeze_rotation` off).
+    fn set_angular_velocity3d(&mut self, id: ObjectId, degrees_per_second: FxVec3);
+    /// The force an object's [`Joint3D`](crate::Joint3D) put on its body
+    /// last tick (zero with no joint): how hard a rope pulls, to fray it.
+    fn joint_force3d(&self, id: ObjectId) -> FxVec3;
+    /// Breaks an object's [`Joint3D`](crate::Joint3D): it lets go for good
+    /// (no "JointBreak" message; that's for joints pulled apart).
+    fn break_joint3d(&mut self, id: ObjectId);
+    /// The height of the ground of the solid [`Terrain3D`](crate::Terrain3D)s
+    /// at world `(x, z)` (the highest, where they overlap), or `None` off
+    /// every terrain: `ctx.terrain_height3d(p.x, p.z)`.
+    fn terrain_height3d(&self, x: Fx, z: Fx) -> Option<Fx>;
+    /// The height of an [`Ocean3D`](crate::Ocean3D)'s rolling surface over
+    /// world `(x, z)` this tick, or `None` where no ocean reaches:
+    /// `ctx.ocean_height3d(p.x, p.z)`. The same on every machine.
+    fn ocean_height3d(&self, x: Fx, z: Fx) -> Option<Fx>;
+    /// Crossfades an object's [`Animator3D`](crate::Animator3D) to one of
+    /// its model's clips over `fade` seconds (zero cuts):
+    /// `ctx.play_animation3d(me, "Run", Fx::from_subpx(0, 64))`. Nothing
+    /// happens if that clip is already playing. False if it has no
+    /// Animator3D. With a controller, the controller's next transition
+    /// takes over again.
+    fn play_animation3d(&mut self, id: ObjectId, clip: &str, fade: Fx) -> bool;
+    /// Sets one of an Animator3D's controller parameters (a bool is 0 or
+    /// 1): `ctx.set_anim_param3d(me, "Speed", speed)`.
+    fn set_anim_param3d(&mut self, id: ObjectId, name: &str, value: i32);
+    /// Sets a trigger parameter, which stays set until a transition uses
+    /// it: `ctx.set_anim_trigger3d(me, "Jump")`.
+    fn set_anim_trigger3d(&mut self, id: ObjectId, name: &str);
+    /// One of an Animator3D's controller parameters (0 if unset).
+    fn anim_param3d(&self, id: ObjectId, name: &str) -> i32;
+    /// The state an Animator3D's controller is in, or `""`.
+    fn anim_state3d(&self, id: ObjectId) -> String;
+
+    /// Sends a [`NavAgent3D`](crate::NavAgent3D) walking to a world point
+    /// over the scene's [`NavMeshSurface`](crate::NavMeshSurface): it
+    /// hears `DestinationReached` there, or `PathFailed` if there's no way.
+    fn set_destination3d(&mut self, id: ObjectId, point: FxVec3);
+    /// Stops a NavAgent3D where it is and forgets its destination.
+    fn stop_agent3d(&mut self, id: ObjectId);
+    /// Whether a NavAgent3D has reached its destination.
+    fn agent_arrived3d(&self, id: ObjectId) -> bool;
+    /// The way from one world point to another over the scene's
+    /// NavMeshSurface: its corners, both ends included, or `None` if
+    /// there's no way.
+    fn find_path3d(&self, from: FxVec3, to: FxVec3) -> Option<Vec<FxVec3>>;
+    /// The walkable point nearest `point` on the scene's NavMeshSurface, on
+    /// the ground; `None` if nothing is walkable.
+    fn nearest_walkable3d(&self, point: FxVec3) -> Option<FxVec3>;
+
+    /// The scene's [`DayNightCycle`](crate::DayNightCycle) time, in minutes
+    /// after midnight (720 is noon); 0 without one.
+    fn time_of_day(&self) -> Fx;
+    /// Sets the scene's day-night time, in minutes after midnight (wrapped
+    /// into a day). Jumping doesn't send `Sunrise` or `Sunset`.
+    fn set_time_of_day(&mut self, minutes: Fx);
+    /// Projects an image (a texture, or a `.material.ron`) onto whatever
+    /// is at `at`, a world point on a surface whose normal is `normal`:
+    /// bullet holes, scorch marks, footprints. `size` units across and
+    /// half as deep; despawned after `lifetime` ticks (0: never), fading
+    /// out over its last quarter. Returns its object, whose
+    /// [`Decal3D`](crate::Decal3D) can be changed:
+    /// `ctx.spawn_decal3d("decals/hole.png", hit.point, hit.normal, Fx::from_subpx(0, 64), 600)`.
+    fn spawn_decal3d(
+        &mut self,
+        path: &str,
+        at: FxVec3,
+        normal: FxVec3,
+        size: Fx,
+        lifetime: u32,
+    ) -> Option<ObjectId>;
 }
 
 /// The sound file at `path`, if the project has one.
@@ -568,6 +975,14 @@ impl CtxExt for Ctx<'_> {
 
     fn touching(&self, id: ObjectId) -> Vec<ObjectId> {
         self.game.touching(id)
+    }
+
+    fn is_touching(&self, a: ObjectId, b: ObjectId) -> bool {
+        self.game.is_touching(a, b)
+    }
+
+    fn touches_anything(&self, id: ObjectId) -> bool {
+        self.game.touches_anything(id)
     }
 
     fn held(&self, button: Button) -> bool {
@@ -613,6 +1028,15 @@ impl CtxExt for Ctx<'_> {
         f.held(Button::Down) as i32 - f.held(Button::Up) as i32
     }
 
+    fn mouse_delta(&self) -> FxVec2 {
+        let (x, y) = self.game.input.frame().look();
+        FxVec2::from_px(x, y)
+    }
+
+    fn lock_cursor(&mut self, locked: bool) {
+        self.game.cursor_locked = locked;
+    }
+
     fn play_animation(&mut self, id: ObjectId, name: &str) -> bool {
         let Some(animator) = self.game.scene.get::<Animator>(id) else { return false };
         let Some(clip) = animator.named(name) else {
@@ -647,21 +1071,80 @@ impl CtxExt for Ctx<'_> {
 
     fn play_sound(&mut self, path: &str) {
         if let Some(clip) = sound(self, path) {
-            self.emit(Event::Sound { clip, volume: 100 });
+            self.emit(Event::Sound { clip, volume: 100, pan: 0 });
         }
+    }
+
+    fn play_sound_at(&mut self, path: &str, at: FxVec2) {
+        if let Some(clip) = sound(self, path) {
+            let pan = pan_at(&self.game.scene, at);
+            self.emit(Event::Sound { clip, volume: 100, pan });
+        }
+    }
+
+    fn play_sound3d(&mut self, path: &str, at: FxVec3) {
+        if let Some(clip) = sound(self, path) {
+            let spatial = crate::audio3d::Spatial3D::default();
+            self.emit(Event::Sound3D { clip, volume: 100, pitch: 100, at, spatial });
+        }
+    }
+
+    fn set_volumes(&mut self, master: u8, music: u8, effects: u8) {
+        let [master, music, effects] = [master, music, effects].map(|v| v.min(100));
+        self.emit(Event::Volumes { master, music, effects });
     }
 
     fn play(&mut self, id: ObjectId) {
         if let Some(source) = self.game.scene.get::<AudioSource>(id)
             && !source.clip.is_none()
         {
-            let event = Event::Sound { clip: source.clip.guid, volume: source.volume };
+            let pan = if source.spatial {
+                pan_at(&self.game.scene, self.game.scene.world_position(id))
+            } else {
+                0
+            };
+            let event = Event::Sound { clip: source.clip.guid, volume: source.volume, pan };
             self.emit(event);
+        }
+        use crate::audio3d::AudioSource3D;
+        if let Some(source) = self.game.scene.get::<AudioSource3D>(id)
+            && !source.clip.is_none()
+        {
+            if source.looping {
+                // Heard by the audio output while it's set.
+                if !source.playing
+                    && let Some(source) = self.game.scene.get_mut::<AudioSource3D>(id)
+                {
+                    source.playing = true;
+                }
+            } else {
+                let event = Event::Sound3D {
+                    clip: source.clip.guid,
+                    volume: source.volume,
+                    pitch: source.pitch,
+                    at: crate::script3d::world_position(&self.game.scene, id),
+                    spatial: source.spatial(),
+                };
+                self.emit(event);
+            }
+        }
+    }
+
+    fn stop_audio(&mut self, id: ObjectId) {
+        use crate::audio3d::AudioSource3D;
+        if self.game.scene.get::<AudioSource3D>(id).is_some_and(|s| s.playing)
+            && let Some(source) = self.game.scene.get_mut::<AudioSource3D>(id)
+        {
+            source.playing = false;
         }
     }
 
     fn play_particles(&mut self, id: ObjectId) {
         if let Some(p) = self.game.scene.get_mut::<ParticleSystem>(id) {
+            p.plays = p.plays.wrapping_add(1);
+            p.emitting = true;
+        }
+        if let Some(p) = self.game.scene.get_mut::<crate::particles3d::ParticleSystem3D>(id) {
             p.plays = p.plays.wrapping_add(1);
             p.emitting = true;
         }
@@ -673,11 +1156,23 @@ impl CtxExt for Ctx<'_> {
         {
             p.emitting = false;
         }
+        use crate::particles3d::ParticleSystem3D;
+        if self.game.scene.get::<ParticleSystem3D>(id).is_some_and(|p| p.emitting)
+            && let Some(p) = self.game.scene.get_mut::<ParticleSystem3D>(id)
+        {
+            p.emitting = false;
+        }
     }
 
     fn clear_trail(&mut self, id: ObjectId) {
         if let Some(t) = self.game.scene.get_mut::<TrailRenderer>(id) {
             t.points.clear();
+        }
+    }
+
+    fn drop_through(&mut self, id: ObjectId) {
+        if let Some(rb) = self.game.scene.get_mut::<physics::Rigidbody>(id) {
+            rb.drop_through = physics::DROP_THROUGH_TICKS;
         }
     }
 
@@ -693,6 +1188,10 @@ impl CtxExt for Ctx<'_> {
 
     fn load_scene(&mut self, path: &str) {
         self.game.next_scene = Some(path.to_owned());
+    }
+
+    fn keep_across_scenes(&mut self, id: ObjectId) {
+        self.game.keep(id);
     }
 
     fn find(&self, name: &str) -> Option<ObjectId> {
@@ -744,13 +1243,235 @@ impl CtxExt for Ctx<'_> {
             }
         }
     }
+    fn position3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::position(&self.game.scene, id)
+    }
+
+    fn set_position3d(&mut self, id: ObjectId, at: FxVec3) {
+        script3d::set_position(&mut self.game.scene, id, at);
+    }
+
+    fn translate3d(&mut self, id: ObjectId, delta: FxVec3) {
+        let at = self.position3d(id) + delta;
+        self.set_position3d(id, at);
+    }
+
+    fn world_position3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::world_position(&self.game.scene, id)
+    }
+
+    fn rotation3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::rotation(&self.game.scene, id)
+    }
+
+    fn set_rotation3d(&mut self, id: ObjectId, degrees: FxVec3) {
+        script3d::set_rotation(&mut self.game.scene, id, degrees);
+    }
+
+    fn rotate3d(&mut self, id: ObjectId, delta: FxVec3) {
+        let degrees = self.rotation3d(id) + script3d::wrap(delta);
+        self.set_rotation3d(id, degrees);
+    }
+
+    fn forward3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::world_direction(&self.game.scene, id, FxVec3::FORWARD)
+    }
+
+    fn right3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::world_direction(&self.game.scene, id, FxVec3::RIGHT)
+    }
+
+    fn up3d(&self, id: ObjectId) -> FxVec3 {
+        script3d::world_direction(&self.game.scene, id, FxVec3::UP)
+    }
+
+    fn look_at3d(&mut self, id: ObjectId, target: FxVec3) {
+        script3d::look_at(&mut self.game.scene, id, target);
+    }
+
+    fn distance3d(&self, a: ObjectId, b: ObjectId) -> Fx {
+        self.world_position3d(a).distance(self.world_position3d(b))
+    }
+
+    fn raycast3d(
+        &self,
+        origin: FxVec3,
+        direction: FxVec3,
+        max_distance: Fx,
+        mask: u32,
+        include_triggers: bool,
+    ) -> Option<crate::RaycastHit3D> {
+        crate::physics3d::raycast(
+            &self.game.scene,
+            origin,
+            direction,
+            max_distance,
+            mask,
+            include_triggers,
+        )
+    }
+
+    fn move_character3d(&mut self, id: ObjectId, motion: FxVec3) -> u8 {
+        let motion = reign::physics::precise::P3::from_fx(motion);
+        crate::physics3d::character3d::move_character(self, id, motion).flags
+    }
+
+    fn simple_move3d(&mut self, id: ObjectId, velocity: FxVec3) -> bool {
+        crate::physics3d::character3d::simple_move(self, id, velocity)
+    }
+
+    fn move_and_slide3d(&mut self, id: ObjectId, velocity: FxVec3) -> crate::MoveResult3D {
+        crate::physics3d::move_and_slide(&mut self.game.scene, id, velocity)
+    }
+
+    fn add_force3d(&mut self, id: ObjectId, force: FxVec3) {
+        crate::physics3d::add_force(&mut self.game.scene, id, force);
+    }
+
+    fn add_force_at3d(&mut self, id: ObjectId, force: FxVec3, point: FxVec3) {
+        crate::physics3d::add_force_at(&mut self.game.scene, id, force, point);
+    }
+
+    fn add_torque3d(&mut self, id: ObjectId, torque: FxVec3) {
+        crate::physics3d::add_torque(&mut self.game.scene, id, torque);
+    }
+
+    fn angular_velocity3d(&self, id: ObjectId) -> FxVec3 {
+        self.game.scene.get::<crate::Rigidbody3D>(id).map_or(FxVec3::ZERO, |b| b.angular_velocity)
+    }
+
+    fn set_angular_velocity3d(&mut self, id: ObjectId, degrees_per_second: FxVec3) {
+        if let Some(b) = self.game.scene.get_mut::<crate::Rigidbody3D>(id)
+            && b.angular_velocity != degrees_per_second
+        {
+            b.angular_velocity = degrees_per_second;
+        }
+    }
+
+    fn joint_force3d(&self, id: ObjectId) -> FxVec3 {
+        crate::physics3d::joints3d::joint_force(&self.game.scene, id)
+    }
+
+    fn break_joint3d(&mut self, id: ObjectId) {
+        crate::physics3d::joints3d::break_joint(&mut self.game.scene, id);
+    }
+
+    fn terrain_height3d(&self, x: Fx, z: Fx) -> Option<Fx> {
+        crate::terrain::height_at(&self.game.scene, x, z)
+    }
+
+    fn ocean_height3d(&self, x: Fx, z: Fx) -> Option<Fx> {
+        crate::ocean::height_at(&self.game.scene, x, z)
+    }
+
+    fn play_animation3d(&mut self, id: ObjectId, clip: &str, fade: Fx) -> bool {
+        let Some(a) = self.game.scene.get::<crate::Animator3D>(id) else { return false };
+        if a.clip == clip && a.playing {
+            return true;
+        }
+        let (looping, speed) = (a.looping, a.speed);
+        let fade = crate::animation3d::fade_from_seconds(fade);
+        if let Some(a) = self.game.scene.get_mut::<crate::Animator3D>(id) {
+            a.crossfade(clip, looping, speed, fade);
+        }
+        true
+    }
+
+    fn set_anim_param3d(&mut self, id: ObjectId, name: &str, value: i32) {
+        let Some(a) = self.game.scene.get::<crate::Animator3D>(id) else { return };
+        if a.parameters.get(name) != Some(&value)
+            && let Some(a) = self.game.scene.get_mut::<crate::Animator3D>(id)
+        {
+            a.parameters.insert(name.to_owned(), value);
+        }
+    }
+
+    fn set_anim_trigger3d(&mut self, id: ObjectId, name: &str) {
+        self.set_anim_param3d(id, name, 1);
+    }
+
+    fn anim_param3d(&self, id: ObjectId, name: &str) -> i32 {
+        self.game
+            .scene
+            .get::<crate::Animator3D>(id)
+            .and_then(|a| a.parameters.get(name).copied())
+            .unwrap_or(0)
+    }
+
+    fn anim_state3d(&self, id: ObjectId) -> String {
+        self.game.scene.get::<crate::Animator3D>(id).map(|a| a.state.clone()).unwrap_or_default()
+    }
+
+    fn set_destination3d(&mut self, id: ObjectId, point: FxVec3) {
+        if let Some(a) = self.game.scene.get_mut::<crate::NavAgent3D>(id) {
+            a.set_destination(point);
+        }
+    }
+
+    fn stop_agent3d(&mut self, id: ObjectId) {
+        if let Some(a) = self.game.scene.get_mut::<crate::NavAgent3D>(id) {
+            a.stop();
+        }
+    }
+
+    fn agent_arrived3d(&self, id: ObjectId) -> bool {
+        self.game
+            .scene
+            .get::<crate::NavAgent3D>(id)
+            .is_some_and(|a| a.status == crate::NavStatus::Arrived)
+    }
+
+    fn find_path3d(&self, from: FxVec3, to: FxVec3) -> Option<Vec<FxVec3>> {
+        crate::navmesh::find_path(&self.game.scene, from, to)
+    }
+
+    fn nearest_walkable3d(&self, point: FxVec3) -> Option<FxVec3> {
+        crate::navmesh::nearest_walkable(&self.game.scene, point)
+    }
+
+    fn time_of_day(&self) -> Fx {
+        crate::daynight::scene_cycle(&self.game.scene).map_or(Fx::ZERO, |c| c.time_of_day)
+    }
+
+    fn set_time_of_day(&mut self, minutes: Fx) {
+        let first = self.game.scene.iter::<crate::DayNightCycle>().next().map(|(id, _)| id);
+        if let Some(c) = first.and_then(|id| self.game.scene.get_mut::<crate::DayNightCycle>(id)) {
+            c.set_time(minutes);
+        }
+    }
+
+    fn spawn_decal3d(
+        &mut self,
+        path: &str,
+        at: FxVec3,
+        normal: FxVec3,
+        size: Fx,
+        lifetime: u32,
+    ) -> Option<ObjectId> {
+        let db = self.assets()?;
+        let guid = db.guid(path);
+        let (material, texture) = match guid.and_then(|g| db.kind(g).map(|k| (g, k))) {
+            Some((g, AssetKind::Material)) => (Handle::new(g), Handle::NONE),
+            Some((g, AssetKind::Texture)) => (Handle::NONE, Handle::new(g)),
+            _ => {
+                warn_once(format!(
+                    "ctx.spawn_decal3d: no texture or material at {path:?} (paths start in assets/)"
+                ));
+                return None;
+            }
+        };
+        let scene = self.game.scene_mut();
+        Some(crate::decal::spawn(scene, material, texture, at, normal, size, lifetime))
+    }
 }
 
-/// Keys and mouse buttons held, turned into each tick's buttons.
+/// Keys and mouse buttons held, turned into each tick's buttons, and the
+/// mouse motion since the last tick.
 #[derive(Default)]
 pub struct Keyboard {
     held: Vec<KeyCode>,
     mouse: Vec<MouseButton>,
+    look: (f64, f64),
 }
 
 impl Keyboard {
@@ -777,6 +1498,13 @@ impl Keyboard {
     pub fn clear(&mut self) {
         self.held.clear();
         self.mouse.clear();
+        self.look = (0.0, 0.0);
+    }
+
+    /// Raw mouse motion from the window; the next tick carries it.
+    pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
+        self.look.0 += dx;
+        self.look.1 += dy;
     }
 
     #[cfg(test)]
@@ -785,9 +1513,14 @@ impl Keyboard {
     }
 
     /// The actions the held keys, mouse buttons and the pads trigger this
-    /// tick, by the project's `input.ron`.
-    pub fn frame(&self, pads: Option<&reign::app::Pads>) -> InputFrame {
-        crate::input::frame(&self.held, &self.mouse, pads)
+    /// tick, by the project's `input.ron`, and the whole counts of mouse
+    /// motion since the last tick (fractions wait for the next).
+    pub fn frame(&mut self, pads: Option<&reign::app::Pads>) -> InputFrame {
+        let mut frame = crate::input::frame(&self.held, &self.mouse, pads);
+        let (dx, dy) = (self.look.0.trunc(), self.look.1.trunc());
+        self.look = (self.look.0 - dx, self.look.1 - dy);
+        frame.set_look(dx as i32, dy as i32);
+        frame
     }
 }
 

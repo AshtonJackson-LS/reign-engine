@@ -97,6 +97,19 @@ impl BehaviourState {
         self.started.binary_search(&(name, id)).is_ok()
     }
 
+    /// What carries over when objects are copied into a new scene: the
+    /// copies (`(old, new)` pairs) count as started where the originals
+    /// were, so their `start` doesn't run again.
+    pub fn carried(&self, pairs: &[(ObjectId, ObjectId)]) -> BehaviourState {
+        let mut out = BehaviourState::default();
+        for &(name, id) in &self.started {
+            if let Some(&(_, copy)) = pairs.iter().find(|(old, _)| *old == id) {
+                out.mark(name, copy);
+            }
+        }
+        out
+    }
+
     fn mark(&mut self, name: &'static str, id: ObjectId) {
         if let Err(at) = self.started.binary_search(&(name, id)) {
             self.started.insert(at, (name, id));

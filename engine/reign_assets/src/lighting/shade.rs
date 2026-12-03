@@ -117,8 +117,8 @@ pub fn shade_image(
         let at = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let lit =
             shade_pixel(channels(albedo, i), n, reception, at, light, ambient, mask_influence);
-        for c in 0..3 {
-            out.rgba[i * 4 + c] = (lit[c] * 255.0).round() as u8;
+        for (c, value) in lit.iter().enumerate() {
+            out.rgba[i * 4 + c] = (value * 255.0).round() as u8;
         }
     }
     out

@@ -30,7 +30,10 @@ pub struct Light {
     pub radius: f32,
     pub color: Color,
     pub intensity: f32,
-    /// How far in front of the world the light is, in pixels.
+    /// How far in front of the world the light is, in pixels. Negative is
+    /// behind it: a rim light, which lights only sprites with normal maps
+    /// ([`crate::Renderer::set_material`]), along their edges that turn
+    /// towards it, and nothing else.
     pub height: f32,
 }
 
@@ -95,6 +98,129 @@ impl Default for Lighting {
     }
 }
 
+/// How the HDR frame is brought into the window's range, like URP's
+/// Tonemapping override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tonemapping {
+    /// Leaves colours up to 0.8 as drawn and rolls brighter ones off
+    /// softly: art keeps its exact colours. Reign's own.
+    #[default]
+    Soft,
+    /// Clips at white.
+    None,
+    /// URP's Neutral: a gentle filmic curve that changes hues little.
+    Neutral,
+    /// ACES (Hill's fit): film-like contrast, highlights desaturate.
+    Aces,
+}
+
+/// White balance, like URP's: shifts the colour of the light. 0 and 0 is
+/// off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WhiteBalance {
+    /// -100 (cooler, bluer) to 100 (warmer, yellower).
+    pub temperature: f32,
+    /// -100 (greener) to 100 (more magenta).
+    pub tint: f32,
+}
+
+/// Lens distortion, like URP's: barrel (positive) or pincushion (negative).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LensDistortion {
+    /// -1 to 1; 0 is off.
+    pub intensity: f32,
+    /// Zooms the result: above 1 hides the edges barrel distortion pulls in.
+    pub scale: f32,
+}
+
+impl Default for LensDistortion {
+    fn default() -> Self {
+        LensDistortion { intensity: 0.0, scale: 1.0 }
+    }
+}
+
+/// The camera's post-processing, like URP's Volume overrides, for 2D and 3D
+/// alike: depth of field, and the colour and lens effects on the whole
+/// frame. The default changes nothing, and nothing off costs anything.
+/// Bloom, grading and the vignette stay in [`Lighting`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraEffects {
+    pub depth_of_field: Option<crate::DepthOfField>,
+    pub tonemapping: Tonemapping,
+    /// Colour fringes towards the edges, 0 to 1.
+    pub chromatic_aberration: f32,
+    pub white_balance: WhiteBalance,
+    pub lens_distortion: LensDistortion,
+    /// Multiplies the bloom's colour.
+    pub bloom_tint: Color,
+    /// Turns the camera about the view's centre, in degrees (positive is
+    /// anticlockwise): a dutch angle. The world is zoomed in just enough
+    /// that no edge shows; the overlay (HUD, menus) stays level.
+    pub roll: f32,
+    /// Horizontal streaks out of bright lights, like an anamorphic lens:
+    /// their strength (0 for none; around 0.3 is noticeable).
+    pub anamorphic: f32,
+    /// The streaks' colour (anamorphic flares are usually cool).
+    pub anamorphic_tint: Color,
+    /// Smudges on the lens that bright light catches: their strength (0
+    /// for none). They only show where the bloom is bright.
+    pub lens_dirt: f32,
+    /// Light wrap: rim lights (lights behind the sprites, negative
+    /// height) also glow along the edges they catch, added over the art
+    /// whatever its colour and caught by the bloom, so a bright light
+    /// behind a figure bleeds round its outline. 0 is none; around 1 glows.
+    pub light_wrap: f32,
+}
+
+impl Default for CameraEffects {
+    fn default() -> Self {
+        CameraEffects {
+            depth_of_field: None,
+            tonemapping: Tonemapping::Soft,
+            chromatic_aberration: 0.0,
+            white_balance: WhiteBalance::default(),
+            lens_distortion: LensDistortion::default(),
+            bloom_tint: Color::WHITE,
+            roll: 0.0,
+            anamorphic: 0.0,
+            anamorphic_tint: Color::rgb8(150, 190, 255),
+            lens_dirt: 0.0,
+            light_wrap: 0.0,
+        }
+    }
+}
+
+/// White balance as one matrix on linear colour (rows): into the eye's
+/// cone responses (LMS), scaled so `temperature` and `tint`'s white comes
+/// out white, and back. URP's maths.
+pub fn white_balance_matrix(balance: WhiteBalance) -> [[f32; 3]; 3] {
+    const TO_LMS: [[f32; 3]; 3] = [
+        [3.90405e-1, 5.49941e-1, 8.92632e-3],
+        [7.08416e-2, 9.63172e-1, 1.35775e-3],
+        [2.31082e-2, 1.28021e-1, 9.36245e-1],
+    ];
+    const FROM_LMS: [[f32; 3]; 3] = [
+        [2.85847, -1.62879, -2.48910e-2],
+        [-2.10182e-1, 1.15820, 3.24281e-4],
+        [-4.18120e-2, -1.18169e-1, 1.06867],
+    ];
+    let (t1, t2) = (balance.temperature / 65.0, balance.tint / 65.0);
+    // The reference white's CIE xy, along the daylight locus.
+    let x = 0.31271 - t1 * if t1 < 0.0 { 0.1 } else { 0.05 };
+    let y = 2.87 * x - 3.0 * x * x - 0.275_095_07 + t2 * 0.05;
+    let (cx, cy, cz) = (x / y, 1.0, (1.0 - x - y) / y);
+    let lms = [
+        0.7328 * cx + 0.4296 * cy - 0.1624 * cz,
+        -0.7036 * cx + 1.6975 * cy + 0.0061 * cz,
+        0.0030 * cx + 0.0136 * cy + 0.9834 * cz,
+    ];
+    let d65 = [0.949_237, 1.03542, 1.08728];
+    let scale: [f32; 3] = std::array::from_fn(|i| d65[i] / lms[i]);
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| (0..3).map(|k| FROM_LMS[r][k] * scale[k] * TO_LMS[k][c]).sum())
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct LightInstance {
@@ -131,6 +257,21 @@ struct PostUniform {
     gain: [f32; 4],
     /// Time in seconds, then unused.
     time: [f32; 4],
+    /// Chromatic aberration, tonemapping (0 soft, 1 none, 2 neutral, 3
+    /// ACES), white balance on, lens distortion on.
+    effects: [f32; 4],
+    /// Lens distortion: intensity, its angle and spread, 1 / scale.
+    distortion: [f32; 4],
+    /// White balance's matrix, by rows.
+    balance: [[f32; 4]; 3],
+    bloom_tint: [f32; 4],
+    /// Camera roll: cos, sin, 1 / the zoom that hides the corners, the
+    /// view's aspect (all zero when level).
+    roll: [f32; 4],
+    /// Anamorphic streak strength, lens dirt strength, light wrap, unused.
+    lens: [f32; 4],
+    /// The streaks' colour.
+    streak_tint: [f32; 4],
 }
 
 struct Mip {
@@ -168,6 +309,7 @@ pub(crate) struct Post {
     light_capacity: usize,
     lights: Vec<LightInstance>,
     pub lighting: Lighting,
+    pub effects: CameraEffects,
     targets: Targets,
     started: std::time::Instant,
 }
@@ -258,6 +400,7 @@ impl Post {
             light_capacity: INITIAL_LIGHT_CAPACITY,
             lights: Vec::new(),
             lighting: Lighting::default(),
+            effects: CameraEffects::default(),
             targets,
             started: std::time::Instant::now(),
         }
@@ -339,6 +482,7 @@ impl Post {
             lift: rgb(l.lift),
             gain: rgb(l.gain),
             time: [self.started.elapsed().as_secs_f32() % 1000.0, 0.0, 0.0, 0.0],
+            ..effects_uniform(&self.effects)
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         if self.lights.len() > self.light_capacity {
@@ -402,12 +546,60 @@ impl Post {
     }
 }
 
+/// The camera effects' part of the post uniform (the rest zero).
+fn effects_uniform(e: &CameraEffects) -> PostUniform {
+    let balance = e.white_balance;
+    let balanced = balance.temperature != 0.0 || balance.tint != 0.0;
+    let m = white_balance_matrix(balance);
+    let row = |r: [f32; 3]| [r[0], r[1], r[2], 0.0];
+    let d = e.lens_distortion;
+    let distorted = d.intensity != 0.0;
+    // URP's: the stronger, the wider the angle of the lens it imitates.
+    let amount = 1.6 * (d.intensity * 100.0).abs().max(1.0);
+    let theta = amount.min(160.0).to_radians();
+    let sigma = 2.0 * (theta * 0.5).tan();
+    let [tr, tg, tb, _] = e.bloom_tint.to_linear();
+    let tonemap = match e.tonemapping {
+        Tonemapping::Soft => 0.0,
+        Tonemapping::None => 1.0,
+        Tonemapping::Neutral => 2.0,
+        Tonemapping::Aces => 3.0,
+    };
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    PostUniform {
+        effects: [e.chromatic_aberration.clamp(0.0, 1.0), tonemap, flag(balanced), flag(distorted)],
+        distortion: [d.intensity.clamp(-1.0, 1.0), theta, sigma, 1.0 / d.scale.max(0.01)],
+        balance: [row(m[0]), row(m[1]), row(m[2])],
+        bloom_tint: [tr, tg, tb, 0.0],
+        roll: roll_uniform(e.roll),
+        lens: [e.anamorphic.max(0.0), e.lens_dirt.max(0.0), e.light_wrap.max(0.0), 0.0],
+        streak_tint: {
+            let [r, g, b, _] = e.anamorphic_tint.to_linear();
+            [r, g, b, 0.0]
+        },
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+/// The roll part of the post uniform for `degrees`: zero when level.
+fn roll_uniform(degrees: f32) -> [f32; 4] {
+    if degrees == 0.0 || !degrees.is_finite() {
+        return [0.0; 4];
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let aspect = crate::VIEW_WIDTH as f32 / crate::VIEW_HEIGHT as f32;
+    // The view turned by the roll fits inside the frame once scaled by this.
+    let cover = cos.abs() + aspect * sin.abs();
+    [cos, sin, 1.0 / cover, aspect]
+}
+
 /// What the light map is cleared to: the ambient colour in linear light,
-/// times its intensity.
+/// times its intensity. Its alpha gathers rim lights' glow (see
+/// [`CameraEffects::light_wrap`]), so it starts at none.
 fn ambient_linear(l: &Lighting) -> [f32; 4] {
     let [r, g, b, _] = l.ambient.to_linear();
     let k = l.ambient_intensity;
-    [r * k, g * k, b * k, 1.0]
+    [r * k, g * k, b * k, 0.0]
 }
 
 impl Targets {
@@ -652,4 +844,132 @@ pub(crate) fn light_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The roll shader's maths: where a screen uv samples the frame.
+    fn rolled(r: [f32; 4], uv: [f32; 2]) -> [f32; 2] {
+        let p = [(uv[0] - 0.5) * r[3] * r[2], (uv[1] - 0.5) * r[2]];
+        let q = [p[0] * r[0] - p[1] * r[1], p[0] * r[1] + p[1] * r[0]];
+        [q[0] / r[3] + 0.5, q[1] + 0.5]
+    }
+
+    #[test]
+    fn a_rolled_camera_never_samples_past_the_frame() {
+        assert_eq!(super::roll_uniform(0.0), [0.0; 4]);
+        for degrees in [-12.0, -4.0, 0.5, 3.0, 8.0, 15.0f32] {
+            let r = super::roll_uniform(degrees);
+            let mut widest = 0.0f32;
+            for corner in [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+                let [u, v] = rolled(r, corner);
+                assert!((-1e-4..=1.0 + 1e-4).contains(&u), "{degrees}: u {u}");
+                assert!((-1e-4..=1.0 + 1e-4).contains(&v), "{degrees}: v {v}");
+                widest = widest.max(u.min(1.0 - u).abs().min(v.min(1.0 - v).abs()));
+            }
+            // Tight: some corner touches an edge, so it zooms no more than it must.
+            let touches = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].iter().any(|&c| {
+                let [u, v] = rolled(r, c);
+                u.abs() < 1e-3 || (1.0 - u).abs() < 1e-3 || v.abs() < 1e-3 || (1.0 - v).abs() < 1e-3
+            });
+            assert!(touches, "{degrees}: zoomed further than needed ({widest})");
+        }
+    }
+
+    use super::*;
+
+    fn apply(m: [[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|r| (0..3).map(|k| m[r][k] * c[k]).sum())
+    }
+
+    #[test]
+    fn white_balance_at_zero_changes_nothing() {
+        let m = white_balance_matrix(WhiteBalance::default());
+        for (r, row) in m.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 0.01, "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn warmer_is_yellower_and_tint_is_magenta() {
+        let grey = [0.5, 0.5, 0.5];
+        let warm = apply(white_balance_matrix(WhiteBalance { temperature: 50.0, tint: 0.0 }), grey);
+        let cool =
+            apply(white_balance_matrix(WhiteBalance { temperature: -50.0, tint: 0.0 }), grey);
+        assert!(warm[0] > warm[2] + 0.05, "warm: {warm:?}");
+        assert!(cool[2] > cool[0] + 0.05, "cool: {cool:?}");
+        let magenta =
+            apply(white_balance_matrix(WhiteBalance { temperature: 0.0, tint: 50.0 }), grey);
+        assert!(magenta[1] < magenta[0] && magenta[1] < magenta[2], "{magenta:?}");
+    }
+
+    #[test]
+    fn effects_off_leave_the_uniform_alone() {
+        let u = effects_uniform(&CameraEffects::default());
+        assert_eq!(u.effects, [0.0; 4], "no aberration, soft tonemapping, nothing on");
+        assert_eq!(u.bloom_tint, [1.0, 1.0, 1.0, 0.0]);
+        let on = effects_uniform(&CameraEffects {
+            tonemapping: Tonemapping::Aces,
+            chromatic_aberration: 2.0,
+            white_balance: WhiteBalance { temperature: 10.0, tint: 0.0 },
+            lens_distortion: LensDistortion { intensity: 0.5, scale: 2.0 },
+            ..CameraEffects::default()
+        });
+        assert_eq!(on.effects, [1.0, 3.0, 1.0, 1.0], "aberration clamped to 1");
+        assert_eq!(on.distortion[3], 0.5);
+    }
+}
+
+#[cfg(all(test, feature = "hooks"))]
+mod rim_tests {
+    use crate::*;
+
+    /// A grey 40x40 sprite whose surface faces right, lit by `light` under
+    /// a dim ambient, with `wrap` light wrap: the frame's sRGB bytes.
+    fn frame(light: Light, wrap: f32) -> Option<Vec<u8>> {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut r = pollster::block_on(Renderer::headless((VIEW_WIDTH, VIEW_HEIGHT), format))
+            .map_err(|e| eprintln!("No GPU adapter ({e}): skipping"))
+            .ok()?;
+        let grey = vec![128u8; 40 * 40 * 4];
+        let tex = r.load_texture(&grey, 40, 40);
+        let facing_right: Vec<u8> = (0..40 * 40).flat_map(|_| [225u8, 128, 255, 255]).collect();
+        r.set_material(tex, &facing_right, 40, 40);
+        r.set_lighting(Lighting { ambient_intensity: 0.2, vignette: 0.0, ..Lighting::default() });
+        r.set_camera_effects(CameraEffects { light_wrap: wrap, ..CameraEffects::default() });
+        r.sprite(tex, [0.0, 0.0, 40.0, 40.0], 300.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        r.light(light);
+        r.present(Color::BLACK);
+        r.read_offscreen()
+    }
+
+    fn red(f: &[u8], x: u32, y: u32) -> u8 {
+        f[((y * VIEW_WIDTH + x) * 4) as usize]
+    }
+
+    #[test]
+    fn a_rim_light_behind_a_mapped_sprite_lights_and_wraps_it() {
+        // (A steeply turned surface, as at a sprite's bevelled outline.)
+        let rim = Light {
+            x: 380.0,
+            y: 180.0,
+            radius: 200.0,
+            color: Color::WHITE,
+            intensity: 2.0,
+            height: -20.0,
+        };
+        let (Some(dark), Some(lit), Some(wrapped)) =
+            (frame(Light { intensity: 0.0, ..rim }, 0.0), frame(rim, 0.0), frame(rim, 2.0))
+        else {
+            return;
+        };
+        let (d, l, w) = (red(&dark, 320, 180), red(&lit, 320, 180), red(&wrapped, 320, 180));
+        assert!(l > d + 10, "the rim lights it: {d} -> {l}");
+        assert!(w > l + 10, "wrap glows over it: {l} -> {w}");
+        // Off the sprite, a rim light lights nothing.
+        assert_eq!(red(&lit, 360, 100), red(&dark, 360, 100));
+    }
 }

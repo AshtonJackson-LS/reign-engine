@@ -59,6 +59,11 @@ gilrs = "0.11"
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 erased-serde = "0.4"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+# zlib for FBX arrays (already built for `png`).
+miniz_oxide = "0.8"
+# Pure-Rust JPEG decoding for textures. `std` lets it pick SIMD at run time.
+zune-jpeg = { version = "0.4.21", default-features = false, features = ["std", "x86", "neon"] }
 
 [profile.dev]
 opt-level = 1

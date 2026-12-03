@@ -185,8 +185,8 @@ impl Selection {
         let (w, h) = (self.width as usize, self.height as usize);
         let outline = outline_pixels(albedo);
         let mut add = Vec::new();
-        for i in 0..w * h {
-            if !outline[i] || self.bits[i] {
+        for (i, &is_outline) in outline.iter().enumerate().take(w * h) {
+            if !is_outline || self.bits[i] {
                 continue;
             }
             let (x, y) = (i % w, i / w);

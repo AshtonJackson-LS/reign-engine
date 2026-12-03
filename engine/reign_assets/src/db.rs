@@ -10,6 +10,111 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::scan::{asset_files, meta_path, relative};
 use crate::{Asset, AssetError, AssetKind, Guid, Handle, Meta, read_pack};
 
+/// What an asset being loaded can read besides its own bytes: other assets
+/// by a path relative to its own (a `.gltf`'s `.bin` buffers), and the
+/// handles of assets it refers to by path (a `.gltf`'s `.png` textures).
+/// Given to [`Asset::load_with`].
+///
+/// The files must be assets themselves (any file in the folder is, as
+/// plain [`AssetKind::Data`] unless its name says otherwise), so they are
+/// read the same way from loose folders and packs, and get packed. The
+/// database remembers what was read or looked up and reloads the asset
+/// when one of those files changes: any change to a file it
+/// [read](LoadContext::read), and for a file it only
+/// [looked up](LoadContext::handle), a change to which asset is at that
+/// path (one added, removed, renamed, or given a new GUID or kind), since
+/// the handle it holds is still good when only the bytes change.
+pub struct LoadContext<'a> {
+    db: &'a AssetDb,
+    path: &'a str,
+    read: Mutex<BTreeMap<String, Dependency>>,
+}
+
+/// How a loading asset used another file (see [`LoadContext`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Dependency {
+    /// It only looked up which asset is at the path.
+    Lookup,
+    /// It read the file's bytes.
+    Read,
+}
+
+impl LoadContext<'_> {
+    /// The path of the asset being loaded.
+    pub fn path(&self) -> &str {
+        self.path
+    }
+
+    /// The bytes of the asset at `relative` (`/`-separated, `..` allowed)
+    /// from the folder of the one being loaded.
+    pub fn read(&self, relative: &str) -> Result<Cow<'static, [u8]>, AssetError> {
+        let path = self.note(relative, Dependency::Read)?;
+        if self.db.guid(&path).is_none() {
+            return Err(AssetError(format!(
+                "{path} (from `{relative}`) is not an asset: missing, or left out by {}",
+                crate::scan::IGNORE_FILE
+            )));
+        }
+        self.db.bytes_at(&path)
+    }
+
+    /// The handle of the `T` at `relative` (`/`-separated, `..` allowed)
+    /// from the folder of the one being loaded, without loading it: how a
+    /// glTF file's `textures/wood.png` becomes a [`Handle<Texture>`]. The
+    /// asset being loaded is reloaded if a different asset (or none) turns
+    /// up at that path later, so the path is remembered even when this
+    /// fails.
+    ///
+    /// [`Handle<Texture>`]: crate::Texture
+    pub fn handle<T: Asset>(&self, relative: &str) -> Result<Handle<T>, AssetError> {
+        let path = self.note(relative, Dependency::Lookup)?;
+        let guid = self.db.guid(&path).ok_or_else(|| {
+            AssetError(format!(
+                "{path} (from `{relative}`) is not an asset: missing, or left out by {}",
+                crate::scan::IGNORE_FILE
+            ))
+        })?;
+        match self.db.kind(guid) {
+            Some(kind) if kind == T::KIND => Ok(Handle::new(guid)),
+            kind => Err(AssetError(format!(
+                "{path} is a {}, not a {}",
+                kind.map_or("missing asset", AssetKind::name),
+                T::KIND.name()
+            ))),
+        }
+    }
+
+    /// Resolves `relative` and remembers it as a dependency.
+    fn note(&self, relative: &str, how: Dependency) -> Result<String, AssetError> {
+        let path = resolve(self.path, relative)?;
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = read.entry(path.clone()).or_insert(how);
+        *entry = (*entry).max(how);
+        Ok(path)
+    }
+}
+
+/// `relative` from the folder holding `from`, both `/`-separated paths
+/// under the asset root. Fails if it climbs out of the root.
+fn resolve(from: &str, relative: &str) -> Result<String, AssetError> {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in relative.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(AssetError(format!(
+                        "`{relative}` from {from} is outside the asset folder"
+                    )));
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
 /// What the database knows about one asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetInfo {
@@ -50,6 +155,11 @@ struct State {
     cache: BTreeMap<Guid, Arc<dyn Any + Send + Sync>>,
     /// Bumped each time an asset reloads, so users can spot it.
     versions: BTreeMap<Guid, u32>,
+    /// Bumped whenever any asset is added, reloaded or removed.
+    generation: u64,
+    /// The other files each cached asset read or looked up while loading
+    /// (see [`LoadContext`]): a change to one reloads it.
+    dependencies: BTreeMap<Guid, BTreeMap<String, Dependency>>,
     folders: BTreeSet<String>,
 }
 
@@ -86,8 +196,9 @@ impl AssetDb {
     pub fn packed(blob: &'static [u8]) -> Result<AssetDb, AssetError> {
         let mut state = State::default();
         for e in read_pack(blob)? {
-            let meta =
+            let mut meta =
                 Meta::from_ron(e.meta).map_err(|m| AssetError(format!("{}: {m}", e.path)))?;
+            meta.upgrade(e.path);
             state.add(e.path.to_owned(), meta, Some(e.data))?;
         }
         Ok(AssetDb::new(Source::Packed, state))
@@ -234,10 +345,20 @@ impl AssetDb {
             )));
         }
         let bytes = self.bytes(handle.guid)?;
-        let value = Arc::new(T::load(&bytes, &meta).map_err(|e| {
-            AssetError(format!("{}: {}", self.path(handle.guid).unwrap_or_default(), e.0))
-        })?);
-        self.write_state().cache.insert(handle.guid, value.clone());
+        let path = self.path(handle.guid).unwrap_or_default();
+        let files = LoadContext { db: self, path: &path, read: Mutex::default() };
+        let value = Arc::new(
+            T::load_with(&bytes, &meta, &files)
+                .map_err(|e| AssetError(format!("{path}: {}", e.0)))?,
+        );
+        let read = files.read.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.write_state();
+        state.cache.insert(handle.guid, value.clone());
+        if read.is_empty() {
+            state.dependencies.remove(&handle.guid);
+        } else {
+            state.dependencies.insert(handle.guid, read);
+        }
         Ok(value)
     }
 
@@ -247,6 +368,12 @@ impl AssetDb {
             .handle::<T>(path)
             .ok_or_else(|| AssetError(format!("no {} at {path}", T::KIND.name())))?;
         self.load(handle)
+    }
+
+    /// Changes whenever any asset is added, reloaded or removed: equal
+    /// generations mean every asset is as it was.
+    pub fn generation(&self) -> u64 {
+        self.read().generation
     }
 
     /// How many times the asset has been reloaded.
@@ -373,19 +500,25 @@ impl AssetDb {
     fn apply_paths(&self, paths: Vec<String>) -> Vec<AssetChange> {
         let Source::Loose(root) = &self.source else { return Vec::new() };
         let mut changes = Vec::new();
+        // Per change: whether a different asset (or none) is now at its
+        // path, which also reloads assets that only looked the path up.
+        let mut moved = Vec::new();
         for path in paths {
             let exists = root.join(&path).is_file();
             let mut state = self.write_state();
             if !exists {
                 if let Some(guid) = state.by_path.remove(&path) {
                     let entry = state.entries.remove(&guid).expect("indexed");
+                    state.generation += 1;
                     state.cache.remove(&guid);
+                    state.dependencies.remove(&guid);
                     changes.push(AssetChange {
                         guid,
                         path,
                         kind: entry.meta.importer.kind(),
                         removed: true,
                     });
+                    moved.push(true);
                 }
                 continue;
             }
@@ -398,21 +531,38 @@ impl AssetDb {
                 }
             };
             let mut state = self.write_state();
-            if let Some(old) = state.by_path.get(&path).copied()
-                && old != meta.guid
-            {
-                state.entries.remove(&old);
-            }
             let guid = meta.guid;
             let kind = meta.importer.kind();
+            let before = state.by_path.get(&path).copied();
+            let same = before.is_some_and(|old| {
+                old == guid && state.entries.get(&old).map(|e| e.meta.importer.kind()) == Some(kind)
+            });
+            if let Some(old) = before
+                && old != guid
+            {
+                state.entries.remove(&old);
+                state.generation += 1;
+            }
             state.by_path.insert(path.clone(), guid);
             state.entries.insert(guid, Entry { path: path.clone(), meta, packed: None });
             state.cache.remove(&guid);
             *state.versions.entry(guid).or_default() += 1;
+            state.generation += 1;
             changes.push(AssetChange { guid, path, kind, removed: false });
+            moved.push(!same);
         }
         if !changes.is_empty() {
-            self.write_state().folders = folders(root);
+            let mut state = self.write_state();
+            state.folders = folders(root);
+            let paths: Vec<(&str, bool)> =
+                changes.iter().zip(&moved).map(|(c, &m)| (c.path.as_str(), m)).collect();
+            let dependents = state.reload_dependents(&paths);
+            drop(state);
+            for d in dependents {
+                if !changes.iter().any(|c| c.guid == d.guid) {
+                    changes.push(d);
+                }
+            }
         }
         changes
     }
@@ -497,9 +647,13 @@ impl AssetDb {
         std::fs::rename(meta_path(&from), meta_path(&to)).map_err(|e| AssetError(e.to_string()))?;
         let mut state = self.write_state();
         state.by_path.remove(&old);
+        state.generation += 1;
         state.by_path.insert(new_path.to_owned(), guid);
         state.entries.get_mut(&guid).expect("listed").path = new_path.to_owned();
         state.folders = folders(root);
+        let changes = state.reload_dependents(&[(old.as_str(), true), (new_path, true)]);
+        drop(state);
+        self.applied.lock().unwrap_or_else(|e| e.into_inner()).extend(changes);
         Ok(())
     }
 
@@ -525,6 +679,7 @@ impl AssetDb {
         for (path, guid) in moved {
             let new_path = format!("{new}/{}", &path[prefix.len()..]);
             state.by_path.remove(&path);
+            state.generation += 1;
             state.by_path.insert(new_path.clone(), guid);
             state.entries.get_mut(&guid).expect("listed").path = new_path;
         }
@@ -541,12 +696,18 @@ impl AssetDb {
         let _ = std::fs::remove_file(meta_path(&full));
         let mut state = self.write_state();
         state.by_path.remove(&path);
+        state.generation += 1;
         let entry = state.entries.remove(&guid).expect("listed");
+        state.generation += 1;
         state.cache.remove(&guid);
+        state.dependencies.remove(&guid);
+        let dependents = state.reload_dependents(&[(path.as_str(), true)]);
         drop(state);
         let kind = entry.meta.importer.kind();
         let change = AssetChange { guid, path, kind, removed: true };
-        self.applied.lock().unwrap_or_else(|e| e.into_inner()).push(change);
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        applied.push(change);
+        applied.extend(dependents);
         Ok(())
     }
 
@@ -569,6 +730,39 @@ impl AssetDb {
 }
 
 impl State {
+    /// Drops the cached assets that depend on any of `paths` (see
+    /// [`LoadContext`]) and bumps their versions, as if they had changed.
+    /// Each path says whether a different asset (or none) is now there:
+    /// only then are assets that just looked it up reloaded.
+    fn reload_dependents(&mut self, paths: &[(&str, bool)]) -> Vec<AssetChange> {
+        let hit: Vec<Guid> = self
+            .dependencies
+            .iter()
+            .filter(|(_, deps)| {
+                paths.iter().any(|&(p, moved)| {
+                    deps.get(p).is_some_and(|&how| moved || how == Dependency::Read)
+                })
+            })
+            .map(|(guid, _)| *guid)
+            .collect();
+        let mut changes = Vec::new();
+        for guid in hit {
+            self.dependencies.remove(&guid);
+            self.cache.remove(&guid);
+            let Some(entry) = self.entries.get(&guid) else { continue };
+            let change = AssetChange {
+                guid,
+                path: entry.path.clone(),
+                kind: entry.meta.importer.kind(),
+                removed: false,
+            };
+            *self.versions.entry(guid).or_default() += 1;
+            self.generation += 1;
+            changes.push(change);
+        }
+        changes
+    }
+
     fn add(
         &mut self,
         path: String,
@@ -587,7 +781,15 @@ impl State {
 fn read_or_create_meta(root: &Path, path: &str) -> Result<Meta, AssetError> {
     let file = meta_path(&root.join(path));
     match std::fs::read_to_string(&file) {
-        Ok(text) => Meta::from_ron(&text).map_err(|e| AssetError(format!("{path}.meta: {e}"))),
+        Ok(text) => {
+            let mut meta =
+                Meta::from_ron(&text).map_err(|e| AssetError(format!("{path}.meta: {e}")))?;
+            if meta.upgrade(path) {
+                write_meta(root, path, &meta)?;
+                log::info!("updated {path}.meta: it imports as {:?} now", meta.importer.kind());
+            }
+            Ok(meta)
+        }
         Err(_) => {
             let meta = Meta::new_for(path);
             write_meta(root, path, &meta)?;
@@ -626,4 +828,19 @@ fn quoted_guids(text: &[u8]) -> Vec<Guid> {
         .filter_map(|hex| u128::from_str_radix(hex, 16).ok())
         .map(Guid)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    #[test]
+    fn relative_paths_resolve_from_the_assets_folder() {
+        assert_eq!(resolve("models/ship.gltf", "ship.bin").unwrap(), "models/ship.bin");
+        assert_eq!(resolve("models/ship.gltf", "./bin/a.bin").unwrap(), "models/bin/a.bin");
+        assert_eq!(resolve("models/a/ship.gltf", "../b.bin").unwrap(), "models/b.bin");
+        assert_eq!(resolve("ship.gltf", "ship.bin").unwrap(), "ship.bin");
+        assert_eq!(resolve("models/ship.gltf", "..\\x\\b.bin").unwrap(), "x/b.bin");
+        assert!(resolve("models/ship.gltf", "../../b.bin").is_err());
+    }
 }

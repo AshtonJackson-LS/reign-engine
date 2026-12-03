@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use reign::app::winit::event::WindowEvent;
 use reign::app::{App, Ctx, TickCtx};
-use reign::assets::{AssetDb, AssetKind, Guid, Handle};
+use reign::assets::{AnimationClip, AssetDb, AssetKind, Guid, Handle};
 use reign::behaviour::{Behaviours, Schedule};
 use reign::core::FxVec2;
 use reign::editor::{EditorApp, EditorRequests, PlayMode, SceneView, egui};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::Audio;
 use crate::code::Code;
-use crate::components::{Camera, Image, SpriteRenderer, TilemapRenderer};
+use crate::components::{Animator, Camera, Image, NamedClip, SpriteRenderer, TilemapRenderer};
 use crate::project_settings::ProjectSettings;
 use crate::runtime::{self, Keyboard, Scripts, World, schedule};
 use crate::view::{self, Sprites};
@@ -135,6 +135,8 @@ pub struct ReignEngine {
     audio: Audio,
     /// Whether the last frame was in Play, to hear it stop.
     was_playing: bool,
+    /// Playing and not paused: only then may a script lock the cursor.
+    unpaused: bool,
     code: Code,
     /// The Project Settings dialog.
     settings: ProjectSettings,
@@ -146,11 +148,44 @@ pub struct ReignEngine {
     scene_file: Option<PathBuf>,
     sprites: Sprites,
     view_origin: (f32, f32),
+    /// The game camera's zoom in that frame.
+    view_zoom: f32,
+    /// Uploads for the Material tab's preview renderer, apart from the
+    /// main renderer's.
+    preview: Sprites,
     /// What the Scene view's gizmos show.
     gizmos: crate::gizmos::Options,
+    /// The object a 3D handle is dragging, and its transform when it began.
+    drag_3d: Option<(ObjectId, crate::scene3d::Transform3D)>,
+    /// Mesh triangles for clicking objects in the 3D Scene view.
+    pick_meshes: crate::scene3d::PickMeshes,
 }
 
 impl ReignEngine {
+    /// The transform a 3D handle drag on `object` started from, noted when
+    /// it begins.
+    fn drag_start_3d(
+        &mut self,
+        object: ObjectId,
+        begin: bool,
+    ) -> Option<crate::scene3d::Transform3D> {
+        if begin || self.drag_3d.as_ref().is_none_or(|(id, _)| *id != object) {
+            let start = self.world.scene.get::<crate::scene3d::Transform3D>(object);
+            self.drag_3d = Some((object, start.cloned().unwrap_or_default()));
+        }
+        self.drag_3d.as_ref().map(|(_, t)| t.clone())
+    }
+
+    /// Gives `object` this transform; whether it changed.
+    fn set_transform_3d(&mut self, object: ObjectId, t: crate::scene3d::Transform3D) -> bool {
+        let scene = &mut self.world.scene;
+        if scene.get::<crate::scene3d::Transform3D>(object) == Some(&t) {
+            return false;
+        }
+        scene.insert(object, t);
+        true
+    }
+
     /// Takes up what Project Settings say about the editor's views.
     fn use_settings(&mut self, settings: &crate::settings::Settings) {
         self.background = view::background(settings.background);
@@ -171,6 +206,7 @@ impl ReignEngine {
             keyboard: Keyboard::default(),
             audio: Audio::default(),
             was_playing: false,
+            unpaused: false,
             code,
             settings: ProjectSettings::default(),
             background: view::background(crate::settings::DEFAULT_BACKGROUND),
@@ -179,7 +215,11 @@ impl ReignEngine {
             scene_file: None,
             sprites: Sprites::default(),
             view_origin: (0.0, 0.0),
+            view_zoom: 1.0,
+            preview: Sprites::default(),
             gizmos: crate::gizmos::Options::default(),
+            drag_3d: None,
+            pick_meshes: crate::scene3d::PickMeshes::default(),
         };
         app.use_settings(&crate::settings::Settings::read(&app.project.root));
         let path = scene.unwrap_or_else(|| app.project.start_scene());
@@ -230,12 +270,21 @@ impl App for ReignEngine {
             &self.registry,
             DB.get(),
         );
-        self.audio.play(events, DB.get());
+        self.audio.play(events, &self.world, DB.get());
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {
         self.sprites.note_scene(self.world.scenes_entered());
         self.view_origin = self.sprites.draw_game(r, &self.world.scene, DB.get(), self.background);
+        self.view_zoom = crate::view::camera_view(&self.world.scene).1;
+    }
+
+    fn mouse_motion(&mut self, _ctx: &mut Ctx, dx: f64, dy: f64) {
+        self.keyboard.mouse_motion(dx, dy);
+    }
+
+    fn late_update(&mut self, ctx: &mut Ctx, _frame: &reign::app::Frame) {
+        ctx.set_cursor_locked(self.unpaused && self.world.cursor_locked());
     }
 
     fn event(&mut self, _ctx: &mut Ctx, event: &WindowEvent) {
@@ -255,6 +304,7 @@ impl EditorApp for ReignEngine {
     }
 
     fn set_play_mode(&mut self, mode: PlayMode) {
+        self.unpaused = mode == PlayMode::Playing;
         if mode != PlayMode::Playing {
             self.keyboard.clear();
         }
@@ -328,29 +378,97 @@ impl EditorApp for ReignEngine {
         Some(self.view_origin)
     }
 
+    fn view_zoom(&self) -> f32 {
+        self.view_zoom
+    }
+
+    fn draw_material_preview(
+        &mut self,
+        r: &mut Renderer,
+        material: &reign::assets::Material,
+        setup: &reign::editor::PreviewSetup,
+    ) -> bool {
+        let Some(db) = DB.get() else { return false };
+        let cube = setup.shape == reign::editor::PreviewShape::Cube;
+        self.preview.draw_material_preview(r, db, material, cube, setup.light_yaw, setup.sky);
+        true
+    }
+
     fn draw_scene(&mut self, r: &mut Renderer, view: SceneView) -> bool {
         r.set_draw_scale(view.zoom);
         r.set_offset(-view.origin.0, -view.origin.1);
         self.view_origin = view.origin;
+        self.view_zoom = view.zoom;
         if let Some(db) = DB.get() {
             let (w, h) = view.size();
             let seen = [view.origin.0, view.origin.1, w, h];
             self.sprites.note_scene(self.world.scenes_entered());
-            self.sprites.draw_objects(r, &self.world.scene, db, seen);
+            self.sprites.refresh_probes_on_change = true;
+            self.sprites.draw_objects(r, &self.world.scene, db, seen, view.camera3d());
+            self.sprites.refresh_probes_on_change = false;
         }
         let (w, h) = view.size();
         let seen = [view.origin.0, view.origin.1, w, h];
+        // In 3D the ground grid stands in for the 2D origin and grid.
+        let mut options = self.gizmos;
+        if view.three_d {
+            (options.origin, options.grid) = (false, false);
+        }
         let gizmos = crate::gizmos::collect(
             &self.world.scene,
             &self.behaviours,
             DB.get(),
             seen,
             view.selected,
-            self.gizmos,
+            options,
         );
         crate::gizmos::draw(r, &gizmos, view.zoom);
+        if view.three_d && self.gizmos.show {
+            let show = crate::scene3d::Gizmos3D {
+                // The ground grid goes with the 2D origin's axes or grid.
+                grid: self.gizmos.origin || self.gizmos.grid,
+                cameras: self.gizmos.cameras,
+                lights: self.gizmos.lights,
+                colliders: self.gizmos.colliders,
+                selected_only: self.gizmos.selected_only,
+            };
+            let vp = view.orbit.view_projection();
+            crate::scene3d::draw_gizmos(r, &vp, &self.world.scene, view.selected, show);
+        }
         r.present(self.background);
         true
+    }
+
+    fn object_3d(&self, object: ObjectId) -> Option<([f32; 3], f32)> {
+        crate::scene3d::bounding_sphere(&self.world.scene, object)
+    }
+
+    fn move_3d(&mut self, object: ObjectId, begin: bool, offset: [f32; 3]) -> bool {
+        let Some(start) = self.drag_start_3d(object, begin) else { return false };
+        let moved = crate::scene3d::moved(&self.world.scene, object, &start, offset);
+        self.set_transform_3d(object, moved)
+    }
+
+    fn rotate_3d(&mut self, object: ObjectId, begin: bool, axis: [f32; 3], radians: f32) -> bool {
+        let Some(start) = self.drag_start_3d(object, begin) else { return false };
+        let turned = crate::scene3d::turned(&self.world.scene, object, &start, axis, radians);
+        self.set_transform_3d(object, turned)
+    }
+
+    fn scale_3d(&mut self, object: ObjectId, begin: bool, factors: [f32; 3]) -> bool {
+        let Some(start) = self.drag_start_3d(object, begin) else { return false };
+        self.set_transform_3d(object, crate::scene3d::scaled(&start, factors))
+    }
+
+    fn axes_3d(&self, object: ObjectId) -> Option<[[f32; 3]; 3]> {
+        let scene = &self.world.scene;
+        crate::scene3d::bounding_sphere(scene, object)?;
+        Some(crate::scene3d::world_axes(scene, object))
+    }
+
+    fn pick_3d(&mut self, origin: [f32; 3], dir: [f32; 3]) -> Option<Option<ObjectId>> {
+        let scene = &self.world.scene;
+        Some(crate::scene3d::pick(scene, origin, dir, &mut self.pick_meshes, DB.get()))
     }
 
     fn scene_view_ui(&mut self, ui: &mut egui::Ui) {
@@ -419,12 +537,18 @@ impl EditorApp for ReignEngine {
         items.push("2D Object/Physics/Static Platform".to_owned());
         items.push("2D Object/Tilemap".to_owned());
         items.push("2D Object/Text".to_owned());
+        items.extend(crate::scene3d::CREATE_ITEMS.iter().map(|&i| i.to_owned()));
         items
     }
 
     fn create(&mut self, item: &str, parent: Option<ObjectId>, at: (i32, i32)) -> Option<ObjectId> {
         if item == "2D Object/Tilemap" {
             return Some(self.create_tilemap(parent, at));
+        }
+        if let Some(id) = crate::scene3d::create(&mut self.world.scene, item, parent) {
+            // Where to find it in the 2D Scene view; 3D ignores it.
+            self.world.scene.set_world_position(id, FxVec2::from_px(at.0, at.1));
+            return Some(id);
         }
         if item == "2D Object/Text" {
             let scene = &mut self.world.scene;
@@ -493,31 +617,68 @@ impl EditorApp for ReignEngine {
         at: (i32, i32),
     ) -> Option<ObjectId> {
         let db = self.db()?;
-        let path = db.path(asset)?;
-        let name = Path::new(&path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.split('.').next().unwrap_or(n).to_owned())
-            .unwrap_or_else(|| "Object".into());
-        let component = match db.kind(asset)? {
-            AssetKind::Texture => None,
-            AssetKind::SpriteSheet => Some(sprite.unwrap_or_default().to_owned()),
-            _ => return None,
-        };
-        let scene = &mut self.world.scene;
-        let id = scene.spawn(sprite.map(str::to_owned).unwrap_or(name));
-        *scene.transform_mut(id)? = Transform::at_px(at.0, at.1);
-        match component {
-            None => {
-                scene.insert(id, Image { texture: Handle::new(asset) });
-            }
-            Some(sprite) => {
-                scene.insert(
-                    id,
-                    SpriteRenderer { sheet: Handle::new(asset), sprite, ..Default::default() },
-                );
-            }
-        }
-        Some(id)
+        object_from_asset(&mut self.world.scene, db, asset, sprite, at)
     }
+}
+
+/// What dropping an asset into the view makes, at `at`: an `Image` for a
+/// texture, a `SpriteRenderer` for a sprite sheet's sprite, and for an
+/// animation clip a `SpriteRenderer` on its sheet with an `Animator`
+/// playing it (also listed by name for `ctx.play_animation`). A 3D model
+/// (`.obj`, `.gltf`, `.glb`, `.fbx`) makes a `Transform3D` at the origin and
+/// a `MeshRenderer` drawing it, plus an `Animator3D` playing its first clip
+/// when it has animations. `None` for other assets.
+pub(crate) fn object_from_asset(
+    scene: &mut Scene,
+    db: &AssetDb,
+    asset: Guid,
+    sprite: Option<&str>,
+    at: (i32, i32),
+) -> Option<ObjectId> {
+    let path = db.path(asset)?;
+    let name = Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.split('.').next().unwrap_or(n).to_owned())
+        .unwrap_or_else(|| "Object".into());
+    let kind = db.kind(asset)?;
+    if kind == AssetKind::Mesh {
+        use crate::scene3d::{Animator3D, MeshRenderer, Transform3D};
+        let mesh: Handle<reign::assets::Mesh> = Handle::new(asset);
+        // A model that won't load still makes its object, so the error
+        // shows where it is drawn; it just gets no Animator3D.
+        let clip = db.load(mesh).ok().and_then(|m| m.animations.first().map(|a| a.name.clone()));
+        let id = scene.spawn(name);
+        scene.insert(id, Transform3D::default());
+        scene.insert(id, MeshRenderer { mesh, ..Default::default() });
+        if let Some(clip) = clip {
+            scene.insert(id, Animator3D { clip, ..Default::default() });
+        }
+        return Some(id);
+    }
+    if !matches!(kind, AssetKind::Texture | AssetKind::SpriteSheet | AssetKind::AnimationClip) {
+        return None;
+    }
+    let id = scene.spawn(sprite.map(str::to_owned).unwrap_or_else(|| name.clone()));
+    *scene.transform_mut(id)? = Transform::at_px(at.0, at.1);
+    match kind {
+        AssetKind::Texture => {
+            scene.insert(id, Image { texture: Handle::new(asset) });
+        }
+        AssetKind::SpriteSheet => {
+            let sprite = sprite.unwrap_or_default().to_owned();
+            scene.insert(
+                id,
+                SpriteRenderer { sheet: Handle::new(asset), sprite, ..Default::default() },
+            );
+        }
+        _ => {
+            let clip: Handle<AnimationClip> = Handle::new(asset);
+            let sheet = db.load(clip).map(|c| c.sheet).unwrap_or(Handle::NONE);
+            scene.insert(id, SpriteRenderer { sheet, ..Default::default() });
+            let named = NamedClip { name, clip };
+            scene.insert(id, Animator { clip, clips: vec![named], ..Default::default() });
+        }
+    }
+    Some(id)
 }

@@ -31,9 +31,9 @@ use reign_core::{FixedClock, TICK_HZ};
 use reign_render::{Renderer, VIEW_HEIGHT, VIEW_WIDTH, integer_viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Icon, Window, WindowId};
 
 pub use pads::{PadFrame, PadInput, Pads};
 
@@ -99,6 +99,11 @@ pub trait App {
     /// A window event: input, focus and so on. Close and resize have
     /// already been handled; redraws never arrive here.
     fn event(&mut self, _ctx: &mut Ctx, _event: &WindowEvent) {}
+
+    /// Raw mouse motion, in device counts (x right, y down). Unlike
+    /// `CursorMoved` it keeps coming while the cursor is locked, so it's
+    /// what mouse look reads.
+    fn mouse_motion(&mut self, _ctx: &mut Ctx, _dx: f64, _dy: f64) {}
 }
 
 /// The window, renderer and loop, outside the fixed tick.
@@ -162,6 +167,12 @@ impl Ctx<'_> {
     }
 
     /// Borderless fullscreen on the current monitor, or windowed.
+    /// Hides the cursor and holds it in place (for mouse look), or lets
+    /// it go. Cheap to call every frame: it only acts on a change.
+    pub fn set_cursor_locked(&self, locked: bool) {
+        set_cursor_locked(self.window, locked);
+    }
+
     pub fn set_fullscreen(&self, on: bool) {
         if !self.hosted && on != self.is_fullscreen() {
             self.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
@@ -253,6 +264,23 @@ where
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut shell = Shell { config, make: Some(make), running: None };
     event_loop.run_app(&mut shell).expect("run event loop");
+}
+
+/// [`Ctx::set_cursor_locked`] for hosts that hold the window themselves.
+pub fn set_cursor_locked(window: &Window, locked: bool) {
+    thread_local! { static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if LOCKED.with(|l| l.replace(locked)) == locked {
+        return;
+    }
+    if locked {
+        // macOS can lock; other platforms may only confine.
+        let _ = window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+    } else {
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+    }
+    window.set_cursor_visible(!locked);
 }
 
 /// Opens a window as `config` describes and a renderer for it. [`run`]
@@ -374,6 +402,14 @@ impl<A: App, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Shell<A, F> {
         }
         let (app, mut ctx) = running.ctx(event_loop);
         app.event(&mut ctx, &event);
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        let Some(running) = self.running.as_mut() else { return };
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            let (app, mut ctx) = running.ctx(event_loop);
+            app.mouse_motion(&mut ctx, dx, dy);
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

@@ -29,7 +29,7 @@ impl Simulation for Toy {
     fn step(&mut self, inputs: &[InputFrame]) {
         for (p, input) in inputs.iter().enumerate() {
             self.pos[p] += input.axis_x();
-            self.history = self.history.rotate_left(7) ^ input.bits() as u64;
+            self.history = self.history.rotate_left(7) ^ input.pack();
         }
     }
 
@@ -86,7 +86,7 @@ fn main() {
             if rng.range(0, 30) == 0 {
                 held = InputFrame::from_bits(rng.range(0, 0xFF) as u16);
             }
-            session.add_local_input(me, held.bits()).expect("local input");
+            session.add_local_input(me, held.pack()).expect("local input");
             match session.advance_frame() {
                 Ok(requests) => rollbacks += (reign_net::fulfil(&mut toy, requests) > 1) as u32,
                 Err(GgrsError::PredictionThreshold) => break,

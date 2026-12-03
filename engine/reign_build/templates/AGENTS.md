@@ -38,6 +38,8 @@ cargo run --bin <crate>-editor -- . --check           # do all scenes and prefab
 cargo run --bin <crate>-editor -- . --describe        # components, fields, defaults, inputs, tags, assets
 cargo run --bin <crate>-editor -- . --simulate 240    # play 2 seconds, print every object
 cargo run --bin <crate>-editor -- . --new-scene scenes/level2.scene.ron   # a new scene with a camera
+cargo run --bin <crate>-editor -- . --simulate 240 --screenshot shot.png  # ...and a picture of the end
+cargo run --bin <crate>-editor -- . --spawn Coin --set "Coin.position=(120, 40)" --set Coin.BoxCollider.is_trigger=true
 ```
 
 Without code, use the engine's editor instead:
@@ -46,21 +48,53 @@ Without code, use the engine's editor instead:
 {engine_cli} . --check
 ```
 
+To see compile errors as JSON, each with its file, line, column and
+message, run the engine's editor: it runs even while your code doesn't
+compile, which your own editor can't.
+
+```bash
+{engine_cli} . --check-code
+```
+
 `--simulate TICKS` runs at 120 ticks a second. Options:
 
 - `--scene scenes/level2.scene.ron`: a scene other than the start scene.
 - `--input "Right,Jump@30-45"`: actions to hold. `Name` holds it the whole
   time, `Name@30` presses it on tick 30, `Name@30-45` holds it from 30 to 45.
+- `Look:DX:DY` in `--input` moves the mouse that much each tick
+  (`Look:10:-5@0-59`), for testing mouse look.
 - `--every 60`: also print the objects every 60 ticks.
 - The output's `sounds` lists each sound with the tick it played on, so you
   can check a jump made its noise without hearing it.
 - `--watch Player,Coin`: only these objects, by name.
+- `--screenshot shot.png`: also draw the last tick into a PNG, as the
+  game's window shows it, then open the PNG to look. `--size 640x360`
+  picks its size (the game window's by default). Without `--simulate` it
+  draws the scene as it starts. Particles show as they start.
+
+Editing scenes: `--spawn NAME`, `--set TARGET=VALUE` and `--remove TARGET`
+change the start scene (or `--scene`) and save it, in the order given, so
+you never have to write ids by hand.
+
+- A target is `Object.Component.field` (`Player.Rigidbody.gravity_scale=2`,
+  `Player.BoxCollider.size=(16, 24)`), or the object's own `position`,
+  `name`, `tag`, `active` and `parent`. List items are numbers
+  (`Path.points.0=(1, 2)`); `#3` is the object at index 3 if names clash.
+- Setting a field of a component the object lacks adds the component;
+  `Player.Rigidbody=()` only adds it. `--remove Enemy.Rigidbody` takes one
+  off; `--remove Enemy` deletes the object and its children.
+- Values are as in scene files, but numbers needn't be quoted, colours may
+  be `#rrggbb`, asset fields take the asset's path, enums the variant's
+  name and layers their name.
+- If any edit fails, nothing is saved and the JSON says why. `--dry-run`
+  shows the result without saving. Run `--check` afterwards as usual.
 
 The first build compiles the engine and takes a few minutes. After that
 it's seconds.
 
 **The loop to work in:** edit, `--check`, `--simulate` with the input that
-exercises what you changed, read the positions and component values, repeat.
+exercises what you changed, read the positions and component values (and
+a `--screenshot` when how it looks matters), repeat.
 Run `--describe` first: it tells you every component and field that exists,
 so you never have to guess a name.
 
@@ -134,15 +168,20 @@ A scene is RON. Objects are listed parents before children.
   built-in shapes sheet: sprites `square`, `circle`, `triangle`, `diamond`,
   `hexagon`, `capsule`, `rounded_square`. Tint with
   `color: (r: 255, g: 80, b: 80, a: 255)`.
+- Circles: `"CircleCollider": (radius: 8)` collides and rolls like a ball; `friction` (percent) on a
+  Rigidbody or collider stops sliding. `/` and `\` tiles are slopes.
 - Text: `"Text": (text: "Score: 0", scale: 2, screen: true)` draws in the
   built-in font; `screen: true` pins it to the view, counting from its
-  top-left corner. `align` is `Left`, `Center` or `Right`.
+  top-left corner. `align` is `Left`, `Center` or `Right`. `effect: Shadow`
+  or `effect: Outline` (in `effect_color`, black by default) keeps it
+  readable over busy backgrounds.
 - Animation: `"Animator": (clip: "<anim GUID>", clips: [(name: "run", clip:
   "<anim GUID>")])` beside a `SpriteRenderer`. Clips are `*.anim.ron`:
   `(sheet: "<sheet GUID>", row: 0, mode: Loop, frames: [(cell: 0, ms: 100),
   (cell: 1, ms: 100)])`. A frame's `cell` is a grid cell in that row, or the
   sheet's nth sprite if the sheet has no grid.
-- Sound: `"AudioSource": (clip: "<wav GUID>", volume: 100, play_on_start: true)`.
+- Sound: `"AudioSource": (clip: "<wav GUID>", volume: 100, play_on_start: true)`;
+  `spatial: true` pans it by where the object is in the view.
   Sounds must be 16-bit PCM `.wav`.
 - Particles: `"ParticleSystem": (effect: "<particles GUID>", play_on_start: true)`
   plays a `*.particles.ron` effect at the object, following it. Effects are
@@ -156,6 +195,72 @@ A scene is RON. Objects are listed parents before children.
   nothing to show against. A sprite sheet with `normal` and `light_mask` PNGs (make them in the
   editor's Lighting tab: right-click the texture > Open in Lighting) is shaded by the lights using
   its normals; sprites without maps just get the soft disc. Lights are only drawn.
+- 3D: `"Transform3D": (position: (x: "0", y: "1", z: "0"), rotation: (x: "0", y: "45", z: "0"),
+  scale: (x: "1", y: "1", z: "1"))` places an object in 3D (**y is up** here, rotation in degrees;
+  a child's is relative to its parent's). `"MeshRenderer": (shape: Cube, color: (r: 200, g: 40,
+  b: 40, a: 255))` draws `Cube`, `Sphere` (one unit across) or `Plane` (a 10x10 floor).
+  `"Camera3D": (look_at: "Player")` views from its `Transform3D` (also `fov`, `orthographic`,
+  `size`, `near`, `far`, `priority`); `"DirectionalLight": (direction: (x: "-0.5", y: "-1",
+  z: "-0.25"))` lights every mesh and casts shadows. Meshes layer with sprites by `z`.
+  `MeshRenderer` also takes `mesh: "<.obj, .gltf or .glb GUID>"` and `material: "<.material.ron GUID>"`;
+  a material file is `(shader: Lit, base_color: (r, g, b, a), base_map: "<texture GUID>",
+  metallic: 0.0, smoothness: 0.5, surface: Opaque)` (every field optional). `"Light3D": (kind:
+  Spot, color: (r: 255, g: 220, b: 180, a: 255), intensity: "3", range: "8", angle: "40")`
+  beside a `Transform3D` is a point or spot light (a spot shines down -z).
+  `"Environment3D": ()` gives a sky gradient background and lighting; with
+  `ambient_occlusion: true` (and `ao_radius`, `ao_intensity`) creases and contact points darken. Up to 1024 lights a
+  frame, shaded per cluster of the view (Forward+), so many small lights are cheap.
+  For a walking 3D player with no code: GameObject > 3D Object > Character > Third Person Player
+  (`PlayerController3D`). In code, `ctx.move_character3d(me, motion)` / `ctx.simple_move3d(me,
+  velocity)` move a `CharacterController3D` like Unity's Move/SimpleMove.
+  To leave a mark where something hit: `ctx.spawn_decal3d("decals/hole.png", hit.point, hit.normal,
+  Fx::from_subpx(0, 64), 600)`, or put a `"Decal3D": (size: (1, 1, 1))` on an object.
+  `"Joint3D": (kind: Hinge, connected_body: "Frame", use_limits: true, max_angle: "90")` joins
+  3D bodies (empty `connected_body` is the world); listen for `msg.body.is("JointBreak")`.
+  A model (`.fbx`, `.gltf`, `.glb`, `.obj`) is a Mesh asset: set `MeshRenderer.mesh` to its GUID, and
+  `Animator3D.clip` to one of its animation names (an FBX clip is named after its take).
+  A `Rigidbody3D` with `freeze_rotation: false` tumbles and rolls; spin it with
+  `ctx.add_torque3d(me, FxVec3::from_units(0, 5, 0))`, read `ctx.angular_velocity3d(me)`.
+  `"AudioSource3D": (clip: "<wav GUID>", looping: true)` is a sound in the world, heard from
+  `"AudioListener3D": ()` on the camera or player; one-shots with
+  `ctx.play_sound3d("sounds/boom.wav", ctx.world_position3d(me))`.
+  `"NavMeshSurface": (size: (40, 10, 40))` over the level and `"NavAgent3D": (target: "Player")`
+  (with a `CapsuleCollider3D` and a Kinematic `Rigidbody3D`) make a walker that paths round
+  walls; `ctx.set_destination3d(me, point)`, then listen for `msg.body.is("DestinationReached")`.
+  `"OceanSpray": ()` next to an ocean tunes spray and foam; lights with `shadows` cast shafts in
+  volumetric fog.
+  `"Ocean3D": (amplitude: "2")` is a sea at its object's height; a `Rigidbody3D` with a 3D
+  collider and `"Buoyancy3D": ()` floats on it. `ctx.ocean_height3d(x, z)` reads the water.
+  `"FogVolume3D": (size: (20, 4, 20), density: "0.3")` is a box of drifting mist that moving
+  bodies part; `Environment3D`'s `height_fog: true` and `volumetric_fog: true` add ground fog and
+  light shafts from a low sun.
+  `"Clouds": (coverage: "0.4", cloud_type: 80)` are volumetric (`volumetric: false` for a flat
+  layer); 0.3 coverage is fair weather, 0.9 overcast.
+  `"DayNightCycle": (time_of_day: "1080", day_length_seconds: 600)` and `"Clouds": ()` beside
+  the `DirectionalLight` make a moving sun, sky colours, a night with stars, and drifting
+  clouds; `ctx.time_of_day()` / `ctx.set_time_of_day(Fx::from_px(18 * 60))`, and the cycle's
+  object hears `msg.body.is("Sunset")`.
+  `"WindZone": (main: "1.5", pulse_magnitude: "1")` blows foliage and 3D particles about;
+  grass parts round moving bodies, or anything with `"FoliageBender": (radius: "1")`.
+  `"PostProcess": (depth_of_field: Bokeh, focus_on: "Player", aperture: "2")` adds camera effects
+  to the whole frame, 2D too: depth of field (`Gaussian` ranges, or 2D by layer with
+  `layer_blur`, `focus_layer`), `tonemapping: Aces`, `temperature`, `chromatic_aberration`,
+  `lens_distortion`.
+  `"Terrain3D": (size: (64, 8, 64), seed: 3)` is hilly ground (or a greyscale `heightmap`)
+  that bodies stand on; `ctx.terrain_height3d(x, z)` reads its height.
+  `"LodGroup": ()` beside a `MeshRenderer` draws simpler copies as it gets smaller on screen
+  and none below 1% (`levels: [(screen_percent: 50, detail: 100), ...]`: `detail` is the
+  percent of triangles kept, or give a level its own `mesh`; hidden objects still cast shadows). `"Foliage": (area: (20, 20), count: 2000, snap_to_ground: true)` scatters grass
+  (or `mesh`/`shape`) around the object, swaying in the `wind`. `"ParticleSystem3D": (effect:
+  "<.particles.ron GUID>", pixels_per_unit: 32)` plays a particle effect in 3D.
+  `"Animator3D": (clip: "Walk")` beside a `MeshRenderer` with a rigged glTF plays its animation
+  (also `playing`, `looping`, `speed` in percent). `controller: "<guid>"` hands the choice of
+  clip to an animator controller (`*.controller.ron`: `parameters`, `states` with a `clip`, and
+  `transitions` with `conditions`, `exit_percent` and `fade_ms`; see the comments in a new one
+  from Project > Create > Animator Controller). A state's `blend` mixes clips by a parameter
+  (`blend: Some((parameter: "Speed", clips: [(clip: "Walk", at: 0), (clip: "Run", at: 100)]))`),
+  and its `events` (`[(percent: 50, message: "Footstep")]`) arrive in `on_message` as the clip
+  passes them. `--check` reports a controller's mistakes.
 - A `BoxCollider` is centred on the object. With a `Rigidbody` the object
   moves (Dynamic falls, Kinematic moves by its velocity, Static never
   moves); without one it's solid scenery.
@@ -179,7 +284,11 @@ What a script can call (`ctx` is the `&mut Ctx`):
 | `ctx.axis_x()`, `ctx.axis_y()` | -1, 0 or 1 from the Left/Right and Up/Down actions |
 | `ctx.action("Jump")`, `ctx.action_pressed("Jump")` | Held; went down this tick |
 | `ctx.action_buffered("Jump", 12)`, `ctx.consume_action("Jump")` | Pressed in the last 12 ticks; use it up |
+| `ctx.mouse_delta()` | Mouse motion this tick (`FxVec2`, device counts, y down), recorded with the input so replays match |
+| `ctx.lock_cursor(true)` | Hide the cursor and hold it in place for mouse look (released when Play stops) |
 | `ctx.touching(id)` | Objects it's in contact with |
+| `ctx.drop_through(id)` | Fall through one-way platforms for a quarter second (Down + Jump) |
+| `ctx.is_touching(a, b)`, `ctx.touches_anything(id)` | The same as yes or no, without making a list |
 | `ctx.send(id, Message::with("Hit", 3))`, `ctx.broadcast(Message::new("Reset"))` | Messages, received in `on_message` |
 | `msg.body.is("Hit")`, `msg.body.value()`, `msg.from` | Reading a message |
 | `ctx.find("Player")` | The first object with that name, or `None` |
@@ -190,13 +299,26 @@ What a script can call (`ctx` is the `&mut Ctx`):
 | `ctx.play_animation(id, "run")`, `ctx.animation_finished(id)` | Switch an `Animator` to a named clip (safe every tick) |
 | `ctx.set_text(id, format!("Score: {n}"))` | Change what a `Text` says |
 | `ctx.play_sound("sounds/jump.wav")`, `ctx.play(id)` | A sound by path in `assets/`; an object's `AudioSource` |
+| `ctx.play_sound_at("sounds/boom.wav", at)` | A sound panned by where `at` is in the view |
+| `ctx.set_volumes(master, music, effects)` | The player's volumes in percent (an options menu) |
 | `ctx.play_music("music/theme.wav")`, `ctx.stop_music()` | Looping music |
 | `ctx.play_particles(id)`, `ctx.stop_particles(id)` | Start an object's `ParticleSystem` again; stop it emitting |
 | `fn gizmos(scene: &Scene, me: ObjectId, g: &mut Gizmos)` in `impl Behaviour<World>` | Lines drawn in the editor's Scene view while stopped: `g.set_color(..)`, `g.line`, `g.rect`, `g.circle`, `g.arrow`, `g.cross`, `g.polyline`. Never drawn in Play |
 | `ctx.clear_trail(id)` | Empty an object's `TrailRenderer` (after a teleport) |
 | `ctx.load_scene("scenes/level2.scene.ron")` | Go to another scene when this tick ends |
+| `ctx.keep_across_scenes(id)` | Bring an object (and its children) into every scene loaded after; it gets a new id, so `ctx.find` it again |
 | `ctx.rng()` | The only allowed source of randomness |
 | `ctx.tick()` | Ticks since the game started |
+| `ctx.position3d(id)`, `ctx.set_position3d(id, at)`, `ctx.translate3d(id, delta)` | A 3D object's position (`FxVec3`, relative to its parent; setting adds a `Transform3D`) |
+| `ctx.world_position3d(id)`, `ctx.distance3d(a, b)` | Where a 3D object is in the world; how far apart two are |
+| `ctx.rotation3d(id)`, `ctx.set_rotation3d(id, degrees)`, `ctx.rotate3d(id, delta)` | A 3D object's angles in degrees, kept in (-180, 180] |
+| `ctx.forward3d(id)`, `ctx.right3d(id)`, `ctx.up3d(id)` | Which way it faces (-z), its right and up, one unit long in the world |
+| `ctx.look_at3d(id, point)` | Turn it to face a world point (no roll) |
+| `ctx.raycast3d(origin, direction, max_distance, mask, include_triggers)` | Nearest 3D collider entered: `Option<RaycastHit3D>` (`object`, world `point`/`normal`, `distance`); direction is normalized and shapes containing the origin are ignored |
+| `ctx.move_and_slide3d(id, velocity)` | One tick of world-space movement, slides on solids; returns `MoveResult3D { velocity, grounded }`, adds no gravity |
+| `ctx.play_animation3d(id, "Run", fade_seconds)` | Crossfade an `Animator3D` to a clip (safe every tick); `"AnimationFinished"` arrives when a clip that doesn't loop ends |
+| `ctx.set_anim_param3d(id, "Speed", n)`, `ctx.set_anim_trigger3d(id, "Jump")`, `ctx.anim_param3d(id, name)`, `ctx.anim_state3d(id)` | Drive an `Animator3D`'s controller and read its state |
+| `Fx::sin_deg`, `cos_deg`, `Fx::atan2_deg(y, x)`, `sqrt`; `FxVec3::dot`, `cross`, `length`, `normalize`, `lerp` | Deterministic maths: never use `f32` in game state |
 
 Animation events arrive in `on_message` as messages named after the
 frame's event (`msg.body.is("step")`), and `"AnimationFinished"` when a clip
@@ -204,16 +326,30 @@ that doesn't loop ends.
 
 Physics events arrive in `on_message` as `Message::CollisionEnter(other)`,
 `CollisionExit`, `TriggerEnter` and `TriggerExit`. One of the two objects
-needs a `Rigidbody`; a collider with `is_trigger: true` overlaps instead of
-blocking.
+needs a non-static `Rigidbody` (2D) or `Rigidbody3D` (3D); a collider with
+`is_trigger: true` overlaps instead of blocking. The two physics worlds do not
+collide with each other.
+
+For 3D physics, put `Rigidbody3D` and `BoxCollider3D` (`size: FxVec3`),
+`SphereCollider3D` (`radius: Fx`) or `CapsuleCollider3D` (`radius`, total `height`,
+`axis: X/Y/Z`) on the same object as `Transform3D`. A collider alone is static.
+Colliders have local `offset`, `is_trigger`, `layer`, `mask`, and percentage
+`friction`/`bounciness`. The body has `body_type`, `mass`, `gravity_scale`, `drag`,
+world `velocity` and read-only `grounded`. 3D gravity pulls in **negative y**
+(9.81 units/s²). Rotations are frozen; colliders on children do not join an
+ancestor's body. Fractional motion survives rollback and saving.
+For `move_and_slide3d` characters, use a Kinematic body with stored velocity zero
+and keep the returned velocity/grounded in your script. The helper adds no gravity;
+setting a moving body's velocity as well causes a second move in the physics stage.
 
 ### Rules
 
-- **No floats** in components: use `Fx` (`Fx::from_px(120)`) and `FxVec2`.
+- **No floats** in components: use `Fx` (`Fx::from_px(120)`), `FxVec2` and `FxVec3`.
   No `HashMap` or `HashSet`: use `Vec` or `BTreeMap`. Everything a script
   remembers lives in its component's fields.
 - **Speeds are per second.** One tick's worth is `speed / TICKS_PER_SECOND`.
-- **Up is negative y.** A jump is `velocity.y = -jump_speed`.
+- **2D up is negative y.** A 2D jump is `velocity.y = -jump_speed`.
+  **3D up is positive y**; a 3D jump uses positive y velocity.
 - Derive exactly `Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize,
   Component`, add `#[serde(default)]` and implement `Default`.
 - Renaming a component or a field breaks scenes that use it. Update the
@@ -244,3 +380,10 @@ closes one eighth of the gap each tick. Enable `bounded` and set `min` and
 `max` to limit the camera centre in world coordinates. The highest active
 `priority` supplies the Game view. Ties use the lowest object ID, and other
 active cameras keep following their targets.
+
+A Camera's `zoom` is a percent: 200 shows the world twice as big (and half
+as much of it), 50 half as big. Text with `screen` on keeps its size and
+place.
+
+A Camera's `background` (`Some((r: 20, g: 30, b: 50, a: 255))`) replaces
+the project's background colour while it's the camera showing the game.

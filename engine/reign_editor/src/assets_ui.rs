@@ -68,6 +68,64 @@ impl Thumbs {
         image
     }
 
+    /// A material's preview sphere, drawn again when it or its maps change.
+    fn material(&mut self, ctx: &egui::Context, db: &AssetDb, guid: Guid) -> Option<TextureHandle> {
+        let material = db.load(Handle::<reign_assets::Material>::new(guid)).ok()?;
+        let maps = [
+            material.base_map,
+            material.normal_map,
+            material.metallic_map,
+            material.occlusion_map,
+            material.emission_map,
+        ];
+        // One number for the material and every map's version.
+        let version = maps.iter().fold(db.version(guid), |v, h| {
+            v.wrapping_mul(31).wrapping_add(if h.is_none() { 0 } else { db.version(h.guid) + 1 })
+        });
+        if let Some((seen, image)) = self.images.get(&guid)
+            && *seen == version
+        {
+            return image.clone();
+        }
+        let load = |h: Handle<Texture>| if h.is_none() { None } else { db.load(h).ok() };
+        let [base, normal, metallic, occlusion, emission] = maps.map(load);
+        let images = crate::material_preview::PreviewMaps {
+            base: base.as_deref().map(|t| &t.image),
+            normal: normal.as_deref().map(|t| &t.image),
+            metallic: metallic.as_deref().map(|t| &t.image),
+            occlusion: occlusion.as_deref().map(|t| &t.image),
+            emission: emission.as_deref().map(|t| &t.image),
+        };
+        const SIZE: u32 = 64;
+        let rgba = crate::material_preview::render(&material, images, &Default::default(), SIZE);
+        let pixels = egui::ColorImage::from_rgba_unmultiplied([SIZE as usize; 2], &rgba);
+        let image = Some(ctx.load_texture(
+            format!("material {guid}"),
+            pixels,
+            egui::TextureOptions::LINEAR,
+        ));
+        self.images.insert(guid, (version, image.clone()));
+        image
+    }
+
+    /// A mesh's silhouette, shaded, drawn again when it changes.
+    fn mesh(&mut self, ctx: &egui::Context, db: &AssetDb, guid: Guid) -> Option<TextureHandle> {
+        let version = db.version(guid);
+        if let Some((seen, image)) = self.images.get(&guid)
+            && *seen == version
+        {
+            return image.clone();
+        }
+        let image = db.load(Handle::<reign_assets::Mesh>::new(guid)).ok().map(|mesh| {
+            const SIZE: u32 = 64;
+            let rgba = crate::material_preview::mesh_thumbnail(&mesh, SIZE);
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([SIZE as usize; 2], &rgba);
+            ctx.load_texture(format!("mesh {guid}"), pixels, egui::TextureOptions::LINEAR)
+        });
+        self.images.insert(guid, (version, image.clone()));
+        image
+    }
+
     /// The image that best stands for an asset: its own, or its sheet's,
     /// tileset's or font's texture.
     pub fn preview(
@@ -76,6 +134,11 @@ impl Thumbs {
         db: &AssetDb,
         info: &AssetInfo,
     ) -> Option<TextureHandle> {
+        match info.kind {
+            AssetKind::Material => return self.material(ctx, db, info.guid),
+            AssetKind::Mesh => return self.mesh(ctx, db, info.guid),
+            _ => {}
+        }
         let texture = match info.kind {
             AssetKind::Texture => Some(info.guid),
             AssetKind::SpriteSheet => {
@@ -105,6 +168,8 @@ pub enum Open {
     Slicer(Guid),
     Animation(Guid),
     Particles(Guid),
+    /// The Material editor.
+    Material(Guid),
     /// Make and edit a texture's normal map and light mask.
     Lighting(Guid),
     /// Prefab Mode.
@@ -291,6 +356,41 @@ fn new_particle_effect(db: &AssetDb, state: &mut ProjectState) {
     });
 }
 
+/// Makes a new material in the folder being shown, and opens it in the
+/// Material editor.
+fn new_material(db: &AssetDb, state: &mut ProjectState) {
+    let path = crate::material_editor::new_material_path(&state.folder, |p| db.guid(p).is_some());
+    let text = reign_assets::Material::default().to_ron();
+    state.status = Some(match db.create(&path, text.as_bytes()) {
+        Ok(guid) => {
+            state.selected = Some(guid);
+            state.open = Some(Open::Material(guid));
+            format!("Created {path}")
+        }
+        Err(e) => format!("Couldn't create {path}: {e}"),
+    });
+}
+
+/// A new `*.controller.ron` in the open folder, from the commented starter.
+fn new_animator_controller(db: &AssetDb, state: &mut ProjectState) {
+    let free = |n: u32| {
+        let name = if n == 1 { "New Animator".to_owned() } else { format!("New Animator {n}") };
+        if state.folder.is_empty() {
+            format!("{name}.controller.ron")
+        } else {
+            format!("{}/{name}.controller.ron", state.folder)
+        }
+    };
+    let path = (1..).map(free).find(|p| db.guid(p).is_none()).expect("some number is free");
+    state.status = Some(match db.create(&path, reign_assets::animator::STARTER.as_bytes()) {
+        Ok(guid) => {
+            state.selected = Some(guid);
+            format!("Created {path}: edit it as text")
+        }
+        Err(e) => format!("Couldn't create {path}: {e}"),
+    });
+}
+
 fn kind_color(kind: AssetKind) -> Color32 {
     match kind {
         AssetKind::Texture => Color32::from_rgb(110, 170, 230),
@@ -304,6 +404,8 @@ fn kind_color(kind: AssetKind) -> Color32 {
         AssetKind::Prefab => Color32::from_rgb(90, 160, 240),
         AssetKind::MoveSet => Color32::from_rgb(240, 90, 90),
         AssetKind::ParticleEffect => Color32::from_rgb(255, 140, 190),
+        AssetKind::Mesh | AssetKind::Material => Color32::from_rgb(150, 200, 230),
+        AssetKind::AnimatorController => Color32::from_rgb(230, 150, 90),
         AssetKind::Data => Color32::GRAY,
     }
 }
@@ -348,6 +450,14 @@ pub fn project(ui: &mut Ui, db: &AssetDb, state: &mut ProjectState) {
                 }
                 if ui.button("Particle Effect").clicked() {
                     new_particle_effect(db, state);
+                    ui.close();
+                }
+                if ui.button("Material").clicked() {
+                    new_material(db, state);
+                    ui.close();
+                }
+                if ui.button("Animator Controller").clicked() {
+                    new_animator_controller(db, state);
                     ui.close();
                 }
             });
@@ -685,6 +795,7 @@ fn asset_cell(
             AssetKind::SpriteSheet | AssetKind::Texture => Some(Open::Slicer(info.guid)),
             AssetKind::AnimationClip => Some(Open::Animation(info.guid)),
             AssetKind::ParticleEffect => Some(Open::Particles(info.guid)),
+            AssetKind::Material => Some(Open::Material(info.guid)),
             AssetKind::Prefab => Some(Open::Prefab(info.guid)),
             AssetKind::Scene => Some(Open::Scene(info.guid)),
             _ => None,
@@ -709,6 +820,10 @@ fn asset_cell(
             }
             AssetKind::ParticleEffect if ui.button("Open in Particle editor").clicked() => {
                 state.open = Some(Open::Particles(info.guid));
+                ui.close();
+            }
+            AssetKind::Material if ui.button("Open in Material editor").clicked() => {
+                state.open = Some(Open::Material(info.guid));
                 ui.close();
             }
             AssetKind::Prefab if ui.button("Open in Prefab Mode").clicked() => {
@@ -993,6 +1108,9 @@ pub fn inspector(ui: &mut Ui, db: &AssetDb, state: &mut ProjectState, guid: Guid
         }
         AssetKind::ParticleEffect if ui.button("Open in Particle editor").clicked() => {
             state.open = Some(Open::Particles(guid));
+        }
+        AssetKind::Material if ui.button("Open in Material editor").clicked() => {
+            state.open = Some(Open::Material(guid));
         }
         _ => {}
     }

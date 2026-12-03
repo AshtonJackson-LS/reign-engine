@@ -17,7 +17,7 @@ mod serde_impls;
 pub use checksum::checksum;
 pub use clock::FixedClock;
 pub use decimal::ParseFxError;
-pub use fixed::{Fx, FxVec2};
+pub use fixed::{Fx, FxVec2, FxVec3};
 pub use input::{Button, InputBuffer, InputFrame};
 pub use rng::Rng;
 

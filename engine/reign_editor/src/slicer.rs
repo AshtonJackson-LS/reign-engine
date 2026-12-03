@@ -135,7 +135,12 @@ impl Slicer {
                             density,
                             ..SpriteSheet::default()
                         };
-                        let base = path.strip_suffix(".png").unwrap_or(&path);
+                        // hero.png and hero.jpg both make hero.sheet.ron.
+                        let lower = path.to_ascii_lowercase();
+                        let base = [".png", ".jpeg", ".jpg"]
+                            .iter()
+                            .find(|ext| lower.ends_with(*ext))
+                            .map_or(path.as_str(), |ext| &path[..path.len() - ext.len()]);
                         Some((None, format!("{base}.sheet.ron"), sheet))
                     }
                 }

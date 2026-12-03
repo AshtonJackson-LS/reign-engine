@@ -3,7 +3,7 @@
 //! ```text
 //! reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
 //! reign-engine [PROJECT_DIR] --export OUT_DIR
-//! reign-engine [PROJECT_DIR] --check | --describe | --simulate TICKS
+//! reign-engine [PROJECT_DIR] --check | --describe | --simulate TICKS | --screenshot FILE
 //! ```
 //!
 //! A project is a folder with an `assets/` directory. Scenes live in
@@ -11,8 +11,9 @@
 //! (making an empty one if needed) unless `--scene` names another. Without
 //! `PROJECT_DIR` it uses `~/ReignProjects/Default`. `--export` builds the
 //! game into `OUT_DIR` as Scripts → Export Game does, with no window.
-//! `--check`, `--describe` and `--simulate` also open no window and print
-//! JSON: see [`headless`].
+//! `--check`, `--describe`, `--simulate`, `--screenshot` and the scene edits
+//! (`--spawn`, `--set`, `--remove`) also open no window and print JSON: see
+//! [`headless`].
 //!
 //! A project with code is a Rust crate whose binary is its own editor: it
 //! calls [`run`] with the [`Scripts`] that `reign_build` generates from
@@ -24,27 +25,45 @@
 // `use reign_engine::prelude::*;` as a project's code does.
 extern crate self as reign_engine;
 
+mod animation3d;
 mod audio;
+pub mod audio3d;
+pub mod clouds;
 mod code;
 mod components;
+pub mod daynight;
+pub mod decal;
 mod editor;
 mod exe_icon;
 mod export;
+pub mod fog3d;
+mod foliage;
 mod font;
 mod gizmos;
 pub mod headless;
 pub mod icon;
 mod input;
+mod lod;
+pub mod navmesh;
+pub mod ocean;
+pub mod ocean_spray;
 mod particles;
+mod particles3d;
 pub mod physics;
+pub mod physics3d;
 mod player;
 mod project_settings;
 mod runtime;
+pub mod scene3d;
+pub mod scene_edit;
+mod script3d;
 mod settings;
 mod starter;
+pub mod terrain;
 mod tilemap_assets;
 mod trail;
 mod view;
+pub mod wind;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -54,12 +73,33 @@ use reign::app::AppConfig;
 use reign::assets::AssetDb;
 use reign::editor::{EditorConfig, init_logger, run_editor};
 
+pub use audio3d::{AudioListener3D, AudioSource3D, Rolloff};
+pub use clouds::Clouds;
 pub use components::{
     AmbientLight, Animator, AudioSource, Camera, Image, Light2D, NamedClip, ParticleSystem,
-    SpriteRenderer, Text, TextAlign, TilemapRenderer, TrailPoint, TrailRenderer,
+    SpriteRenderer, Text, TextAlign, TextEffect, TilemapRenderer, TrailPoint, TrailRenderer,
 };
+pub use daynight::DayNightCycle;
+pub use decal::Decal3D;
+pub use fog3d::{FogVolume3D, VolumetricQuality};
+pub use foliage::Foliage;
+pub use navmesh::{NavAgent3D, NavMeshSurface, NavStatus};
+pub use ocean::{Buoyancy3D, Ocean3D};
+pub use ocean_spray::OceanSpray;
+pub use particles3d::ParticleSystem3D;
+pub use physics3d::{
+    BoxCollider3D, CapsuleAxis, CapsuleCollider3D, Joint3D, JointKind, MoveResult3D, RaycastHit3D,
+    Rigidbody3D, SphereCollider3D,
+};
+pub use physics3d::{CharacterController3D, PlayerController3D, PlayerMode};
 pub use player::{GAME_FILE, GameInfo, PACK_FILE};
 pub use runtime::{Ctx, CtxExt, Event, Message, Scripts, TICKS_PER_SECOND, World};
+pub use scene3d::{
+    Animator3D, Blended, Camera3D, DirectionalLight, Environment3D, Fade, FogKind, Light3D,
+    LightKind, LodGroup, LodLevel, MeshRenderer, ReflectionProbe3D, Shape, Transform3D,
+};
+pub use terrain::Terrain3D;
+pub use wind::{FoliageBender, WindMode, WindZone};
 
 use editor::{Project, ReignEngine};
 
@@ -69,33 +109,65 @@ pub(crate) static DB: OnceLock<AssetDb> = OnceLock::new();
 /// Everything a component file needs: `use reign_engine::prelude::*;`.
 pub mod prelude {
     pub use reign::assets::{
-        AnimationClip, AudioClip, Font, Handle, ParticleEffect, SpriteSheet, Texture, Tilemap,
+        AnimationClip, AnimatorController, AudioClip, Font, Handle, Material, Mesh, ParticleEffect,
+        SpriteSheet, Texture, Tilemap,
     };
     pub use reign::behaviour::{Behaviour, Envelope, To};
-    pub use reign::core::{Button, Fx, FxVec2};
+    pub use reign::core::{Button, Fx, FxVec2, FxVec3};
     pub use reign::scene::{Component, Gizmos, ObjectId, Reflect, Rgba8, Scene, Transform};
     pub use serde::{Deserialize, Serialize};
 
-    pub use crate::physics::{BodyType, BoxCollider, Rigidbody, TilemapCollider};
+    pub use crate::Decal3D;
+    pub use crate::physics::{BodyType, BoxCollider, CircleCollider, Rigidbody, TilemapCollider};
+    pub use crate::physics3d::{
+        BoxCollider3D, CapsuleAxis, CapsuleCollider3D, Joint3D, JointKind, MoveResult3D,
+        RaycastHit3D, Rigidbody3D, SphereCollider3D,
+    };
     pub use crate::{
         AmbientLight, Animator, AudioSource, Camera, Ctx, CtxExt, Image, Light2D, Message,
-        NamedClip, ParticleSystem, SpriteRenderer, TICKS_PER_SECOND, Text, TextAlign,
+        NamedClip, ParticleSystem, SpriteRenderer, TICKS_PER_SECOND, Text, TextAlign, TextEffect,
         TilemapRenderer, TrailRenderer, World,
     };
+    pub use crate::{
+        Animator3D, Camera3D, DirectionalLight, Environment3D, FogKind, FogVolume3D, Foliage,
+        Light3D, LightKind, LodGroup, LodLevel, MeshRenderer, ParticleSystem3D, ReflectionProbe3D,
+        Shape, Terrain3D, Transform3D, VolumetricQuality,
+    };
+    pub use crate::{AudioListener3D, AudioSource3D, Rolloff};
+    pub use crate::{Buoyancy3D, Ocean3D, OceanSpray};
+    pub use crate::{CharacterController3D, PlayerController3D, PlayerMode};
+    pub use crate::{Clouds, DayNightCycle, FoliageBender, WindMode, WindZone};
+    pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
 }
 
 const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
        reign-engine [PROJECT_DIR] --export OUT_DIR
        reign-engine [PROJECT_DIR] --check
        reign-engine [PROJECT_DIR] --describe
+       reign-engine [PROJECT_DIR] --check-code
        reign-engine [PROJECT_DIR] --simulate TICKS [--scene ASSET_PATH] [--input SPEC] [--every TICKS] [--watch NAMES]
+                                  [--screenshot FILE] [--size WIDTHxHEIGHT] [--bench FRAMES]
+       reign-engine [PROJECT_DIR] --bench FRAMES [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
+       reign-engine [PROJECT_DIR] --screenshot FILE [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --new-scene ASSET_PATH
+       reign-engine [PROJECT_DIR] [--scene ASSET_PATH] (--spawn NAME | --set TARGET=VALUE | --remove TARGET)... [--dry-run]
   --check     load every scene and prefab; print problems as JSON (exit 1 on errors)
+  --check-code compile the project's code (cargo check); print errors and warnings with file and
+              line as JSON (exit 1 if it doesn't compile)
   --describe  print components, fields, input actions, scenes and assets as JSON
   --simulate  play a scene for TICKS ticks (120 a second) with no window; print the objects as JSON
   --input     held actions: Name, Name@TICK or Name@FROM-TO, comma separated (Right,Jump@30-45)
   --every     also print the objects every that many ticks
   --watch     only these objects, by name, comma separated
+  --screenshot draw the last tick (or, without --simulate, the scene as it starts) into a PNG,
+              as the game's window shows it
+  --size      the screenshot's size in pixels (default: the game window's, from Project Settings)
+  --bench     draw the last tick FRAMES times on the GPU; print frame times and draw-call counts
+  --spawn     add an object called NAME to the scene
+  --set       set a field: Object.Component.field=value, or Object.position / name / tag / active /
+              parent; adds the component if it's missing (Player.Rigidbody.gravity_scale=2)
+  --remove    remove an object (and its children) or one of its components (Enemy.Rigidbody)
+  --dry-run   apply the edits and print the result without saving
   --new-scene make a scene with a Main Camera, like Scene > New Scene (scenes/level2.scene.ron;
               a bare name goes in scenes/)";
 
@@ -115,6 +187,9 @@ pub fn run(scripts: Scripts) {
     let mut export_to = None;
     let mut headless = None;
     let (mut sim_input, mut sim_every, mut sim_watch) = (None, None, Vec::new());
+    let (mut screenshot, mut shot_size) = (None, None);
+    let mut bench: Option<u32> = None;
+    let (mut edits, mut dry_run) = (Vec::new(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -142,6 +217,7 @@ pub fn run(scripts: Scripts) {
                 exit_after = Some(Duration::from_secs_f64(secs));
             }
             "--check" => headless = Some(Headless::Check),
+            "--check-code" => headless = Some(Headless::CheckCode),
             "--new-scene" => {
                 let Some(path) = args.next() else {
                     eprintln!(
@@ -179,6 +255,45 @@ pub fn run(scripts: Scripts) {
                     std::process::exit(2);
                 };
                 sim_watch = names.split(',').map(|n| n.trim().to_owned()).collect();
+            }
+            "--spawn" | "--set" | "--remove" => {
+                let Some(value) = args.next() else {
+                    eprintln!("{arg} needs a value\n{USAGE}");
+                    std::process::exit(2);
+                };
+                edits.push(match arg.as_str() {
+                    "--spawn" => scene_edit::Edit::Spawn(value),
+                    "--remove" => scene_edit::Edit::Remove(value),
+                    _ => match scene_edit::Edit::set(&value) {
+                        Ok(edit) => edit,
+                        Err(e) => {
+                            eprintln!("{e}\n{USAGE}");
+                            std::process::exit(2);
+                        }
+                    },
+                });
+            }
+            "--dry-run" => dry_run = true,
+            "--screenshot" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--screenshot needs a PNG file to write\n{USAGE}");
+                    std::process::exit(2);
+                };
+                screenshot = Some(PathBuf::from(path));
+            }
+            "--bench" => {
+                let Some(frames) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("--bench needs a number of frames\n{USAGE}");
+                    std::process::exit(2);
+                };
+                bench = Some(frames.max(1));
+            }
+            "--size" => {
+                let Some(size) = args.next().as_deref().and_then(headless::parse_size) else {
+                    eprintln!("--size needs WIDTHxHEIGHT in pixels, such as 1280x720\n{USAGE}");
+                    std::process::exit(2);
+                };
+                shot_size = Some(size);
             }
             "-h" | "--help" => {
                 println!("Reign Engine {}\n{USAGE}", env!("CARGO_PKG_VERSION"));
@@ -227,6 +342,19 @@ pub fn run(scripts: Scripts) {
         return;
     }
 
+    if !edits.is_empty() {
+        if headless.is_some() || screenshot.is_some() {
+            eprintln!(
+                "--spawn, --set and --remove go on their own: run the other command after\n{USAGE}"
+            );
+            std::process::exit(2);
+        }
+        headless = Some(Headless::Edit(std::mem::take(&mut edits)));
+    }
+    // A screenshot alone draws the scene as it starts.
+    if (screenshot.is_some() || bench.is_some()) && headless.is_none() {
+        headless = Some(Headless::Simulate(0));
+    }
     if let Some(command) = headless {
         let db = match AssetDb::loose(project.assets()) {
             Ok(db) => DB.get_or_init(|| db),
@@ -237,10 +365,16 @@ pub fn run(scripts: Scripts) {
         };
         let command = match command {
             Headless::Check => headless::Command::Check,
+            Headless::CheckCode => headless::Command::CheckCode,
             Headless::Describe => headless::Command::Describe,
             Headless::NewScene(path) => {
                 headless::Command::NewScene { path: asset_path(&project, &path) }
             }
+            Headless::Edit(edits) => headless::Command::Edit {
+                scene: scene.map(|s| asset_path(&project, &s)),
+                edits,
+                dry_run,
+            },
             Headless::Simulate(ticks) => headless::Command::Simulate {
                 ticks,
                 // An asset path (scenes/x.scene.ron), or a file under assets/.
@@ -248,6 +382,8 @@ pub fn run(scripts: Scripts) {
                 input: sim_input,
                 every: sim_every,
                 watch: sim_watch,
+                screenshot: screenshot.map(|path| headless::Screenshot { path, size: shot_size }),
+                bench: bench.map(|frames| headless::Bench { frames, size: shot_size }),
             },
         };
         std::process::exit(headless::run(command, db, &scripts, &project.root));
@@ -277,9 +413,11 @@ pub fn run(scripts: Scripts) {
 /// A headless command named on the command line.
 enum Headless {
     Check,
+    CheckCode,
     Describe,
     Simulate(u64),
     NewScene(PathBuf),
+    Edit(Vec<scene_edit::Edit>),
 }
 
 /// `--scene` as an asset path: a file under the project's `assets/` loses
@@ -316,3 +454,12 @@ mod feature_tests;
 mod lighting_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod physics3d_integration_tests;
+
+#[cfg(test)]
+mod navmesh_tests;
+
+#[cfg(test)]
+mod joints3d_tests;

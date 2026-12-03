@@ -2149,7 +2149,89 @@ fn window_icon() -> egui::IconData {
     }
 }
 
+/// A string as JSON, quoted and escaped.
+fn json_string(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `reign-hub new PATH [--name NAME] [--code]`: makes a project as New
+/// Project does (with `--code`, ready for components), adds it to the
+/// hub's list, and prints JSON. Returns the exit code.
+fn new_from_command_line(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: reign-hub new PATH [--name NAME] [--code]";
+    let (mut path, mut name, mut code) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--code" => code = true,
+            "--name" => name = args.next().cloned(),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return 0;
+            }
+            a if a.starts_with('-') => {
+                eprintln!("unknown flag {a}\n{USAGE}");
+                return 2;
+            }
+            a => path = Some(PathBuf::from(a)),
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let name = name
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let made = if name.trim().is_empty() {
+        Err("the project needs a name".to_owned())
+    } else {
+        create_project(&path, name.trim()).and_then(|()| {
+            if code {
+                project::init(&path, name.trim()).map(drop).map_err(|e| e.to_string())
+            } else {
+                Ok(())
+            }
+        })
+    };
+    match made {
+        Ok(()) => {
+            let mut settings = Settings::load();
+            if !settings.projects.iter().any(|e| e.path == path) {
+                settings.projects.push(Entry { path: path.clone(), last_opened: 0 });
+                settings.save();
+            }
+            println!(
+                "{{\n  \"ok\": true,\n  \"path\": {},\n  \"name\": {},\n  \"code\": {code}\n}}",
+                json_string(&path.to_string_lossy()),
+                json_string(name.trim())
+            );
+            0
+        }
+        Err(e) => {
+            println!("{{\n  \"ok\": false,\n  \"error\": {}\n}}", json_string(&e));
+            1
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("new") {
+        std::process::exit(new_from_command_line(&args[1..]));
+    }
     // Settings → Apps → Uninstall runs `reign-hub.exe --uninstall`.
     if std::env::args().any(|a| a == "--uninstall") {
         uninstall(std::env::args().any(|a| a == "--silent"));
@@ -2174,6 +2256,11 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_string("C:\\My \"Game\"\n"), "\"C:\\\\My \\\"Game\\\"\\n\"");
+    }
 
     #[test]
     fn the_engine_choice_follows_the_old_settings_files() {

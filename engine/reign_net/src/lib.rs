@@ -36,11 +36,11 @@ pub trait Simulation: Clone + 'static {
 }
 
 /// The ggrs configuration for a [`Simulation`]. Inputs go over the wire as
-/// the raw button bits.
+/// [`InputFrame::pack`]: the buttons and the mouse look.
 pub struct Net<S>(PhantomData<S>);
 
 impl<S: Simulation> Config for Net<S> {
-    type Input = u16;
+    type Input = u64;
     type InputPredictor = PredictRepeatLast;
     type State = S;
     type Address = SocketAddr;
@@ -134,7 +134,7 @@ pub fn fulfil<S: Simulation>(sim: &mut S, requests: Vec<GgrsRequest<Net<S>>>) ->
                     .map(|&(bits, status)| match status {
                         // A player who left stands still.
                         InputStatus::Disconnected => InputFrame::default(),
-                        _ => InputFrame::from_bits(bits),
+                        _ => InputFrame::unpack(bits),
                     })
                     .collect();
                 sim.step(&frames);
@@ -169,13 +169,14 @@ mod tests {
         }
     }
 
-    fn input(player: usize, tick: u32) -> u16 {
+    fn input(player: usize, tick: u32) -> u64 {
         let mut f = InputFrame::default();
         f.set(
             if (tick / 7 + player as u32).is_multiple_of(2) { Button::Left } else { Button::Right },
             true,
         );
-        f.bits()
+        f.set_look(tick as i32 - 100, -(player as i32));
+        f.pack()
     }
 
     #[test]

@@ -60,11 +60,23 @@ pub trait Component:
 #[derive(Clone)]
 pub(crate) struct Storage<T> {
     pub(crate) items: Vec<(ObjectId, T)>,
+    /// Changed whenever the storage may have been written: a value never
+    /// reused, so equal stamps mean equal contents. Not part of `Hash` or
+    /// `Eq`.
+    pub(crate) stamp: u64,
+}
+
+/// Where the next storage stamp comes from: shared by every scene, so a
+/// rolled-back or cloned scene never repeats a stamp it didn't hold.
+static NEXT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<T> Storage<T> {
     pub(crate) fn new() -> Self {
-        Storage { items: Vec::new() }
+        Storage { items: Vec::new(), stamp: next_stamp() }
     }
 
     pub(crate) fn find(&self, id: ObjectId) -> Result<usize, usize> {
@@ -115,11 +127,23 @@ pub(crate) trait ErasedStorage: Send + Sync {
     fn copy_to_scene(&self, from: ObjectId, scene: &mut crate::Scene, to: ObjectId);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The storage's change stamp ([`Storage::stamp`]).
+    fn stamp(&self) -> u64;
+    /// Gives it a new stamp: called on every mutable access.
+    fn touch(&mut self);
 }
 
 impl<T: Component> ErasedStorage for Storage<T> {
     fn clone_arc(&self) -> Arc<dyn ErasedStorage> {
         Arc::new(self.clone())
+    }
+
+    fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    fn touch(&mut self) {
+        self.stamp = next_stamp();
     }
 
     fn hash_into(&self, mut state: &mut dyn Hasher) {

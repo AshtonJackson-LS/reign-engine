@@ -78,12 +78,15 @@ mod assets_ui;
 mod console;
 mod create;
 mod gizmo;
+mod handles3d;
 mod hierarchy;
 mod history;
 mod hitboxes;
 mod inspector;
 mod lighting_editor;
 mod lighting_modify;
+mod material_editor;
+mod material_preview;
 mod particle_editor;
 mod play;
 mod prefab_ui;
@@ -103,10 +106,13 @@ pub use anim_editor::frame_rect;
 pub use assets_ui::{AssetDrag, referrers};
 pub use console::{CONSOLE_LINES, ConsoleBuffer, LogLine, init_logger};
 pub use create::CreateRequest;
+pub use handles3d::{HandleSpace, MOVE_SNAP, ROTATE_SNAP_DEGREES, SCALE_SNAP, Tool3D};
 pub use history::{HISTORY_LIMIT, History};
+pub use material_editor::new_material_path;
+pub use material_preview::{PreviewSetup, PreviewShape};
 pub use particle_editor::new_effect_path;
 pub use play::{PlayControl, PlayMode, TIME_SCALES};
-pub use scene_view::SceneView;
+pub use scene_view::{Orbit, SceneView, to_view};
 pub use scenes::{SCENE_SUFFIX, new_scene_path};
 pub use slicer::{fit as grid_fit, slice as slice_grid};
 pub use undo::{Edits, TOOL_HISTORY};
@@ -204,10 +210,79 @@ pub trait EditorApp: App {
         None
     }
 
+    /// How much the game's camera zoomed the last frame drawn (1 is 100%),
+    /// for clicking in the Game view.
+    fn view_zoom(&self) -> f32 {
+        1.0
+    }
+
+    /// Draws `material` for the Material tab's preview into `renderer`'s
+    /// frame, on `setup`'s shape and light, exactly as the game draws a
+    /// mesh, and presents it. False if the app can't; the tab then shows its
+    /// CPU approximation.
+    fn draw_material_preview(
+        &mut self,
+        _renderer: &mut reign_render::Renderer,
+        _material: &reign_assets::Material,
+        _setup: &PreviewSetup,
+    ) -> bool {
+        false
+    }
+
     /// Draws and presents a stopped scene through the editor's independent
     /// camera. Return false to use the normal game frame instead.
     fn draw_scene(&mut self, _renderer: &mut reign_render::Renderer, _view: SceneView) -> bool {
         false
+    }
+
+    /// Where `object` is in 3D, as a sphere (centre and radius) round what
+    /// it draws, or `None` if it isn't a 3D object: for clicking it and
+    /// focusing on it in the Scene view's 3D mode.
+    fn object_3d(&self, _object: ObjectId) -> Option<([f32; 3], f32)> {
+        None
+    }
+
+    /// Moves `object` by `offset` in world units from where it was when the
+    /// drag began (`begin` is true on its first call): the 3D move handles.
+    /// Returns whether it moved.
+    fn move_3d(&mut self, _object: ObjectId, _begin: bool, _offset: [f32; 3]) -> bool {
+        false
+    }
+
+    /// Turns `object` by `radians` about the world `axis` from how it was
+    /// when the drag began (`begin` is true on its first call): the 3D
+    /// rotate handles. Returns whether it turned.
+    fn rotate_3d(
+        &mut self,
+        _object: ObjectId,
+        _begin: bool,
+        _axis: [f32; 3],
+        _radians: f32,
+    ) -> bool {
+        false
+    }
+
+    /// Multiplies `object`'s scale along its own x, y and z by `factors`
+    /// from what it was when the drag began (`begin` is true on its first
+    /// call): the 3D scale handles. Scale is always local, as in Unity.
+    /// Returns whether it changed.
+    fn scale_3d(&mut self, _object: ObjectId, _begin: bool, _factors: [f32; 3]) -> bool {
+        false
+    }
+
+    /// `object`'s own x, y and z axes in world space (any length): what the
+    /// Local handles and the scale handles follow. `None` uses the world's.
+    fn axes_3d(&self, _object: ObjectId) -> Option<[[f32; 3]; 3]> {
+        None
+    }
+
+    /// The object a click in the 3D Scene view hits: the nearest whose mesh
+    /// the ray from `origin` along `dir` (length 1, world space) crosses.
+    /// `Some(None)` is a click on nothing; `None` (the default) means the
+    /// app doesn't pick by mesh, and the view picks by
+    /// [`EditorApp::object_3d`]'s spheres instead.
+    fn pick_3d(&mut self, _origin: [f32; 3], _dir: [f32; 3]) -> Option<Option<ObjectId>> {
+        None
     }
 
     /// The app's own controls in the Scene view's strip, after Focus and

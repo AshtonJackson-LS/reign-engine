@@ -149,9 +149,11 @@ pub fn collect(
     // What each camera sees: the view's rectangle, centred on the camera.
     if options.cameras {
         g.set_color(CAMERA);
-        for (id, _) in scene.iter::<Camera>().filter(|(id, _)| shown(*id)) {
+        for (id, camera) in scene.iter::<Camera>().filter(|(id, _)| shown(*id)) {
             let p = scene.world_position(id);
-            let (w, h) = (VIEW_WIDTH as f32, VIEW_HEIGHT as f32);
+            // What it sees: less of the world when it zooms in.
+            let zoom = camera.scale();
+            let (w, h) = (VIEW_WIDTH as f32 / zoom, VIEW_HEIGHT as f32 / zoom);
             g.rect(p.x.to_f32() - w / 2.0, p.y.to_f32() - h / 2.0, w, h);
             g.cross((p.x.to_f32(), p.y.to_f32()), 4.0);
         }
@@ -193,7 +195,7 @@ pub fn collect(
     g
 }
 
-/// Box colliders' outlines (triggers in their own colour) of the objects
+/// Box and circle colliders' outlines (triggers in their own colour) of the objects
 /// `shown` accepts, and with `tiles` the solid edges and one-way tops of
 /// tilemaps inside `view`.
 fn colliders(
@@ -229,6 +231,17 @@ fn colliders(
     {
         g.set_color(if triggers.contains(&id) { TRIGGER } else { COLLIDER });
         g.rect(b.x as f32 + 0.5, b.y as f32 + 0.5, b.w as f32 - 1.0, b.h as f32 - 1.0);
+    }
+    let triggers: Vec<_> = scene
+        .iter::<physics::CircleCollider>()
+        .filter(|(_, c)| c.is_trigger)
+        .map(|(id, _)| id)
+        .collect();
+    for (id, [x, y], r) in
+        physics::circle_colliders(scene, &sprite_size).into_iter().filter(|(id, ..)| shown(*id))
+    {
+        g.set_color(if triggers.contains(&id) { TRIGGER } else { COLLIDER });
+        g.circle((x as f32, y as f32), (r as f32 - 0.5).max(0.5));
     }
 }
 

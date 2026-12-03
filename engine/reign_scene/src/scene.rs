@@ -105,6 +105,14 @@ impl Scene {
         self.revision
     }
 
+    /// A value that changes whenever any `T` in the scene may have changed
+    /// (and never comes back), or 0 if the scene has never had a `T`. With
+    /// [`Scene::revision`], lets a renderer keep what it worked out from
+    /// these components until they change.
+    pub fn content_stamp<T: Component>(&self) -> u64 {
+        self.typed_index::<T>().map_or(0, |i| self.components[i].1.stamp())
+    }
+
     /// Whether `id` names a live object (not a despawned one, nor whatever
     /// later took its slot).
     pub fn contains(&self, id: ObjectId) -> bool {
@@ -745,11 +753,14 @@ fn active_in(slots: &[Arc<Slot>], id: ObjectId) -> bool {
 
 /// Makes a storage unshared, copying it if a clone of the scene still
 /// holds it, and returns it.
+/// It gets a new change stamp, as the caller may write to it.
 fn unique(storage: &mut Arc<dyn ErasedStorage>) -> &mut dyn ErasedStorage {
     if Arc::get_mut(storage).is_none() {
         *storage = storage.clone_arc();
     }
-    Arc::get_mut(storage).expect("just made unique")
+    let storage = Arc::get_mut(storage).expect("just made unique");
+    storage.touch();
+    storage
 }
 
 fn downcast<T: Component>(storage: &dyn ErasedStorage) -> &Storage<T> {

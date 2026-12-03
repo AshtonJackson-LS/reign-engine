@@ -461,6 +461,22 @@ mod contacts {
         }
     }
 
+    /// Drops through one-way platforms when `now` is set.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+    #[serde(default)]
+    pub struct Dropper {
+        pub now: bool,
+    }
+
+    impl Behaviour<World> for Dropper {
+        fn fixed_update(ctx: &mut Ctx, me: ObjectId) {
+            if ctx.get::<Dropper>(me).is_some_and(|d| d.now) {
+                ctx.drop_through(me);
+                ctx.get_mut::<Dropper>(me).unwrap().now = false;
+            }
+        }
+    }
+
     struct Sim {
         world: World,
         behaviours: Behaviours<World>,
@@ -470,6 +486,7 @@ mod contacts {
         fn new(scene: Scene) -> Sim {
             let mut behaviours = Behaviours::new();
             behaviours.behaviour::<Recorder>();
+            behaviours.behaviour::<Dropper>();
             Sim { world: World::new(scene), behaviours }
         }
 
@@ -544,6 +561,77 @@ mod contacts {
     }
 
     #[test]
+    fn circle_triggers_report_enter_and_exit() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let zone = scene.spawn("Zone");
+        scene.set_world_position(zone, FxVec2::from_px(0, 40));
+        scene.insert(zone, CircleCollider { is_trigger: true, ..CircleCollider::radius(20) });
+        scene.insert(zone, Recorder::default());
+        let ball = scene.spawn("Ball");
+        scene.insert(ball, CircleCollider::radius(8));
+        scene.insert(ball, Rigidbody::default());
+        scene.insert(ball, Recorder::default());
+        let mut sim = Sim::new(scene);
+        sim.run(240);
+        assert_eq!(sim.rec(zone).entered, [ball]);
+        assert_eq!(sim.rec(zone).exited, [ball]);
+        assert_eq!(sim.rec(ball).entered, [zone]);
+        assert_eq!(sim.rec(ball).exited, [zone]);
+        assert!(sim.rec(zone).hit.is_empty(), "a trigger isn't a collision");
+        assert_eq!(sim.rec(ball).hit, [g], "it fell through and landed");
+        assert_eq!(sim.world.scene.world_position(ball).y, Fx::from_px(84));
+    }
+
+    #[test]
+    fn a_child_colliders_contacts_reach_the_child_and_its_body() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let player = scene.spawn("Player");
+        scene.insert(player, Rigidbody::default());
+        scene.insert(player, Recorder::default());
+        // Two colliders on children: the body hears about the ground once.
+        let mut feet = Vec::new();
+        for x in [-6, 6] {
+            let foot = scene.spawn_child(player, "Foot");
+            scene.set_world_position(foot, FxVec2::from_px(x, 8));
+            scene.insert(foot, BoxCollider::sized(4, 4));
+            scene.insert(foot, Recorder::default());
+            feet.push(foot);
+        }
+        let mut sim = Sim::new(scene);
+        sim.run(240);
+        // Ground top 92, the feet's bottoms at player + 10.
+        assert_eq!(sim.world.scene.world_position(player).y, Fx::from_px(82));
+        for &foot in &feet {
+            assert_eq!(sim.rec(foot).hit, [g]);
+        }
+        assert_eq!(sim.rec(player).hit, [g], "the body heard once");
+        assert_eq!(sim.rec(g).hit, feet, "the ground heard from each child");
+        assert!(sim.world.scene.get::<Rigidbody>(player).unwrap().grounded);
+    }
+
+    #[test]
+    fn drop_through_lets_a_body_fall_off_a_one_way_box() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let plank = scene.spawn("Plank");
+        scene.set_world_position(plank, FxVec2::from_px(0, 40));
+        scene.insert(plank, BoxCollider { one_way: true, ..BoxCollider::sized(64, 8) });
+        let b = falling_box(&mut scene, BoxCollider::sized(16, 16));
+        scene.insert(b, Dropper::default());
+        let mut sim = Sim::new(scene);
+        sim.run(120);
+        assert_eq!(sim.world.scene.world_position(b).y, Fx::from_px(28), "on the plank");
+        assert_eq!(sim.rec(b).hit, [plank]);
+        sim.world.scene.get_mut::<Dropper>(b).unwrap().now = true;
+        sim.run(240);
+        assert_eq!(sim.world.scene.world_position(b).y, Fx::from_px(84), "on the ground");
+        assert_eq!(sim.rec(b).left, [plank]);
+        assert_eq!(sim.rec(b).hit, [plank, g]);
+    }
+
+    #[test]
     fn colliders_on_ignored_layers_pass_through() {
         let mut scene = Scene::new();
         ground(&mut scene);
@@ -576,6 +664,10 @@ mod contacts {
         // `touching` reads the contacts the last tick left behind.
         assert_eq!(crate::runtime::touching_for_tests(&world, b), [g]);
         assert_eq!(crate::runtime::touching_for_tests(&world, g), [b]);
+        assert!(world.is_touching(b, g) && world.is_touching(g, b));
+        assert!(world.touches_anything(b));
+        let alone = world.scene.spawn("Alone");
+        assert!(!world.is_touching(b, alone) && !world.touches_anything(alone));
     }
 }
 
@@ -619,8 +711,9 @@ mod actions {
 
         let mut e = Keyboard::default();
         e.press_for_tests(&[KeyCode::KeyE]);
-        let idle = Keyboard::default();
-        for keyboard in [&e, &e, &e, &idle, &e] {
+        let mut idle = Keyboard::default();
+        for pressed in [true, true, true, false, true] {
+            let keyboard = if pressed { &mut e } else { &mut idle };
             world.step(keyboard.frame(None), &behaviours, &schedule);
         }
         let c = world.scene.get::<Counter>(id).unwrap();

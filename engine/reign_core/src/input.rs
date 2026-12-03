@@ -34,29 +34,62 @@ impl Button {
     ];
 }
 
-/// Buttons held during one simulation tick.
+/// Buttons held during one simulation tick, and how far the mouse moved.
+///
+/// `look` is the raw mouse motion since the last frame (device counts, y
+/// down), so a look camera replays and rolls back like the buttons do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct InputFrame(u16);
+pub struct InputFrame {
+    buttons: u16,
+    look: [i16; 2],
+}
 
 impl InputFrame {
     pub const fn from_bits(bits: u16) -> Self {
-        InputFrame(bits)
+        InputFrame { buttons: bits, look: [0, 0] }
     }
 
+    /// The buttons alone.
     pub const fn bits(self) -> u16 {
-        self.0
+        self.buttons
+    }
+
+    /// Buttons and look in one number, for netcode and replay files.
+    pub const fn pack(self) -> u64 {
+        self.buttons as u64
+            | ((self.look[0] as u16 as u64) << 16)
+            | ((self.look[1] as u16 as u64) << 32)
+    }
+
+    /// The inverse of [`InputFrame::pack`].
+    pub const fn unpack(packed: u64) -> Self {
+        InputFrame {
+            buttons: packed as u16,
+            look: [(packed >> 16) as u16 as i16, (packed >> 32) as u16 as i16],
+        }
     }
 
     pub fn held(self, button: Button) -> bool {
-        self.0 & button as u16 != 0
+        self.buttons & button as u16 != 0
     }
 
     pub fn set(&mut self, button: Button, down: bool) {
         if down {
-            self.0 |= button as u16;
+            self.buttons |= button as u16;
         } else {
-            self.0 &= !(button as u16);
+            self.buttons &= !(button as u16);
         }
+    }
+
+    /// Mouse motion this tick: x right, y down.
+    pub fn look(self) -> (i32, i32) {
+        (self.look[0] as i32, self.look[1] as i32)
+    }
+
+    /// Sets the mouse motion, clamped to what a frame can carry.
+    pub fn set_look(&mut self, dx: i32, dy: i32) {
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.look = [clamp(dx), clamp(dy)];
     }
 
     /// -1, 0 or 1 from Left/Right; pressing both cancels out.
@@ -133,6 +166,15 @@ mod tests {
             f.set(*b, true);
         }
         f
+    }
+
+    #[test]
+    fn pack_round_trips_buttons_and_look() {
+        let mut f = frame(&[Button::Jump, Button::Relics]);
+        f.set_look(-300, 70_000);
+        assert_eq!(f.look(), (-300, i16::MAX as i32));
+        assert_eq!(InputFrame::unpack(f.pack()), f);
+        assert_eq!(InputFrame::unpack(f.pack()).bits(), f.bits());
     }
 
     #[test]

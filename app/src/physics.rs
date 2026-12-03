@@ -1,17 +1,33 @@
-//! Rigidbodies and box colliders between scene objects.
+//! Rigidbodies, box and circle colliders between scene objects.
 //!
 //! Deterministic, like the rest of the simulation: positions and velocities
 //! are fixed-point, and each tick moves bodies one whole pixel at a time
 //! (x, then y) and stops at the first pixel that would overlap another
 //! collider, so nothing tunnels through thin geometry.
 //!
-//! - An object with a [`BoxCollider`] and no [`Rigidbody`] is static
-//!   scenery: it blocks, but never moves.
+//! - An object with a [`BoxCollider`] or [`CircleCollider`] and no
+//!   [`Rigidbody`] is static scenery: it blocks, but never moves.
 //! - A **Dynamic** rigidbody falls with gravity, keeps its velocity, and
 //!   stops (or bounces) when it hits a collider.
 //! - A **Kinematic** rigidbody moves by its velocity alone, through
 //!   anything, and pushes nothing, but dynamic bodies collide with it.
 //! - A **Static** rigidbody never moves.
+//!
+//! A collider on a child object without a Rigidbody of its own belongs to
+//! the nearest ancestor that has one, like a compound collider in Unity:
+//! it moves with that body, its hits stop that body, and it never collides
+//! with the body's other colliders. Contacts name the child; the runtime
+//! also tells the body (see `physics_system` in `runtime.rs`).
+//!
+//! Surfaces: `friction` and `bounciness` are percents, on the Rigidbody
+//! and on each collider. Where two surfaces meet, the larger value of each
+//! wins (Unity's "Maximum" combine), so the defaults (0) leave a body's own
+//! `bounciness` in charge and bodies sliding as they always have. Friction
+//! slows a body standing on something by `friction`% of its gravity: at
+//! 100 it loses 640 px/s of sideways speed per second.
+//!
+//! Circles roll: a circle resting on a corner, another circle or a slope
+//! slides off it, downhill, rather than balancing there.
 //!
 //! Dynamic bodies move in object-id order, each seeing the others where
 //! they already are this tick, so stacks settle the same way every time.
@@ -20,8 +36,10 @@
 //! [`TilemapRenderer`] solid: the asset's collision layer, on a grid of
 //! [`TILE`]-pixel cells with its top-left at the object's position. `#`
 //! cells block like box colliders; `-` cells are one-way platforms, solid
-//! only to a body coming down onto their top edge. Slopes (`/`, `\`)
-//! collide as whole solid cells for now.
+//! only to a body coming down onto their top edge (unless it's dropping
+//! through, see [`Rigidbody::drop_through`]). `/` and `\` are 45° slopes:
+//! the floor rises to the right in `/` and to the left in `\`, and bodies
+//! walk up and down them.
 
 use std::sync::Arc;
 
@@ -39,6 +57,9 @@ pub const TILE: i32 = reign::physics::TILE;
 /// Downward pull in world pixels per second squared, before a body's
 /// `gravity_scale`.
 pub const GRAVITY: i32 = 640;
+/// How many ticks `ctx.drop_through` lets a body fall through one-way
+/// platforms: a quarter of a second.
+pub const DROP_THROUGH_TICKS: u16 = (TICK_HZ / 4) as u16;
 /// A collider with no size and nothing to fit is this big.
 const DEFAULT_SIZE: [i32; 2] = [16, 16];
 /// Bounces slower than this (px/s) come to rest instead.
@@ -55,7 +76,8 @@ pub enum BodyType {
     Static,
 }
 
-/// Makes an object move under physics. Needs a [`BoxCollider`] to collide.
+/// Makes an object move under physics. Needs a collider to collide: a
+/// [`BoxCollider`] or [`CircleCollider`] on it or on a child object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
 #[serde(default)]
 pub struct Rigidbody {
@@ -64,13 +86,23 @@ pub struct Rigidbody {
     pub gravity_scale: Fx,
     /// World pixels per second; set it to launch the body.
     pub velocity: FxVec2,
-    /// Percent of speed kept when it hits something.
+    /// Percent of speed kept when it hits something. The surface's own
+    /// bounciness counts if it's higher.
     #[reflect(range(0, 100))]
     pub bounciness: u8,
+    /// Percent: how hard it grips what it stands on. 0 slides forever; 100
+    /// loses 640 px/s of sideways speed a second. The surface's own
+    /// friction counts if it's higher.
+    #[reflect(range(0, 100))]
+    pub friction: u8,
     /// Standing on something: its last fall this tick was stopped. Set by
     /// physics each tick, for scripts to read.
     #[reflect(read_only)]
     pub grounded: bool,
+    /// Ticks left in which one-way platforms don't catch it. Set by
+    /// `ctx.drop_through`; counts down each tick.
+    #[reflect(read_only)]
+    pub drop_through: u16,
 }
 
 impl Default for Rigidbody {
@@ -80,7 +112,9 @@ impl Default for Rigidbody {
             gravity_scale: Fx::ONE,
             velocity: FxVec2::ZERO,
             bounciness: 0,
+            friction: 0,
             grounded: false,
+            drop_through: 0,
         }
     }
 }
@@ -103,11 +137,31 @@ pub struct BoxCollider {
     /// colliders interact only if each one's mask has the other's layer.
     #[reflect(layer_mask)]
     pub mask: u32,
+    /// A platform: solid only to a body coming down onto its top edge, and
+    /// not to one dropping through (`ctx.drop_through`).
+    pub one_way: bool,
+    /// Percent: how hard bodies standing on it grip it (the larger of its
+    /// and theirs counts).
+    #[reflect(range(0, 100))]
+    pub friction: u8,
+    /// Percent of speed a body keeps when it hits this (the larger of its
+    /// and the body's counts).
+    #[reflect(range(0, 100))]
+    pub bounciness: u8,
 }
 
 impl Default for BoxCollider {
     fn default() -> Self {
-        BoxCollider { size: [0, 0], offset: [0, 0], is_trigger: false, layer: 0, mask: u32::MAX }
+        BoxCollider {
+            size: [0, 0],
+            offset: [0, 0],
+            is_trigger: false,
+            layer: 0,
+            mask: u32::MAX,
+            one_way: false,
+            friction: 0,
+            bounciness: 0,
+        }
     }
 }
 
@@ -124,9 +178,66 @@ impl BoxCollider {
     }
 }
 
+/// A solid circle centred on the object's position (plus `offset`). A
+/// radius of 0 fits half the sprite's smaller side. Circles roll off
+/// corners, other circles and slopes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+#[serde(default)]
+#[component(bounds = "CircleCollider::bounds_hint")]
+pub struct CircleCollider {
+    /// In world pixels.
+    pub radius: u16,
+    pub offset: [i16; 2],
+    /// Blocks nothing; reports overlaps as trigger events instead.
+    pub is_trigger: bool,
+    /// Which layer (0-31) this collider is on. Name layers in Project
+    /// Settings.
+    #[reflect(range(0, 31), layer)]
+    pub layer: u8,
+    /// The layers it collides with, one bit each (bit 0 is layer 0).
+    #[reflect(layer_mask)]
+    pub mask: u32,
+    /// Percent: how hard bodies standing on it grip it (the larger of its
+    /// and theirs counts).
+    #[reflect(range(0, 100))]
+    pub friction: u8,
+    /// Percent of speed a body keeps when it hits this (the larger of its
+    /// and the body's counts).
+    #[reflect(range(0, 100))]
+    pub bounciness: u8,
+}
+
+impl Default for CircleCollider {
+    fn default() -> Self {
+        CircleCollider {
+            radius: 0,
+            offset: [0, 0],
+            is_trigger: false,
+            layer: 0,
+            mask: u32::MAX,
+            friction: 0,
+            bounciness: 0,
+        }
+    }
+}
+
+impl CircleCollider {
+    /// This radius, otherwise like the default.
+    pub fn radius(r: u16) -> Self {
+        CircleCollider { radius: r, ..CircleCollider::default() }
+    }
+
+    fn bounds_hint(&self) -> Option<Bounds> {
+        let r = i32::from(self.radius);
+        let [ox, oy] = self.offset.map(i32::from);
+        (r > 0).then(|| Bounds::new(ox - r, oy - r, 2 * r, 2 * r))
+    }
+}
+
 /// Makes the tilemap drawn by the object's [`TilemapRenderer`] solid:
-/// `#` tiles block rigidbodies, `-` tiles are one-way platforms. A
-/// rigidbody touching it gets CollisionEnter/Exit with this object.
+/// `#` tiles block rigidbodies, `-` tiles are one-way platforms, `/` and
+/// `\` are slopes. A rigidbody touching it gets CollisionEnter/Exit with
+/// this object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
 #[serde(default)]
 pub struct TilemapCollider {
@@ -139,11 +250,19 @@ pub struct TilemapCollider {
     /// The layers it collides with, one bit each (bit 0 is layer 0).
     #[reflect(layer_mask)]
     pub mask: u32,
+    /// Percent: how hard bodies standing on the tiles grip them (the
+    /// larger of this and theirs counts).
+    #[reflect(range(0, 100))]
+    pub friction: u8,
+    /// Percent of speed a body keeps when it hits the tiles (the larger of
+    /// this and the body's counts).
+    #[reflect(range(0, 100))]
+    pub bounciness: u8,
 }
 
 impl Default for TilemapCollider {
     fn default() -> Self {
-        TilemapCollider { is_trigger: false, layer: 0, mask: u32::MAX }
+        TilemapCollider { is_trigger: false, layer: 0, mask: u32::MAX, friction: 0, bounciness: 0 }
     }
 }
 
@@ -189,21 +308,193 @@ impl Contact {
     }
 }
 
+/// The object whose [`Rigidbody`] a collider on `id` belongs to: `id`
+/// itself if it has one, otherwise its nearest ancestor that does.
+pub fn body_of(scene: &Scene, id: ObjectId) -> Option<ObjectId> {
+    let mut at = Some(id);
+    while let Some(o) = at {
+        if scene.get::<Rigidbody>(o).is_some() {
+            return Some(o);
+        }
+        at = scene.parent(o);
+    }
+    None
+}
+
 /// Whether two colliders' layers and masks let them interact.
 fn layers_meet(layer_a: u8, mask_a: u32, layer_b: u8, mask_b: u32) -> bool {
     mask_a & (1 << (layer_b & 31)) != 0 && mask_b & (1 << (layer_a & 31)) != 0
+}
+
+/// What a surface does to bodies that meet it, in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Surface {
+    friction: u8,
+    bounciness: u8,
+}
+
+impl Surface {
+    /// Two surfaces meeting: the larger of each.
+    fn max(self, o: Surface) -> Surface {
+        Surface {
+            friction: self.friction.max(o.friction),
+            bounciness: self.bounciness.max(o.bounciness),
+        }
+    }
+}
+
+/// A collider's shape in world pixels. Circles are centred on a whole
+/// pixel; both shapes' edges are on pixel boundaries, so two shapes that
+/// only touch don't overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Geom {
+    Box(Rect),
+    Circle { x: i32, y: i32, r: i32 },
+}
+
+impl Geom {
+    fn moved(self, dx: i32, dy: i32) -> Geom {
+        match self {
+            Geom::Box(r) => Geom::Box(r.moved(dx, dy)),
+            Geom::Circle { x, y, r } => Geom::Circle { x: x + dx, y: y + dy, r },
+        }
+    }
+
+    fn bounds(self) -> Rect {
+        match self {
+            Geom::Box(r) => r,
+            Geom::Circle { x, y, r } => Rect { x: x - r, y: y - r, w: 2 * r, h: 2 * r },
+        }
+    }
+
+    fn bottom(self) -> i32 {
+        let b = self.bounds();
+        b.y + b.h
+    }
+
+    fn overlaps_rect(self, o: Rect) -> bool {
+        match self {
+            Geom::Box(r) => r.overlaps(&o),
+            Geom::Circle { x, y, r } => {
+                let dx = (x - x.clamp(o.x, o.x + o.w)) as i64;
+                let dy = (y - y.clamp(o.y, o.y + o.h)) as i64;
+                r > 0 && o.w > 0 && o.h > 0 && dx * dx + dy * dy < (r as i64) * (r as i64)
+            }
+        }
+    }
+
+    fn overlaps(self, o: Geom) -> bool {
+        match (self, o) {
+            (_, Geom::Box(b)) => self.overlaps_rect(b),
+            (Geom::Box(a), _) => o.overlaps_rect(a),
+            (Geom::Circle { x, y, r }, Geom::Circle { x: ox, y: oy, r: or }) => {
+                let (dx, dy, rr) = ((x - ox) as i64, (y - oy) as i64, (r + or) as i64);
+                r > 0 && or > 0 && dx * dx + dy * dy < rr * rr
+            }
+        }
+    }
+
+    /// Overlaps the solid part of a tile `kind` filling `cell`.
+    fn overlaps_cell(self, cell: Rect, kind: TileKind) -> bool {
+        match kind {
+            TileKind::Empty => false,
+            TileKind::Solid | TileKind::OneWay => self.overlaps_rect(cell),
+            TileKind::SlopeUp | TileKind::SlopeDown => match self {
+                Geom::Box(r) => {
+                    // The furthest the box reaches into the cell, against
+                    // the diagonal.
+                    let u_min = r.x.max(cell.x) - cell.x;
+                    let reach_x = (r.x + r.w).min(cell.x + TILE) - cell.x;
+                    let reach_y = (r.y + r.h).min(cell.y + TILE) - cell.y;
+                    r.overlaps(&cell)
+                        && if kind == TileKind::SlopeUp {
+                            reach_x + reach_y > TILE
+                        } else {
+                            reach_y - u_min > 0
+                        }
+                }
+                Geom::Circle { x, y, r } => circle_in_triangle(x, y, r, slope_triangle(cell, kind)),
+            },
+        }
+    }
+
+    /// Which side of `other` this shape is on, for rolling: -1 left, 1
+    /// right, 0 squarely above or below (or a box, which doesn't roll).
+    fn side_of(self, other: Geom) -> i32 {
+        let Geom::Circle { x, .. } = self else { return 0 };
+        match other {
+            Geom::Box(r) => (x - x.clamp(r.x, r.x + r.w)).signum(),
+            Geom::Circle { x: ox, .. } => (x - ox).signum(),
+        }
+    }
+
+    /// [`Geom::side_of`] a tile: down a slope, unless past its high end.
+    fn side_of_cell(self, cell: Rect, kind: TileKind) -> i32 {
+        let Geom::Circle { x, .. } = self else { return 0 };
+        match kind {
+            TileKind::SlopeUp if x < cell.x + TILE => -1,
+            TileKind::SlopeDown if x > cell.x => 1,
+            _ => self.side_of(Geom::Box(cell)),
+        }
+    }
+}
+
+/// A slope tile's solid half as a triangle: `/` rises to the right, `\`
+/// to the left.
+fn slope_triangle(c: Rect, kind: TileKind) -> [(i64, i64); 3] {
+    let (l, t, r, b) = (c.x as i64, c.y as i64, (c.x + TILE) as i64, (c.y + TILE) as i64);
+    if kind == TileKind::SlopeUp { [(l, b), (r, t), (r, b)] } else { [(l, t), (r, b), (l, b)] }
+}
+
+/// Whether the circle at (`x`, `y`) with radius `r` overlaps the triangle.
+fn circle_in_triangle(x: i32, y: i32, r: i32, tri: [(i64, i64); 3]) -> bool {
+    if r <= 0 {
+        return false;
+    }
+    let p = (x as i64, y as i64);
+    let cross = |a: (i64, i64), b: (i64, i64), p: (i64, i64)| {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    };
+    let c = [cross(tri[0], tri[1], p), cross(tri[1], tri[2], p), cross(tri[2], tri[0], p)];
+    if c.iter().all(|&v| v >= 0) || c.iter().all(|&v| v <= 0) {
+        return true;
+    }
+    let r2 = (r as i64) * (r as i64);
+    // Closer than r to an edge, exactly: no square roots.
+    let near = |a: (i64, i64), b: (i64, i64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let (px, py) = (p.0 - a.0, p.1 - a.1);
+        let t = px * dx + py * dy;
+        let len2 = dx * dx + dy * dy;
+        if t <= 0 {
+            px * px + py * py < r2
+        } else if t >= len2 {
+            let (qx, qy) = (p.0 - b.0, p.1 - b.1);
+            qx * qx + qy * qy < r2
+        } else {
+            let c = px * dy - py * dx;
+            c * c < r2 * len2
+        }
+    };
+    near(tri[0], tri[1]) || near(tri[1], tri[2]) || near(tri[2], tri[0])
 }
 
 /// One collider this tick.
 #[derive(Clone, Copy)]
 struct Shape {
     id: ObjectId,
-    rect: Rect,
+    /// The object whose Rigidbody this collider belongs to: its own, or
+    /// its nearest ancestor's.
+    body: Option<ObjectId>,
+    geom: Geom,
     trigger: bool,
     layer: u8,
     mask: u32,
-    /// It has a Rigidbody that can move (Dynamic or Kinematic).
+    /// Its body can move (Dynamic or Kinematic).
     moves: bool,
+    /// Solid only from above.
+    one_way: bool,
+    surface: Surface,
 }
 
 impl Shape {
@@ -215,16 +506,41 @@ impl Shape {
     fn blocks(&self, other: &Shape) -> bool {
         !self.trigger && !other.trigger && self.interacts(other)
     }
+
+    /// Part of the same body as `other`.
+    fn same_body(&self, other: &Shape) -> bool {
+        self.body.is_some() && self.body == other.body
+    }
+
+    /// `other` stands on this one-way shape's top edge.
+    fn carries(&self, other: &Shape) -> bool {
+        other.geom.bottom() == self.geom.bounds().y && other.geom.moved(0, 1).overlaps(self.geom)
+    }
 }
 
 /// What a collision-layer cell does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileKind {
     Empty,
-    /// Blocks from every side (`#`; slopes `/` and `\` too, for now).
+    /// Blocks from every side (`#`).
     Solid,
     /// Blocks only a body coming down onto its top edge (`-`).
     OneWay,
+    /// A 45° slope rising to the right (`/`): solid below the diagonal.
+    SlopeUp,
+    /// A 45° slope rising to the left (`\`): solid below the diagonal.
+    SlopeDown,
+}
+
+impl TileKind {
+    /// Solid from every side, over all or part of the cell.
+    fn blocks_all(self) -> bool {
+        matches!(self, TileKind::Solid | TileKind::SlopeUp | TileKind::SlopeDown)
+    }
+
+    fn is_slope(self) -> bool {
+        matches!(self, TileKind::SlopeUp | TileKind::SlopeDown)
+    }
 }
 
 /// One tilemap collider this tick.
@@ -242,6 +558,7 @@ struct Grid {
     layer: u8,
     mask: u32,
     moves: bool,
+    surface: Surface,
 }
 
 impl Grid {
@@ -256,7 +573,9 @@ impl Grid {
             row.chars().nth(tx as usize)
         };
         match c {
-            Some('#' | '/' | '\\') => TileKind::Solid,
+            Some('#') => TileKind::Solid,
+            Some('/') => TileKind::SlopeUp,
+            Some('\\') => TileKind::SlopeDown,
             Some('-') => TileKind::OneWay,
             _ => TileKind::Empty,
         }
@@ -283,6 +602,11 @@ impl Grid {
             .filter(|&(_, _, k)| k != TileKind::Empty)
     }
 
+    /// Any slope cell inside `r`.
+    fn has_slope(&self, r: Rect) -> bool {
+        self.cells(r).any(|(_, _, k)| k.is_slope())
+    }
+
     fn interacts(&self, s: &Shape) -> bool {
         layers_meet(self.layer, self.mask, s.layer, s.mask)
     }
@@ -292,29 +616,45 @@ impl Grid {
         !self.trigger && !s.trigger && self.interacts(s)
     }
 
-    /// A box at `now` can't move one pixel to `next`: `next` enters a
-    /// solid cell `now` isn't already inside (so stuck bodies can work
-    /// free), or comes down onto the top of a one-way cell.
-    fn stops(&self, next: Rect, now: Rect) -> bool {
-        let down = next.y > now.y;
-        self.cells(next).any(|(tx, ty, kind)| match kind {
-            TileKind::Solid => !now.overlaps(&self.cell_rect(tx, ty)),
-            TileKind::OneWay => down && now.y + now.h == self.top(ty),
-            TileKind::Empty => false,
+    /// The cells that stop a shape at `now` moving one pixel to `next`:
+    /// solid ones `next` enters and `now` isn't already inside (so stuck
+    /// bodies can work free), and one-way ones it comes down onto the top
+    /// of, unless it's dropping through.
+    fn stopping(
+        &self,
+        next: Geom,
+        now: Geom,
+        drop: bool,
+    ) -> impl Iterator<Item = (Rect, TileKind)> + '_ {
+        let down = next.bottom() > now.bottom();
+        self.cells(next.bounds()).filter_map(move |(tx, ty, kind)| {
+            let cell = self.cell_rect(tx, ty);
+            let stops = match kind {
+                TileKind::OneWay => {
+                    !drop && down && now.bottom() <= self.top(ty) && next.overlaps_cell(cell, kind)
+                }
+                TileKind::Empty => false,
+                _ => next.overlaps_cell(cell, kind) && !now.overlaps_cell(cell, kind),
+            };
+            stops.then_some((cell, kind))
         })
     }
 
-    /// `r` overlaps a collision cell (as a trigger sees it), or touches
+    /// `g` overlaps a collision cell (as a trigger sees it), or touches
     /// it: edge to edge with a solid cell, or standing on a one-way one.
-    fn touches(&self, r: Rect, trigger: bool) -> bool {
+    fn touches(&self, g: Geom, trigger: bool) -> bool {
+        let hits = |q: Geom, test: &dyn Fn(i32, TileKind) -> bool| {
+            self.cells(q.bounds())
+                .any(|(tx, ty, k)| test(ty, k) && q.overlaps_cell(self.cell_rect(tx, ty), k))
+        };
         if trigger {
-            return self.cells(r).next().is_some();
+            return hits(g, &|_, _| true);
         }
-        let solid = |q: Rect| self.cells(q).any(|(_, _, k)| k == TileKind::Solid);
-        [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| solid(r.moved(dx, dy)))
-            || self
-                .cells(r.moved(0, 1))
-                .any(|(_, ty, k)| k == TileKind::OneWay && r.y + r.h == self.top(ty))
+        let solid = |_: i32, k: TileKind| k.blocks_all();
+        [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(dx, dy)| hits(g.moved(dx, dy), &solid))
+            || hits(g.moved(0, 1), &|ty, k| k == TileKind::OneWay && g.bottom() == self.top(ty))
     }
 }
 
@@ -344,15 +684,16 @@ fn grids(scene: &Scene, tilemaps: &impl TilemapSource) -> Vec<Grid> {
                 layer: c.layer,
                 mask: c.mask,
                 moves: scene.get::<Rigidbody>(id).is_some_and(|b| b.body_type != BodyType::Static),
+                surface: Surface { friction: c.friction, bounciness: c.bounciness },
             })
         })
         .collect()
 }
 
 /// Where a scene's solid tilemap colliders are, for things that aren't
-/// bodies: particles that hit the level. Solid tiles stop them, the top
-/// row of one-way tiles catches them falling from above, and trigger
-/// tilemaps don't count.
+/// bodies: particles that hit the level. Solid tiles (and the solid half
+/// of slopes) stop them, the top row of one-way tiles catches them falling
+/// from above, and trigger tilemaps don't count.
 pub struct SolidTiles(Vec<Grid>);
 
 impl SolidTiles {
@@ -366,22 +707,29 @@ impl SolidTiles {
 
     /// Whether the world pixel at (`x`, `y`) is in a solid tile.
     pub fn solid(&self, x: f32, y: f32) -> bool {
-        self.any(x, y, |_, kind| kind == TileKind::Solid)
+        let t = TILE as f32;
+        self.any(x, y, |(u, v), kind| match kind {
+            TileKind::Solid => true,
+            TileKind::SlopeUp => u + v >= t,
+            TileKind::SlopeDown => v >= u,
+            _ => false,
+        })
     }
 
     /// Whether the world pixel at (`x`, `y`) is in the top row of a
     /// one-way tile.
     pub fn one_way(&self, x: f32, y: f32) -> bool {
-        self.any(x, y, |below_top, kind| kind == TileKind::OneWay && below_top < 1.0)
+        self.any(x, y, |(_, v), kind| kind == TileKind::OneWay && v < 1.0)
     }
 
-    /// Whether any grid's cell at the pixel passes `test`, given how far
-    /// below the cell's top the pixel is and the cell's kind.
-    fn any(&self, x: f32, y: f32, test: impl Fn(f32, TileKind) -> bool) -> bool {
+    /// Whether any grid's cell at the pixel passes `test`, given where in
+    /// the cell the pixel is (from its top-left) and the cell's kind.
+    fn any(&self, x: f32, y: f32, test: impl Fn((f32, f32), TileKind) -> bool) -> bool {
         self.0.iter().any(|g| {
             let tx = ((x - g.x as f32) / TILE as f32).floor() as i32;
             let ty = ((y - g.y as f32) / TILE as f32).floor() as i32;
-            tx < g.w && ty < g.h && test(y - g.top(ty) as f32, g.kind(tx, ty))
+            let left = (g.x + tx * TILE) as f32;
+            tx < g.w && ty < g.h && test((x - left, y - g.top(ty) as f32), g.kind(tx, ty))
         })
     }
 }
@@ -397,8 +745,9 @@ impl reign::particles::Ground for SolidTiles {
 }
 
 /// Outlines of every tilemap collider's tiles inside `view`, as one-pixel
-/// rectangles: the outer edges of solid areas, and the top edge of each
-/// one-way tile (`true`).
+/// rectangles: the outer edges of solid areas (slopes' diagonals as a
+/// staircase of single pixels), and the top edge of each one-way tile
+/// (`true`).
 pub fn tile_outlines(scene: &Scene, view: Rect) -> Vec<(Rect, bool)> {
     outlines(scene, view, &project_tilemaps)
 }
@@ -408,21 +757,34 @@ fn outlines(scene: &Scene, view: Rect, tilemaps: &impl TilemapSource) -> Vec<(Re
     for g in grids(scene, tilemaps) {
         for (tx, ty, kind) in g.cells(view) {
             let c = g.cell_rect(tx, ty);
+            let open = |dx, dy| g.kind(tx + dx, ty + dy) != TileKind::Solid;
+            let top = Rect { h: 1, ..c };
+            let bottom = Rect { y: c.y + c.h - 1, h: 1, ..c };
+            let left = Rect { w: 1, ..c };
+            let right = Rect { x: c.x + c.w - 1, w: 1, ..c };
             match kind {
-                TileKind::OneWay => out.push((Rect { h: 1, ..c }, true)),
+                TileKind::OneWay => out.push((top, true)),
                 TileKind::Solid => {
-                    let open = |dx, dy| g.kind(tx + dx, ty + dy) != TileKind::Solid;
-                    if open(0, -1) {
-                        out.push((Rect { h: 1, ..c }, false));
+                    for (edge, dx, dy) in
+                        [(top, 0, -1), (bottom, 0, 1), (left, -1, 0), (right, 1, 0)]
+                    {
+                        if open(dx, dy) {
+                            out.push((edge, false));
+                        }
+                    }
+                }
+                TileKind::SlopeUp | TileKind::SlopeDown => {
+                    let up = kind == TileKind::SlopeUp;
+                    for i in 0..TILE {
+                        let y = if up { c.y + TILE - 1 - i } else { c.y + i };
+                        out.push((Rect { x: c.x + i, y, w: 1, h: 1 }, false));
                     }
                     if open(0, 1) {
-                        out.push((Rect { y: c.y + c.h - 1, h: 1, ..c }, false));
+                        out.push((bottom, false));
                     }
-                    if open(-1, 0) {
-                        out.push((Rect { w: 1, ..c }, false));
-                    }
-                    if open(1, 0) {
-                        out.push((Rect { x: c.x + c.w - 1, w: 1, ..c }, false));
+                    let (side, dx) = if up { (right, 1) } else { (left, -1) };
+                    if open(dx, 0) {
+                        out.push((side, false));
                     }
                 }
                 TileKind::Empty => {}
@@ -433,48 +795,100 @@ fn outlines(scene: &Scene, view: Rect, tilemaps: &impl TilemapSource) -> Vec<(Re
 }
 
 fn shapes(scene: &Scene, fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>) -> Vec<Shape> {
-    scene
-        .iter::<BoxCollider>()
-        .map(|(id, c)| {
-            let fitted = fit(scene, id).unwrap_or(DEFAULT_SIZE);
-            let w = if c.size[0] > 0 { c.size[0] as i32 } else { fitted[0] };
-            let h = if c.size[1] > 0 { c.size[1] as i32 } else { fitted[1] };
-            let p = scene.world_position(id);
-            let (x, y) = (p.x.round_px() + c.offset[0] as i32, p.y.round_px() + c.offset[1] as i32);
-            let moves = scene.get::<Rigidbody>(id).is_some_and(|b| b.body_type != BodyType::Static);
-            Shape {
-                id,
-                rect: Rect { x: x - w / 2, y: y - h / 2, w, h },
-                trigger: c.is_trigger,
-                layer: c.layer,
-                mask: c.mask,
-                moves,
-            }
-        })
-        .collect()
+    let moves = |body: Option<ObjectId>| {
+        body.and_then(|b| scene.get::<Rigidbody>(b))
+            .is_some_and(|b| b.body_type != BodyType::Static)
+    };
+    let centre = |id: ObjectId, offset: [i16; 2]| {
+        let p = scene.world_position(id);
+        (p.x.round_px() + offset[0] as i32, p.y.round_px() + offset[1] as i32)
+    };
+    let boxes = scene.iter::<BoxCollider>().map(|(id, c)| {
+        let fitted = fit(scene, id).unwrap_or(DEFAULT_SIZE);
+        let w = if c.size[0] > 0 { c.size[0] as i32 } else { fitted[0] };
+        let h = if c.size[1] > 0 { c.size[1] as i32 } else { fitted[1] };
+        let (x, y) = centre(id, c.offset);
+        let body = body_of(scene, id);
+        Shape {
+            id,
+            body,
+            geom: Geom::Box(Rect { x: x - w / 2, y: y - h / 2, w, h }),
+            trigger: c.is_trigger,
+            layer: c.layer,
+            mask: c.mask,
+            moves: moves(body),
+            one_way: c.one_way,
+            surface: Surface { friction: c.friction, bounciness: c.bounciness },
+        }
+    });
+    let circles = scene.iter::<CircleCollider>().map(|(id, c)| {
+        let r = if c.radius > 0 {
+            c.radius as i32
+        } else {
+            let [w, h] = fit(scene, id).unwrap_or(DEFAULT_SIZE);
+            w.min(h) / 2
+        };
+        let (x, y) = centre(id, c.offset);
+        let body = body_of(scene, id);
+        Shape {
+            id,
+            body,
+            geom: Geom::Circle { x, y, r },
+            trigger: c.is_trigger,
+            layer: c.layer,
+            mask: c.mask,
+            moves: moves(body),
+            one_way: false,
+            surface: Surface { friction: c.friction, bounciness: c.bounciness },
+        }
+    });
+    boxes.chain(circles).collect()
 }
 
-/// Every active collider's box. `fit` gives an object's sprite size, for
-/// colliders sized 0.
+/// Every active box collider's box. `fit` gives an object's sprite size,
+/// for colliders sized 0.
 pub fn colliders(
     scene: &Scene,
     fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>,
 ) -> Vec<(ObjectId, Rect)> {
-    shapes(scene, fit).into_iter().map(|s| (s.id, s.rect)).collect()
+    shapes(scene, fit)
+        .into_iter()
+        .filter_map(|s| match s.geom {
+            Geom::Box(r) => Some((s.id, r)),
+            Geom::Circle { .. } => None,
+        })
+        .collect()
+}
+
+/// Every active circle collider: its centre and radius in world pixels.
+/// `fit` gives an object's sprite size, for radius 0.
+pub fn circle_colliders(
+    scene: &Scene,
+    fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>,
+) -> Vec<(ObjectId, [i32; 2], i32)> {
+    shapes(scene, fit)
+        .into_iter()
+        .filter_map(|s| match s.geom {
+            Geom::Circle { x, y, r } => Some((s.id, [x, y], r)),
+            Geom::Box(_) => None,
+        })
+        .collect()
 }
 
 /// Who touches whom: solid colliders touching edge to edge (or
-/// overlapping), and triggers overlapping anything. At least one of each
-/// pair has a moving Rigidbody, so scenery never reports touching scenery.
+/// overlapping), one-way boxes and what stands on them, and triggers
+/// overlapping anything. At least one of each pair has a moving Rigidbody,
+/// so scenery never reports touching scenery, and a body's own colliders
+/// never touch each other.
 fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
     let mut out = Vec::new();
     for g in grids {
         for s in shapes {
-            if s.id == g.id || !(s.moves || g.moves) || !g.interacts(s) {
+            if s.id == g.id || s.body == Some(g.id) || !(s.moves || g.moves) || !g.interacts(s) {
                 continue;
             }
             let trigger = s.trigger || g.trigger;
-            if g.touches(s.rect, trigger) {
+            if g.touches(s.geom, trigger) {
                 let (lo, hi) = if s.id < g.id { (s.id, g.id) } else { (g.id, s.id) };
                 out.push(Contact { a: lo, b: hi, trigger });
             }
@@ -482,17 +896,19 @@ fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
     }
     for (i, a) in shapes.iter().enumerate() {
         for b in &shapes[i + 1..] {
-            if !(a.moves || b.moves) || !a.interacts(b) {
+            if !(a.moves || b.moves) || !a.interacts(b) || a.same_body(b) {
                 continue;
             }
             let trigger = a.trigger || b.trigger;
             let touching = if trigger {
-                a.rect.overlaps(&b.rect)
+                a.geom.overlaps(b.geom)
+            } else if a.one_way || b.one_way {
+                (a.one_way && a.carries(b)) || (b.one_way && b.carries(a))
             } else {
-                a.rect.overlaps(&b.rect)
+                a.geom.overlaps(b.geom)
                     || [(1, 0), (-1, 0), (0, 1), (0, -1)]
                         .iter()
-                        .any(|&(dx, dy)| a.rect.moved(dx, dy).overlaps(&b.rect))
+                        .any(|&(dx, dy)| a.geom.moved(dx, dy).overlaps(b.geom))
             };
             if touching {
                 let (lo, hi) = if a.id < b.id { (a.id, b.id) } else { (b.id, a.id) };
@@ -503,6 +919,104 @@ fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Calls `found` with the surface of everything that stops body `id`'s
+/// colliders (`mine`) moving by (`dx`, `dy`), and which side of it the
+/// collider is on (see [`Geom::side_of`]). Only things a collider isn't
+/// already inside stop it, so overlapping objects can separate; triggers,
+/// other layers and the body's own colliders never do.
+fn blockers(
+    shapes: &[Shape],
+    grids: &[Grid],
+    mine: &[usize],
+    id: ObjectId,
+    (dx, dy): (i32, i32),
+    drop: bool,
+    found: &mut impl FnMut(Surface, i32),
+) {
+    for &i in mine {
+        let m = &shapes[i];
+        let (now, next) = (m.geom, m.geom.moved(dx, dy));
+        for s in shapes {
+            if s.body == Some(id) || !s.blocks(m) {
+                continue;
+            }
+            let stops = if s.one_way {
+                !drop && dy > 0 && now.bottom() <= s.geom.bounds().y && next.overlaps(s.geom)
+            } else {
+                next.overlaps(s.geom) && !now.overlaps(s.geom)
+            };
+            if stops {
+                found(s.surface, now.side_of(s.geom));
+            }
+        }
+        for g in grids {
+            if g.id == id || !g.blocks(m) {
+                continue;
+            }
+            for (cell, kind) in g.stopping(next, now, drop) {
+                found(g.surface, now.side_of_cell(cell, kind));
+            }
+        }
+    }
+}
+
+/// What stops body `id` moving by `d`, if anything: the meeting surfaces'
+/// largest friction and bounciness.
+fn blocker(
+    shapes: &[Shape],
+    grids: &[Grid],
+    mine: &[usize],
+    id: ObjectId,
+    d: (i32, i32),
+    drop: bool,
+) -> Option<Surface> {
+    let mut out: Option<Surface> = None;
+    blockers(shapes, grids, mine, id, d, drop, &mut |s, _| {
+        out = Some(out.map_or(s, |o| o.max(s)));
+    });
+    out
+}
+
+/// Which way a body with circles rolls when it can't move one pixel down:
+/// away from everything it rests on, if that's all on one side.
+fn roll(shapes: &[Shape], grids: &[Grid], mine: &[usize], id: ObjectId, drop: bool) -> Option<i32> {
+    let (mut left, mut right, mut flat) = (false, false, false);
+    blockers(shapes, grids, mine, id, (0, 1), drop, &mut |_, side| match side {
+        -1 => left = true,
+        1 => right = true,
+        _ => flat = true,
+    });
+    match (left, right, flat) {
+        (true, false, false) => Some(-1),
+        (false, true, false) => Some(1),
+        _ => None,
+    }
+}
+
+fn shift(shapes: &mut [Shape], mine: &[usize], dx: i32, dy: i32) {
+    for &i in mine {
+        shapes[i].geom = shapes[i].geom.moved(dx, dy);
+    }
+}
+
+/// Whether a slope is where body `id`'s colliders would be moved by `dx`
+/// (or a pixel to either side), or up to `depth` pixels below that.
+fn slope_near(
+    shapes: &[Shape],
+    grids: &[Grid],
+    mine: &[usize],
+    id: ObjectId,
+    dx: i32,
+    depth: i32,
+) -> bool {
+    mine.iter().any(|&i| {
+        let b = shapes[i].geom.bounds();
+        // A pixel wider each side: just stepped off a slope counts.
+        let under = Rect { x: b.x + dx - 1, w: b.w + 2, h: b.h + depth, ..b };
+        grids.iter().any(|g| g.id != id && g.blocks(&shapes[i]) && g.has_slope(under))
+    })
 }
 
 /// Advances every rigidbody by one fixed tick, and returns who touches
@@ -520,13 +1034,16 @@ pub fn step_with(
     fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>,
     tilemaps: &impl TilemapSource,
 ) -> Vec<Contact> {
-    let mut boxes = shapes(scene, fit);
+    let mut shapes = shapes(scene, fit);
     let mut grids = grids(scene, tilemaps);
     let bodies: Vec<(ObjectId, Rigidbody)> =
         scene.iter::<Rigidbody>().map(|(id, b)| (id, b.clone())).collect();
     let hz = TICK_HZ as i32;
+    let any_friction = shapes.iter().any(|s| s.surface.friction > 0)
+        || grids.iter().any(|g| g.surface.friction > 0);
 
     for (id, mut body) in bodies {
+        let mine: Vec<usize> = (0..shapes.len()).filter(|&i| shapes[i].body == Some(id)).collect();
         match body.body_type {
             BodyType::Static => continue,
             BodyType::Kinematic => {
@@ -535,9 +1052,7 @@ pub fn step_with(
                 scene.set_world_position(id, to);
                 let (dx, dy) =
                     (to.x.round_px() - from.x.round_px(), to.y.round_px() - from.y.round_px());
-                if let Some(s) = boxes.iter_mut().find(|s| s.id == id) {
-                    s.rect = s.rect.moved(dx, dy);
-                }
+                shift(&mut shapes, &mine, dx, dy);
                 if let Some(g) = grids.iter_mut().find(|g| g.id == id) {
                     g.x += dx;
                     g.y += dy;
@@ -547,58 +1062,173 @@ pub fn step_with(
             BodyType::Dynamic => {}
         }
 
+        let was_grounded = body.grounded;
+        let falls = body.gravity_scale > Fx::ZERO;
+        let drop = body.drop_through > 0;
+        body.drop_through = body.drop_through.saturating_sub(1);
+        let own = mine
+            .iter()
+            .fold(Surface { friction: body.friction, bounciness: body.bounciness }, |s, &i| {
+                s.max(shapes[i].surface)
+            });
+
+        // Friction from what it stands on, before it moves.
+        if falls
+            && body.velocity.x != Fx::ZERO
+            && (own.friction > 0 || any_friction)
+            && let Some(under) = blocker(&shapes, &grids, &mine, id, (0, 1), drop)
+        {
+            let grip = own.friction.max(under.friction) as i32;
+            if grip > 0 {
+                let slow = Fx::from_px(GRAVITY) * body.gravity_scale * grip / 100 / hz;
+                body.velocity.x = body.velocity.x.approach(Fx::ZERO, slow);
+            }
+        }
+
         body.velocity.y += Fx::from_px(GRAVITY) * body.gravity_scale / hz;
         body.grounded = false;
         let mut pos = scene.world_position(id);
-        let me = boxes.iter().position(|s| s.id == id);
-        let blocked = |rect: Rect, now: Rect, boxes: &[Shape]| {
-            let mine = &boxes[me.expect("only checked with a collider")];
-            // Only things it isn't already inside block it, so overlapping
-            // objects can separate. Triggers and other layers never block.
-            boxes.iter().any(|s| {
-                s.id != id && s.blocks(mine) && rect.overlaps(&s.rect) && !now.overlaps(&s.rect)
-            }) || grids.iter().any(|g| g.id != id && g.blocks(mine) && g.stops(rect, now))
-        };
+        let rolls = mine.iter().any(|&i| matches!(shapes[i].geom, Geom::Circle { .. }));
 
         for axis in [0, 1] {
             let v = if axis == 0 { body.velocity.x } else { body.velocity.y };
             let start = if axis == 0 { pos.x } else { pos.y };
             let target = start + v / hz;
             let pixels = target.round_px() - start.round_px();
-            let mut hit = false;
+            let mut hit: Option<Surface> = None;
             let mut moved = 0;
-            if let Some(i) = me {
-                let step = pixels.signum();
+            // Pixels moved on the other axis: up and down slopes, rolling.
+            let mut aside = 0;
+            let mut rolled = 0;
+            if !mine.is_empty() {
+                let step = if pixels != 0 { pixels.signum() } else { v.signum() };
+                let along = |n: i32| if axis == 0 { (n, 0) } else { (0, n) };
+                let mut done = 0;
                 // Resting against something: even a sub-pixel push into it
                 // is a hit, so bodies settle on whole pixels.
-                if pixels == 0 && v != Fx::ZERO {
-                    let now = boxes[i].rect;
-                    let dir = v.signum();
-                    let next = if axis == 0 { now.moved(dir, 0) } else { now.moved(0, dir) };
-                    hit = blocked(next, now, &boxes);
-                }
-                while !hit && moved != pixels {
-                    let now = boxes[i].rect;
-                    let next = if axis == 0 { now.moved(step, 0) } else { now.moved(0, step) };
-                    if blocked(next, now, &boxes) {
-                        hit = true;
-                        break;
+                let mut probe = pixels == 0 && v != Fx::ZERO;
+                let mut crept = false;
+                while hit.is_none() && (done < pixels.abs() || probe) {
+                    let (dx, dy) = along(step);
+                    let Some(surface) = blocker(&shapes, &grids, &mine, id, (dx, dy), drop) else {
+                        if probe {
+                            break;
+                        }
+                        shift(&mut shapes, &mine, dx, dy);
+                        moved += step;
+                        done += 1;
+                        // Walking down a slope: keep to it instead of
+                        // skipping off into the air.
+                        if axis == 0
+                            && falls
+                            && was_grounded
+                            && body.velocity.y >= Fx::ZERO
+                            && slope_near(&shapes, &grids, &mine, id, 0, 3)
+                        {
+                            // Down onto it, by at most two pixels.
+                            let mut fell = 0;
+                            while fell < 2
+                                && blocker(&shapes, &grids, &mine, id, (0, 1), drop).is_none()
+                            {
+                                shift(&mut shapes, &mine, 0, 1);
+                                fell += 1;
+                            }
+                            if blocker(&shapes, &grids, &mine, id, (0, 1), drop).is_some() {
+                                aside += fell;
+                            } else {
+                                shift(&mut shapes, &mine, 0, -fell);
+                            }
+                        }
+                        continue;
+                    };
+                    // Up a slope: a pixel up for each one across (two over a
+                    // circle's rounded edge).
+                    let climb =
+                        if axis == 0 && falls && slope_near(&shapes, &grids, &mine, id, step, 1) {
+                            (1..=2).find(|&up| {
+                                blocker(&shapes, &grids, &mine, id, (step, -up), drop).is_none()
+                            })
+                        } else {
+                            None
+                        };
+                    if let Some(up) = climb {
+                        if probe {
+                            break;
+                        }
+                        shift(&mut shapes, &mine, step, -up);
+                        moved += step;
+                        aside -= up;
+                        done += 1;
+                        continue;
                     }
-                    boxes[i].rect = next;
-                    moved += step;
+                    if axis == 1
+                        && step > 0
+                        && rolls
+                        && let Some(side) = roll(&shapes, &grids, &mine, id, drop)
+                    {
+                        if body.velocity.x.signum() == -side {
+                            // Heading uphill: it stays on the ground, and
+                            // gravity slows it, half as hard as a fall.
+                            let pull = Fx::from_px(GRAVITY) * body.gravity_scale / (2 * hz);
+                            body.velocity.x += pull * side;
+                            hit = Some(surface);
+                            break;
+                        }
+                        if blocker(&shapes, &grids, &mine, id, (side, 1), drop).is_none() {
+                            shift(&mut shapes, &mine, side, 1);
+                            moved += 1;
+                            aside += side;
+                            rolled += side;
+                            done += 1;
+                            probe = false;
+                            continue;
+                        }
+                        if !crept && blocker(&shapes, &grids, &mine, id, (side, 0), drop).is_none()
+                        {
+                            // Perched near the top of a curve: ease over.
+                            shift(&mut shapes, &mine, side, 0);
+                            aside += side;
+                            crept = true;
+                            body.grounded = true;
+                            probe = false;
+                            continue;
+                        }
+                    }
+                    hit = Some(surface);
                 }
             }
-            let end = if hit { Fx::from_px(start.round_px() + moved) } else { target };
-            if axis == 0 {
-                pos.x = end
+            let end = if hit.is_some() || moved != pixels {
+                Fx::from_px(start.round_px() + moved)
             } else {
-                pos.y = end
+                target
+            };
+            if axis == 0 {
+                pos.x = end;
+                if aside != 0 {
+                    pos.y = Fx::from_px(pos.y.round_px() + aside);
+                }
+            } else {
+                pos.y = end;
+                if aside != 0 {
+                    pos.x = Fx::from_px(pos.x.round_px() + aside);
+                }
             }
-            if hit && axis == 1 && v > Fx::ZERO {
+            if axis == 1 && rolled != 0 {
+                // Rolling down: falling turns into speed along the ground.
                 body.grounded = true;
+                let side = rolled.signum();
+                let along = body.velocity.y.abs() * 7 / 10;
+                let kept =
+                    if body.velocity.x.signum() == side { body.velocity.x.abs() } else { Fx::ZERO };
+                let speed = if kept > along { kept } else { along };
+                body.velocity.x = speed * side;
             }
-            if hit {
-                let bounced = -v * body.bounciness as i32 / 100;
+            if let Some(surface) = hit {
+                if axis == 1 && v > Fx::ZERO {
+                    body.grounded = true;
+                }
+                let bounce = own.bounciness.max(surface.bounciness) as i32;
+                let bounced = -v * bounce / 100;
                 let bounced =
                     if bounced.abs() < Fx::from_px(REST_SPEED) { Fx::ZERO } else { bounced };
                 if axis == 0 { body.velocity.x = bounced } else { body.velocity.y = bounced }
@@ -609,14 +1239,19 @@ pub fn step_with(
         if let Some(rb) = scene.get_mut::<Rigidbody>(id) {
             rb.velocity = body.velocity;
             rb.grounded = body.grounded;
+            rb.drop_through = body.drop_through;
         }
     }
-    contacts(&boxes, &grids)
+    contacts(&shapes, &grids)
 }
 
 #[cfg(test)]
 #[path = "tilemap_tests.rs"]
 mod tilemap_tests;
+
+#[cfg(test)]
+#[path = "physics2d_tests.rs"]
+mod physics2d_tests;
 
 #[cfg(test)]
 mod tests {

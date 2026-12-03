@@ -69,7 +69,7 @@ impl EngineSource {
 /// where each lives there. A new project uses the first three; a hand-made
 /// one (like Exreign) may name any of them. Kept in step with the
 /// workspace's members by a test.
-const ENGINE_CRATES: [(&str, &str); 16] = [
+const ENGINE_CRATES: [(&str, &str); 17] = [
     ("reign_engine", "app"),
     ("reign", "engine/reign"),
     ("reign_build", "engine/reign_build"),
@@ -86,6 +86,7 @@ const ENGINE_CRATES: [(&str, &str); 16] = [
     ("reign_physics", "engine/reign_physics"),
     ("reign_render", "engine/reign_render"),
     ("reign_scene", "engine/reign_scene"),
+    ("reign_water", "engine/reign_water"),
 ];
 
 /// The keys of a dependency that say where it comes from; the rest
@@ -757,9 +758,33 @@ pub fn game_build_command(root: &Path, crate_name: &str) -> Command {
     build_bin(root, &game_bin(crate_name), true, &build_features(root, "game-features"))
 }
 
+/// The command that type-checks the project's editor (`cargo check`, with
+/// its `editor-features`): every compile error and warning, short form
+/// (see [`crate::diagnostics`]), without writing an executable.
+pub fn check_command(root: &Path, crate_name: &str) -> Command {
+    cargo_bin(
+        root,
+        "check",
+        &editor_bin(crate_name),
+        false,
+        &build_features(root, "editor-features"),
+    )
+}
+
 fn build_bin(root: &Path, bin: &str, release: bool, features: &[String]) -> Command {
+    cargo_bin(root, "build", bin, release, features)
+}
+
+/// `cargo <subcommand>` (build or check) for one of the project's binaries.
+fn cargo_bin(
+    root: &Path,
+    subcommand: &str,
+    bin: &str,
+    release: bool,
+    features: &[String],
+) -> Command {
     let mut c = cargo();
-    c.current_dir(root).args(["build", "--bin", bin, "--message-format=short", "--color=never"]);
+    c.current_dir(root).args([subcommand, "--bin", bin, "--message-format=short", "--color=never"]);
     if release {
         c.arg("--release");
     }

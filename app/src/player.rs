@@ -181,12 +181,20 @@ impl App for Player {
             &self.registry,
             DB.get(),
         );
-        self.audio.play(events, DB.get());
+        self.audio.play(events, &self.world, DB.get());
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {
         self.sprites.note_scene(self.world.scenes_entered());
         self.sprites.draw_game(r, &self.world.scene, DB.get(), self.background);
+    }
+
+    fn mouse_motion(&mut self, _ctx: &mut Ctx, dx: f64, dy: f64) {
+        self.keyboard.mouse_motion(dx, dy);
+    }
+
+    fn late_update(&mut self, ctx: &mut Ctx, _frame: &reign::app::Frame) {
+        ctx.set_cursor_locked(self.world.cursor_locked());
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
