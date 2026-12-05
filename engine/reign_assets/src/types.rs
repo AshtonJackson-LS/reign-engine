@@ -6,9 +6,13 @@ use reign_core::animation::Clip;
 use reign_physics::TileMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{Asset, AssetError, AssetKind, Handle, Importer, Meta, Reflect, RgbaImage, decode_png};
+use crate::{
+    Asset, AssetError, AssetKind, Handle, Importer, Meta, Reflect, RgbaImage, decode_image_to_rgba,
+};
 
-/// A decoded image and how dense its pixels are.
+/// A decoded image and how dense its pixels are. Any PNG or JPEG loads
+/// (`.png`, `.jpg`, `.jpeg`, told apart by their bytes): greyscale and RGB
+/// ones get an opaque alpha channel (see [`decode_image_to_rgba`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Texture {
     pub image: RgbaImage,
@@ -19,11 +23,16 @@ pub struct Texture {
 impl Asset for Texture {
     const KIND: AssetKind = AssetKind::Texture;
     fn load(bytes: &[u8], meta: &Meta) -> Result<Self, AssetError> {
-        let image = decode_png(bytes).map_err(|e| AssetError(e.to_string()))?;
-        let density = match &meta.importer {
-            Importer::Texture(t) => t.density.max(1),
-            _ => 1,
+        let mut image = decode_image_to_rgba(bytes).map_err(|e| AssetError(e.to_string()))?;
+        let (density, max_size) = match &meta.importer {
+            Importer::Texture(t) => (t.density.max(1), u32::from(t.max_size)),
+            _ => (1, 0),
         };
+        if max_size > 0 {
+            while image.width.max(image.height) > max_size && image.width.min(image.height) > 1 {
+                image = crate::image::halved(&image);
+            }
+        }
         Ok(Texture { image, density })
     }
 }

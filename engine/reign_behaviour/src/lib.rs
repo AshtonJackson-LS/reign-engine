@@ -97,6 +97,19 @@ impl BehaviourState {
         self.started.binary_search(&(name, id)).is_ok()
     }
 
+    /// What carries over when objects are copied into a new scene: the
+    /// copies (`(old, new)` pairs) count as started where the originals
+    /// were, so their `start` doesn't run again.
+    pub fn carried(&self, pairs: &[(ObjectId, ObjectId)]) -> BehaviourState {
+        let mut out = BehaviourState::default();
+        for &(name, id) in &self.started {
+            if let Some(&(_, copy)) = pairs.iter().find(|(old, _)| *old == id) {
+                out.mark(name, copy);
+            }
+        }
+        out
+    }
+
     fn mark(&mut self, name: &'static str, id: ObjectId) {
         if let Err(at) = self.started.binary_search(&(name, id)) {
             self.started.insert(at, (name, id));
@@ -141,9 +154,9 @@ pub trait Behaviour<G: Game>: Component {
     fn on_message(ctx: &mut Ctx<'_, G>, me: ObjectId, msg: &Envelope<G::Message>) {}
     /// Just before the object is despawned through the command buffer.
     fn on_destroy(ctx: &mut Ctx<'_, G>, me: ObjectId) {}
-    /// Draws this component's gizmos: lines shown in the editor's Scene view
-    /// while the game is stopped, like Unity's `OnDrawGizmos`. Never called
-    /// in Play or an exported game, and it can't change the scene.
+    /// Draws this component's gizmos: lines shown in the editor's Scene view,
+    /// stopped or playing, like Unity's `OnDrawGizmos`. Never drawn in the
+    /// Game view or an exported game, and it can't change the scene.
     fn gizmos(scene: &Scene, me: ObjectId, gizmos: &mut Gizmos) {}
 }
 

@@ -78,11 +78,38 @@ impl Clip {
     }
 }
 
+/// One playing sound, from [`Mixer::play`]: change it with
+/// [`Mixer::set_voice`] and end it with [`Mixer::stop_voice`]. An id is
+/// never reused, so one for a sound that has finished (or was never
+/// started, [`VoiceId::NONE`]) is simply ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VoiceId(u64);
+
+impl VoiceId {
+    /// No sound: what `play` gives when there was no room or no output.
+    pub const NONE: VoiceId = VoiceId(0);
+}
+
+/// Left and right gains for `gain` panned by `pan` (-1 left to 1 right).
+fn balance(gain: f32, pan: f32) -> [f32; 2] {
+    let pan = pan.clamp(-1.0, 1.0);
+    let gain = gain.clamp(0.0, 2.0);
+    [gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0)]
+}
+
+fn step(clip: &Clip, rate: u32, pitch: f32) -> f64 {
+    clip.rate as f64 / rate as f64 * pitch.clamp(0.25, 4.0) as f64
+}
+
 struct Voice {
+    id: VoiceId,
     clip: Clip,
     position: f64,
     step: f64,
     gain: [f32; 2],
+    /// Where `gain` is heading after [`Mixer::set_voice`]: it glides there
+    /// over a few milliseconds, so moving a sound never clicks.
+    target: [f32; 2],
     bus: Bus,
     looping: bool,
 }
@@ -158,6 +185,8 @@ pub struct Mixer {
     duck_frames: u32,
     adaptive: Option<AdaptiveMusic>,
     theme: Option<Theme>,
+    /// The last [`VoiceId`] handed out.
+    last_voice: u64,
 }
 
 impl Mixer {
@@ -174,6 +203,7 @@ impl Mixer {
             duck_frames: 0,
             adaptive: None,
             theme: None,
+            last_voice: 0,
         }
     }
 
@@ -240,24 +270,66 @@ impl Mixer {
         self.adaptive = None;
     }
 
-    pub fn play(&mut self, clip: &Clip, bus: Bus, gain: f32, pan: f32, pitch: f32, looping: bool) {
+    /// Starts a sound. `pan` runs from -1 (left) to 1 (right) and `pitch`
+    /// is a speed (1 as recorded, 0.25 to 4). With 32 sounds playing, the
+    /// oldest one-shot makes room; if every one loops, nothing plays and
+    /// the id is [`VoiceId::NONE`].
+    pub fn play(
+        &mut self,
+        clip: &Clip,
+        bus: Bus,
+        gain: f32,
+        pan: f32,
+        pitch: f32,
+        looping: bool,
+    ) -> VoiceId {
         if self.voices.len() >= 32 {
             if let Some(i) = self.voices.iter().position(|v| !v.looping) {
                 self.voices.swap_remove(i);
             } else {
-                return;
+                return VoiceId::NONE;
             }
         }
-        let pan = pan.clamp(-1.0, 1.0);
-        let gain = gain.clamp(0.0, 2.0);
+        self.last_voice += 1;
+        let id = VoiceId(self.last_voice);
+        let gain = balance(gain, pan);
         self.voices.push(Voice {
+            id,
             clip: clip.clone(),
             position: 0.0,
-            step: clip.rate as f64 / self.rate as f64 * pitch.clamp(0.25, 4.0) as f64,
-            gain: [gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0)],
+            step: step(clip, self.rate, pitch),
+            gain,
+            target: gain,
             bus,
             looping,
         });
+        id
+    }
+
+    /// Changes a playing sound's gain, pan and pitch (as in [`Mixer::play`]).
+    /// The gain glides to its new level over a few milliseconds; the pitch
+    /// changes at once.
+    pub fn set_voice(&mut self, id: VoiceId, gain: f32, pan: f32, pitch: f32) {
+        let rate = self.rate;
+        if let Some(voice) = self.voices.iter_mut().find(|v| v.id == id) {
+            voice.target = balance(gain, pan);
+            voice.step = step(&voice.clip, rate, pitch);
+        }
+    }
+
+    /// Ends a sound at once.
+    pub fn stop_voice(&mut self, id: VoiceId) {
+        self.voices.retain(|v| v.id != id);
+    }
+
+    /// Whether a sound is still playing: a one-shot stops at its end.
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        id != VoiceId::NONE && self.voices.iter().any(|v| v.id == id)
+    }
+
+    /// How many sounds are playing (not counting music).
+    pub fn voice_count(&self) -> usize {
+        self.voices.len()
     }
 
     /// Briefly make room for an impact without changing the user's bus levels.
@@ -311,7 +383,12 @@ impl Mixer {
                 *sample += score[ch] * self.music * self.duck_gain * score_gain;
             }
         }
+        // About 5 ms to reach a new gain.
+        let glide = (200.0 / self.rate as f32).min(1.0);
         for voice in &mut self.voices {
+            for (gain, target) in voice.gain.iter_mut().zip(voice.target) {
+                *gain += (target - *gain) * glide;
+            }
             let len = voice.clip.frames.len();
             if voice.position >= len as f64 {
                 if voice.looping {
@@ -408,10 +485,38 @@ impl Output {
         }
     }
 
-    pub fn play(&self, clip: &Clip, bus: Bus, gain: f32, pan: f32, pitch: f32, looping: bool) {
+    /// See [`Mixer::play`].
+    pub fn play(
+        &self,
+        clip: &Clip,
+        bus: Bus,
+        gain: f32,
+        pan: f32,
+        pitch: f32,
+        looping: bool,
+    ) -> VoiceId {
+        self.mixer
+            .lock()
+            .map_or(VoiceId::NONE, |mut mixer| mixer.play(clip, bus, gain, pan, pitch, looping))
+    }
+
+    /// See [`Mixer::set_voice`].
+    pub fn set_voice(&self, id: VoiceId, gain: f32, pan: f32, pitch: f32) {
         if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.play(clip, bus, gain, pan, pitch, looping);
+            mixer.set_voice(id, gain, pan, pitch);
         }
+    }
+
+    /// See [`Mixer::stop_voice`].
+    pub fn stop_voice(&self, id: VoiceId) {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.stop_voice(id);
+        }
+    }
+
+    /// See [`Mixer::is_playing`].
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        self.mixer.lock().is_ok_and(|mixer| mixer.is_playing(id))
     }
 
     pub fn duck_music(&self, seconds: f32, gain: f32) {
@@ -582,6 +687,50 @@ mod tests {
         }
         mixer.volumes(0.0, 1.0, 1.0);
         assert_eq!(mixer.next_frame(), [0.0; 2]);
+    }
+
+    #[test]
+    fn voices_change_gain_pan_and_pitch_by_id_and_stop() {
+        let long = Clip { frames: vec![[0.5; 2]; 100].into(), rate: 1000 };
+        let mut mixer = Mixer::new(1000);
+        let a = mixer.play(&long, Bus::Effects, 1.0, 0.0, 1.0, true);
+        let b = mixer.play(&long, Bus::Effects, 0.0, 0.0, 1.0, true);
+        assert_ne!(a, b);
+        assert_ne!(a, VoiceId::NONE);
+        assert!(mixer.is_playing(a) && mixer.is_playing(b));
+        let full = mixer.next_frame();
+        assert!((full[0] - 0.5f32.tanh()).abs() < 0.001, "{full:?}");
+
+        // Half as loud, all on the right: it glides there, then holds.
+        mixer.set_voice(a, 0.5, 1.0, 1.0);
+        let first = mixer.next_frame();
+        assert!(first[0] < full[0] && first[0] > 0.0, "no jump: {first:?}");
+        for _ in 0..100 {
+            mixer.next_frame();
+        }
+        let [left, right] = mixer.next_frame();
+        assert!(left.abs() < 0.001, "{left}");
+        assert!((right - 0.25f32.tanh()).abs() < 0.001, "{right}");
+
+        // Twice the pitch runs through the clip twice as fast.
+        let once = Clip { frames: vec![[0.5; 2]; 100].into(), rate: 1000 };
+        let c = mixer.play(&once, Bus::Effects, 0.0, 0.0, 1.0, false);
+        mixer.set_voice(c, 0.0, 0.0, 2.0);
+        for _ in 0..50 {
+            mixer.next_frame();
+        }
+        assert!(!mixer.is_playing(c), "finished in half the time");
+
+        // Stopping silences at once and leaves the others alone.
+        mixer.stop_voice(a);
+        assert!(!mixer.is_playing(a));
+        assert_eq!(mixer.next_frame(), [0.0; 2], "b is silent");
+        assert_eq!(mixer.voice_count(), 1);
+        mixer.stop_voice(b);
+        mixer.stop_voice(b);
+        mixer.set_voice(b, 1.0, 0.0, 1.0);
+        assert_eq!(mixer.voice_count(), 0, "a stopped id is ignored");
+        assert!(!mixer.is_playing(VoiceId::NONE));
     }
 
     #[test]

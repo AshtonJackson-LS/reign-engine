@@ -54,6 +54,11 @@ fn create_menu_items_all_make_objects() {
     let parent = app.world.scene.spawn("Parent");
     for item in app.create_items() {
         let id = app.create(&item, None, (40, -12)).unwrap_or_else(|| panic!("{item}"));
+        // UI elements go on a canvas, placed by their RectTransform
+        // (`ui::tests` checks where).
+        if item.starts_with("UI/") {
+            continue;
+        }
         assert_eq!(app.world.scene.world_position(id), FxVec2::from_px(40, -12), "{item}");
     }
     let square = app.create("2D Object/Sprites/Square", Some(parent), (8, 8)).expect("square");
@@ -461,6 +466,22 @@ mod contacts {
         }
     }
 
+    /// Drops through one-way platforms when `now` is set.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+    #[serde(default)]
+    pub struct Dropper {
+        pub now: bool,
+    }
+
+    impl Behaviour<World> for Dropper {
+        fn fixed_update(ctx: &mut Ctx, me: ObjectId) {
+            if ctx.get::<Dropper>(me).is_some_and(|d| d.now) {
+                ctx.drop_through(me);
+                ctx.get_mut::<Dropper>(me).unwrap().now = false;
+            }
+        }
+    }
+
     struct Sim {
         world: World,
         behaviours: Behaviours<World>,
@@ -470,6 +491,7 @@ mod contacts {
         fn new(scene: Scene) -> Sim {
             let mut behaviours = Behaviours::new();
             behaviours.behaviour::<Recorder>();
+            behaviours.behaviour::<Dropper>();
             Sim { world: World::new(scene), behaviours }
         }
 
@@ -544,6 +566,77 @@ mod contacts {
     }
 
     #[test]
+    fn circle_triggers_report_enter_and_exit() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let zone = scene.spawn("Zone");
+        scene.set_world_position(zone, FxVec2::from_px(0, 40));
+        scene.insert(zone, CircleCollider { is_trigger: true, ..CircleCollider::radius(20) });
+        scene.insert(zone, Recorder::default());
+        let ball = scene.spawn("Ball");
+        scene.insert(ball, CircleCollider::radius(8));
+        scene.insert(ball, Rigidbody::default());
+        scene.insert(ball, Recorder::default());
+        let mut sim = Sim::new(scene);
+        sim.run(240);
+        assert_eq!(sim.rec(zone).entered, [ball]);
+        assert_eq!(sim.rec(zone).exited, [ball]);
+        assert_eq!(sim.rec(ball).entered, [zone]);
+        assert_eq!(sim.rec(ball).exited, [zone]);
+        assert!(sim.rec(zone).hit.is_empty(), "a trigger isn't a collision");
+        assert_eq!(sim.rec(ball).hit, [g], "it fell through and landed");
+        assert_eq!(sim.world.scene.world_position(ball).y, Fx::from_px(84));
+    }
+
+    #[test]
+    fn a_child_colliders_contacts_reach_the_child_and_its_body() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let player = scene.spawn("Player");
+        scene.insert(player, Rigidbody::default());
+        scene.insert(player, Recorder::default());
+        // Two colliders on children: the body hears about the ground once.
+        let mut feet = Vec::new();
+        for x in [-6, 6] {
+            let foot = scene.spawn_child(player, "Foot");
+            scene.set_world_position(foot, FxVec2::from_px(x, 8));
+            scene.insert(foot, BoxCollider::sized(4, 4));
+            scene.insert(foot, Recorder::default());
+            feet.push(foot);
+        }
+        let mut sim = Sim::new(scene);
+        sim.run(240);
+        // Ground top 92, the feet's bottoms at player + 10.
+        assert_eq!(sim.world.scene.world_position(player).y, Fx::from_px(82));
+        for &foot in &feet {
+            assert_eq!(sim.rec(foot).hit, [g]);
+        }
+        assert_eq!(sim.rec(player).hit, [g], "the body heard once");
+        assert_eq!(sim.rec(g).hit, feet, "the ground heard from each child");
+        assert!(sim.world.scene.get::<Rigidbody>(player).unwrap().grounded);
+    }
+
+    #[test]
+    fn drop_through_lets_a_body_fall_off_a_one_way_box() {
+        let mut scene = Scene::new();
+        let g = ground(&mut scene);
+        let plank = scene.spawn("Plank");
+        scene.set_world_position(plank, FxVec2::from_px(0, 40));
+        scene.insert(plank, BoxCollider { one_way: true, ..BoxCollider::sized(64, 8) });
+        let b = falling_box(&mut scene, BoxCollider::sized(16, 16));
+        scene.insert(b, Dropper::default());
+        let mut sim = Sim::new(scene);
+        sim.run(120);
+        assert_eq!(sim.world.scene.world_position(b).y, Fx::from_px(28), "on the plank");
+        assert_eq!(sim.rec(b).hit, [plank]);
+        sim.world.scene.get_mut::<Dropper>(b).unwrap().now = true;
+        sim.run(240);
+        assert_eq!(sim.world.scene.world_position(b).y, Fx::from_px(84), "on the ground");
+        assert_eq!(sim.rec(b).left, [plank]);
+        assert_eq!(sim.rec(b).hit, [plank, g]);
+    }
+
+    #[test]
     fn colliders_on_ignored_layers_pass_through() {
         let mut scene = Scene::new();
         ground(&mut scene);
@@ -576,6 +669,10 @@ mod contacts {
         // `touching` reads the contacts the last tick left behind.
         assert_eq!(crate::runtime::touching_for_tests(&world, b), [g]);
         assert_eq!(crate::runtime::touching_for_tests(&world, g), [b]);
+        assert!(world.is_touching(b, g) && world.is_touching(g, b));
+        assert!(world.touches_anything(b));
+        let alone = world.scene.spawn("Alone");
+        assert!(!world.is_touching(b, alone) && !world.touches_anything(alone));
     }
 }
 
@@ -619,8 +716,9 @@ mod actions {
 
         let mut e = Keyboard::default();
         e.press_for_tests(&[KeyCode::KeyE]);
-        let idle = Keyboard::default();
-        for keyboard in [&e, &e, &e, &idle, &e] {
+        let mut idle = Keyboard::default();
+        for pressed in [true, true, true, false, true] {
+            let keyboard = if pressed { &mut e } else { &mut idle };
             world.step(keyboard.frame(None), &behaviours, &schedule);
         }
         let c = world.scene.get::<Counter>(id).unwrap();
@@ -645,4 +743,58 @@ fn the_inspector_adds_tags_to_project_settings() {
     assert!(app.add_tag("boss").unwrap_err().contains("already a tag called Boss"));
     assert_eq!(crate::settings::Settings::load(&dir).unwrap(), saved);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The UI Menu template, as Scripts → New Component writes it, counts a
+/// button's clicks into a label, and replays exactly.
+mod ui_menu_template {
+    mod ui_menu {
+        include!("../../engine/reign_build/templates/ui_menu.rs");
+    }
+
+    use crate::prelude::*;
+    use crate::runtime::schedule;
+    use reign::behaviour::Behaviours;
+    use reign::core::{InputFrame, Pointer};
+    use std::hash::{Hash, Hasher};
+    use ui_menu::UiMenu;
+
+    #[test]
+    fn clicks_reach_the_menu_and_its_label_counts_them() {
+        let mut scene = Scene::new();
+        let canvas = scene.spawn("Canvas");
+        scene.insert(canvas, Canvas::default());
+        let label = scene.spawn_child(canvas, "Clicks");
+        scene.insert(label, UiText { text: "Clicks: 0".into(), ..UiText::default() });
+        scene.insert(label, RectTransform::sized(100, 10));
+        let button = scene.spawn_child(canvas, "Play");
+        scene.insert(button, RectTransform::sized(80, 20));
+        scene.insert(button, UiImage::default());
+        scene.insert(button, UiButton { target: Some(canvas), ..UiButton::default() });
+        scene.insert(canvas, UiMenu { clicks_label: Some(label), ..UiMenu::default() });
+
+        let mut behaviours = Behaviours::new();
+        behaviours.behaviour::<UiMenu>();
+        let schedule = schedule();
+        let run = || {
+            let mut world = World::new(scene.clone());
+            for tick in 0..60u32 {
+                let mut frame = InputFrame::default();
+                // Pressed for two ticks every twenty, over the button.
+                let down = tick % 20 < 2;
+                frame.set_pointer(Pointer::over(button.index, [5_000, 5_000], down));
+                world.step(frame, &behaviours, &schedule);
+            }
+            world
+        };
+        let world = run();
+        assert_eq!(world.scene.get::<UiMenu>(canvas).unwrap().clicks, 3);
+        assert_eq!(world.scene.get::<UiText>(label).unwrap().text, "Clicks: 3");
+        let hash = |w: &World| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            w.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&world), hash(&run()), "the same clicks replay the same");
+    }
 }

@@ -52,6 +52,14 @@ yanked = "warn"
 # Fail on security advisories anywhere, but on "unmaintained" notices only for
 # crates we depend on directly; transitive ones are the upstream's to replace.
 unmaintained = "workspace"
+ignore = [
+    # curve25519-dalek's AVX-512 backend miscomputes scalar multiplication.
+    # On 4.x that backend only exists when built with a nightly compiler;
+    # Reign builds on stable, so the hub's ed25519 update signatures use the
+    # unaffected serial/AVX2 code. Every release through 5.0.0 is listed, so
+    # there's nothing to upgrade to yet: drop this when a fixed one ships.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only on curve25519-dalek 4.x; Reign builds on stable" },
+]
 
 [sources]
 unknown-registry = "deny"

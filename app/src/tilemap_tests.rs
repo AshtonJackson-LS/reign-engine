@@ -335,7 +335,7 @@ fn scenes_with_tilemaps_save_and_load() {
     let tm = tilemap_at(&mut scene, 32, -48);
     scene.get_mut::<TilemapRenderer>(tm).unwrap().color = Rgba8::rgb(200, 180, 255);
     *scene.get_mut::<TilemapCollider>(tm).unwrap() =
-        TilemapCollider { is_trigger: true, layer: 4, mask: 0b1011 };
+        TilemapCollider { is_trigger: true, layer: 4, mask: 0b1011, ..TilemapCollider::default() };
     let text = scene.to_ron().expect("saves");
     assert!(text.contains("TilemapRenderer") && text.contains("TilemapCollider"), "{text}");
     let back = Scene::from_ron(&text, &registry).expect("loads");

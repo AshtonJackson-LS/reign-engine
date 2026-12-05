@@ -36,11 +36,11 @@ pub trait Simulation: Clone + 'static {
 }
 
 /// The ggrs configuration for a [`Simulation`]. Inputs go over the wire as
-/// the raw button bits.
+/// [`InputFrame::pack`]: the buttons and the mouse look.
 pub struct Net<S>(PhantomData<S>);
 
 impl<S: Simulation> Config for Net<S> {
-    type Input = u16;
+    type Input = u128;
     type InputPredictor = PredictRepeatLast;
     type State = S;
     type Address = SocketAddr;
@@ -134,7 +134,7 @@ pub fn fulfil<S: Simulation>(sim: &mut S, requests: Vec<GgrsRequest<Net<S>>>) ->
                     .map(|&(bits, status)| match status {
                         // A player who left stands still.
                         InputStatus::Disconnected => InputFrame::default(),
-                        _ => InputFrame::from_bits(bits),
+                        _ => InputFrame::unpack(bits),
                     })
                     .collect();
                 sim.step(&frames);
@@ -169,13 +169,14 @@ mod tests {
         }
     }
 
-    fn input(player: usize, tick: u32) -> u16 {
+    fn input(player: usize, tick: u32) -> u128 {
         let mut f = InputFrame::default();
         f.set(
             if (tick / 7 + player as u32).is_multiple_of(2) { Button::Left } else { Button::Right },
             true,
         );
-        f.bits()
+        f.set_look(tick as i32 - 100, -(player as i32));
+        f.pack()
     }
 
     #[test]
@@ -280,8 +281,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_micros(1_000_000 / TICK_HZ as u64));
         }
+        // A peer can have confirmed a tick's inputs before it has simulated
+        // that tick, so compare only ticks both have confirmed and saved.
         let confirmed = peers.iter().map(|p| p.0.confirmed_frame()).min().unwrap();
-        for frame in 0..=confirmed {
+        let saved = peers.iter().map(|p| p.2.keys().max().copied().unwrap_or(-1)).min().unwrap();
+        let last = confirmed.min(saved);
+        for frame in 0..=last {
             assert_eq!(peers[0].2.get(&frame), peers[1].2.get(&frame), "tick {frame} differs");
         }
         assert!(peers.iter().any(|p| p.3 > 0), "late inputs should have rolled back");

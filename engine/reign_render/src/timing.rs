@@ -1,0 +1,202 @@
+//! GPU time by pass, for `--bench` and profiling: each render and compute
+//! pass writes a timestamp as it starts and ends, and [`read`] turns them
+//! into milliseconds by pass name.
+//!
+//! A pass's own start to end isn't its cost on GPUs that overlap passes
+//! (Apple's start the next while the last finishes, so a pass's span
+//! includes waiting): [`PassTime::added`] is how far each pushed the
+//! frame's end on, and those add up to the frame.
+//!
+//! Off unless [`enable`] is called (it needs the device's timestamp
+//! queries), and then only on the thread that draws. Passes started while
+//! it's on are timed up to [`MAX_PASSES`] a frame; past that they aren't.
+
+use std::cell::RefCell;
+
+/// The most passes one frame times.
+pub const MAX_PASSES: u32 = 128;
+
+struct Timer {
+    /// Made once and kept for the program's life, so passes can name it
+    /// without borrowing from anything.
+    set: &'static wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    /// This frame's passes, in the order their queries were written.
+    labels: Vec<String>,
+    /// The last resolved frame's.
+    resolved: Vec<String>,
+    period: f32,
+}
+
+thread_local! {
+    static TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
+
+/// Starts timing passes, if the device can.
+pub fn enable(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        return false;
+    }
+    let set: &'static wgpu::QuerySet =
+        Box::leak(Box::new(device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("pass timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: MAX_PASSES * 2,
+        })));
+    let bytes = u64::from(MAX_PASSES) * 2 * 8;
+    let buffer = |label, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    use wgpu::BufferUsages as U;
+    let timer = Timer {
+        set,
+        resolve: buffer("pass timestamps resolved", U::QUERY_RESOLVE | U::COPY_SRC),
+        read: buffer("pass timestamps read", U::COPY_DST | U::MAP_READ),
+        labels: Vec::new(),
+        resolved: Vec::new(),
+        period: queue.get_timestamp_period(),
+    };
+    TIMER.with(|t| *t.borrow_mut() = Some(timer));
+    true
+}
+
+/// Whether passes are being timed.
+pub fn enabled() -> bool {
+    TIMER.with(|t| t.borrow().is_some())
+}
+
+/// The next pair of queries, for a pass called `label`.
+fn next(label: &str) -> Option<(&'static wgpu::QuerySet, u32)> {
+    TIMER.with(|t| {
+        let mut t = t.borrow_mut();
+        let t = t.as_mut()?;
+        let n = t.labels.len() as u32;
+        if n >= MAX_PASSES {
+            return None;
+        }
+        t.labels.push(label.to_owned());
+        Some((t.set, n * 2))
+    })
+}
+
+/// A render pass's timestamps, when timing.
+pub fn render(label: &str) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
+    next(label).map(|(query_set, at)| wgpu::RenderPassTimestampWrites {
+        query_set,
+        beginning_of_pass_write_index: Some(at),
+        end_of_pass_write_index: Some(at + 1),
+    })
+}
+
+/// A compute pass's timestamps, when timing.
+pub fn compute(label: &str) -> Option<wgpu::ComputePassTimestampWrites<'static>> {
+    next(label).map(|(query_set, at)| wgpu::ComputePassTimestampWrites {
+        query_set,
+        beginning_of_pass_write_index: Some(at),
+        end_of_pass_write_index: Some(at + 1),
+    })
+}
+
+/// Copies the frame's timestamps out, at the end of its last encoder, and
+/// starts the next frame's afresh.
+pub fn resolve(encoder: &mut wgpu::CommandEncoder) {
+    TIMER.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(t) = t.as_mut() else { return };
+        t.resolved = std::mem::take(&mut t.labels);
+        let n = t.resolved.len() as u32 * 2;
+        if n == 0 {
+            return;
+        }
+        encoder.resolve_query_set(t.set, 0..n, &t.resolve, 0);
+        encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, u64::from(n) * 8);
+    });
+}
+
+/// One pass's time in a frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassTime {
+    pub label: String,
+    /// When it started and ended, in milliseconds from the frame's first
+    /// pass starting.
+    pub start: f64,
+    pub end: f64,
+    /// How far it moved the frame's end on: its end less the latest end of
+    /// the passes before it (none, if it finished earlier).
+    pub added: f64,
+}
+
+/// Each pass's [`PassTime::added`], from the start and end stamps in order.
+fn added(spans: &[(f64, f64)]) -> Vec<f64> {
+    let mut latest = 0.0_f64;
+    spans
+        .iter()
+        .map(|&(_, end)| {
+            let added = (end - latest).max(0.0);
+            latest = latest.max(end);
+            added
+        })
+        .collect()
+}
+
+/// The last resolved frame's passes, in order; waits for the GPU.
+pub fn read(device: &wgpu::Device) -> Vec<PassTime> {
+    TIMER.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(t) = t.as_mut() else { return Vec::new() };
+        let labels = std::mem::take(&mut t.resolved);
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let bytes = labels.len() as u64 * 16;
+        let slice = t.read.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            return Vec::new();
+        }
+        let stamps: Vec<u64> = match slice.get_mapped_range() {
+            Ok(view) => bytemuck::pod_collect_to_vec(&view[..]),
+            Err(_) => return Vec::new(),
+        };
+        t.read.unmap();
+        let ms = 1e-6 * f64::from(t.period);
+        let first = stamps[0];
+        let spans: Vec<(f64, f64)> = (0..labels.len())
+            .map(|i| {
+                let start = stamps[i * 2].saturating_sub(first) as f64 * ms;
+                // A missing end stamp reads as zero: the pass's start.
+                let end = (stamps[i * 2 + 1].saturating_sub(first) as f64 * ms).max(start);
+                (start, end)
+            })
+            .collect();
+        labels
+            .into_iter()
+            .zip(added(&spans))
+            .zip(spans)
+            .map(|((label, added), (start, end))| PassTime { label, start, end, added })
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn overlapping_passes_add_only_what_they_extend_the_frame_by() {
+        // The second starts before the first ends; the third ends inside
+        // the second; the fourth starts after a gap.
+        let spans = [(0.0, 4.0), (1.0, 5.0), (2.0, 4.5), (6.0, 7.0)];
+        assert_eq!(super::added(&spans), vec![4.0, 1.0, 0.0, 2.0]);
+        let total: f64 = super::added(&spans).iter().sum();
+        assert_eq!(total, 7.0);
+    }
+}

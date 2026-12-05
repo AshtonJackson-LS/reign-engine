@@ -7,6 +7,10 @@
 //! <editor> PROJECT_DIR --describe
 //! <editor> PROJECT_DIR --simulate TICKS [--scene PATH] [--input SPEC]
 //!                      [--every TICKS] [--watch NAMES]
+//!                      [--screenshot FILE] [--size WIDTHxHEIGHT]
+//! <editor> PROJECT_DIR --check-code
+//! <editor> PROJECT_DIR [--scene PATH] (--spawn NAME | --set TARGET=VALUE
+//!                      | --remove TARGET)... [--dry-run]
 //! ```
 //!
 //! - `--check` loads every scene and prefab as the game would, checks
@@ -17,7 +21,17 @@
 //!   and Project Settings.
 //! - `--simulate` plays a scene (the start scene unless `--scene` names
 //!   another) for a number of ticks (120 a second) with scripted input, and
-//!   prints where every object ended up.
+//!   prints where every object ended up. With `--screenshot` it also draws
+//!   the last tick's frame, as the game's window would show it, into a PNG
+//!   (alone, `--screenshot` draws the scene as it starts).
+//!
+//! - `--check-code` compiles the project's code (`cargo check`, so no
+//!   executable is written) and lists each error and warning with its file,
+//!   line and column. Exit code 1 if it doesn't compile.
+//! - `--spawn`, `--set` and `--remove` edit a scene (the start scene unless
+//!   `--scene` names another) in the order given, through the Inspector's
+//!   reflection (see [`crate::scene_edit`]), and save it as the editor
+//!   would. Nothing is saved if any edit fails, or with `--dry-run`.
 //!
 //! Run them with the project's own editor (`cargo run --bin <crate>-editor
 //! -- . --check`) so its components are known; `reign-engine` only knows the
@@ -26,7 +40,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use reign::assets::{AssetDb, AssetKind, Handle, PrefabInstance, Prefabs, SceneAsset, prefab};
 use reign::behaviour::Game;
@@ -500,6 +514,18 @@ pub fn check(db: &AssetDb, scripts: &Scripts) -> Report {
                     report.errors.push(Problem::new(&asset.path, e));
                 }
             }
+            AssetKind::Mesh => {
+                // Imports the model (OBJ, glTF or FBX) as drawing would.
+                if let Err(e) = db.load_path::<reign::assets::Mesh>(&asset.path) {
+                    report.errors.push(Problem::new(&asset.path, e.to_string()));
+                }
+            }
+            AssetKind::AnimatorController => {
+                // Loading checks its states, transitions and parameters.
+                if let Err(e) = db.load_path::<reign::assets::AnimatorController>(&asset.path) {
+                    report.errors.push(Problem::new(&asset.path, e.to_string()));
+                }
+            }
             _ => {}
         }
     }
@@ -514,17 +540,20 @@ pub fn check(db: &AssetDb, scripts: &Scripts) -> Report {
     report
 }
 
-/// An action held from tick `from` to tick `to`, both included.
+/// An action held from tick `from` to tick `to`, both included, or mouse
+/// motion each of those ticks when `look` is set (`button` is then unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hold {
     pub button: Button,
     pub from: u64,
     pub to: u64,
+    pub look: Option<(i32, i32)>,
 }
 
 /// Reads `--input`: actions separated by commas, each `Name` (held the
 /// whole time), `Name@TICK` (pressed on that tick) or `Name@FROM-TO`.
 /// `Right,Jump@30-45` runs right and holds Jump for ticks 30 to 45.
+/// `Look:DX:DY` moves the mouse that much each tick (`Look:4:-2@0-60`).
 pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
     let mut holds = Vec::new();
     for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -532,7 +561,16 @@ pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
             Some((n, w)) => (n.trim(), Some(w.trim())),
             None => (part, None),
         };
-        let Some(index) = map.index(name) else {
+        let look = match name.strip_prefix("Look:") {
+            Some(d) => {
+                let bad = || format!("{part:?}: mouse motion is Look:DX:DY, such as Look:4:-2");
+                let (x, y) = d.split_once(':').ok_or_else(bad)?;
+                Some((x.trim().parse().map_err(|_| bad())?, y.trim().parse().map_err(|_| bad())?))
+            }
+            None => None,
+        };
+        let index = if look.is_some() { Some(0) } else { map.index(name) };
+        let Some(index) = index else {
             let known: Vec<&str> = map.actions.iter().map(|a| a.name.as_str()).collect();
             return Err(format!("no input action {name:?}: there's {}", known.join(", ")));
         };
@@ -549,9 +587,99 @@ pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
         if to < from {
             return Err(format!("{part:?}: ends before it starts"));
         }
-        holds.push(Hold { button: Button::ALL[index], from, to });
+        holds.push(Hold { button: Button::ALL[index], from, to, look });
     }
     Ok(holds)
+}
+
+/// Where a `--click` points.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClickTarget {
+    /// The middle of the UI element with this name, or `percent` of the
+    /// way across it (a slider).
+    Element { name: String, percent: Option<u16> },
+    /// A point on the screen, in pixels from its top-left.
+    Point(f32, f32),
+}
+
+/// The pointer's main button held on `target` from tick `from` to `to`, and
+/// let go there the tick after: a click, or a drag along a slider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Click {
+    pub target: ClickTarget,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Reads `--click`: clicks separated by commas, each `TARGET@TICK` (pressed
+/// that tick, let go the next) or `TARGET@FROM-TO` (held, then let go).
+/// `TARGET` is a UI element's name (`Play@60`), a name and how far across
+/// it (`Volume:80%@100-110`), or a point on the screen in pixels
+/// (`320:180@60`).
+pub fn parse_clicks(spec: &str) -> Result<Vec<Click>, String> {
+    let mut clicks = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || {
+            format!(
+                "{part:?}: a click is TARGET@TICK or TARGET@FROM-TO, such as Play@60 or 320:180@60"
+            )
+        };
+        let (target, when) = part.split_once('@').ok_or_else(bad)?;
+        let tick = |s: &str| s.trim().parse::<u64>().map_err(|_| bad());
+        let (from, to) = match when.split_once('-') {
+            Some((a, b)) => (tick(a)?, tick(b)?),
+            None => (tick(when)?, tick(when)?),
+        };
+        if to < from {
+            return Err(format!("{part:?}: ends before it starts"));
+        }
+        let target = match target.trim().split_once(':') {
+            Some((a, b)) => match (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                (Ok(x), Ok(y)) => ClickTarget::Point(x, y),
+                _ => {
+                    let percent =
+                        b.trim().trim_end_matches('%').parse::<u16>().map_err(|_| bad())?;
+                    ClickTarget::Element {
+                        name: a.trim().to_owned(),
+                        percent: Some(percent.min(100)),
+                    }
+                }
+            },
+            None => ClickTarget::Element { name: target.trim().to_owned(), percent: None },
+        };
+        clicks.push(Click { target, from, to });
+    }
+    Ok(clicks)
+}
+
+/// Where a click's target is on a screen `screen` big, if it's there.
+fn click_point(scene: &Scene, screen: (u32, u32), target: &ClickTarget) -> Option<(f32, f32)> {
+    let (name, percent) = match target {
+        ClickTarget::Point(x, y) => return Some((*x, *y)),
+        ClickTarget::Element { name, percent } => (name, percent),
+    };
+    let id = scene
+        .walk()
+        .into_iter()
+        .find(|&id| scene.name(id) == Some(name.as_str()) && scene.is_active(id))?;
+    let layout = crate::ui::layout::layout(
+        scene,
+        crate::ui::host::screen_fx(screen),
+        &crate::ui::layout::font_cells,
+    );
+    let e = layout.get(id)?;
+    let [x, y, w, h] = e.rect.to_f32();
+    let across = percent.map_or(0.5, |p| f32::from(p) / 100.0);
+    let (px, py) = (x + w * across, y + h * 0.5);
+    if e.world {
+        // A world canvas: back through the camera to the screen.
+        let (vx, vy, vw, vh) = reign::render::integer_viewport(screen.0.max(1), screen.1.max(1));
+        let ((ox, oy), zoom) = crate::view::camera_view(scene);
+        let u = (px - ox) * zoom / reign::render::VIEW_WIDTH as f32;
+        let v = (py - oy) * zoom / reign::render::VIEW_HEIGHT as f32;
+        return Some((vx as f32 + u * vw as f32, vy as f32 + v * vh as f32));
+    }
+    Some((px, py))
 }
 
 /// What `--simulate` plays.
@@ -565,6 +693,10 @@ pub struct Simulation {
     pub every: Option<u64>,
     /// Only these objects, by name. Empty records all of them.
     pub watch: Vec<String>,
+    /// Pointer clicks on the UI.
+    pub clicks: Vec<Click>,
+    /// The screen the UI is laid out on for the clicks, in pixels.
+    pub screen: (u32, u32),
 }
 
 /// Every object (or just the watched ones) as JSON: where it is in the
@@ -619,6 +751,17 @@ pub fn simulate(
     scripts: &Scripts,
     sim: &Simulation,
 ) -> Json {
+    simulate_world(db, scene, scene_path, scripts, sim).0
+}
+
+/// [`simulate`], also giving back the world as the last tick left it.
+fn simulate_world(
+    db: &AssetDb,
+    scene: Scene,
+    scene_path: &str,
+    scripts: &Scripts,
+    sim: &Simulation,
+) -> (Json, World) {
     let registry = player::registry(scripts);
     let behaviours = player::behaviours(scripts);
     let schedule = schedule();
@@ -628,18 +771,83 @@ pub fn simulate(
     // A sound's path in assets/, or its GUID without the project's assets.
     let name =
         |guid: reign::assets::Guid| Json::str(db.path(guid).unwrap_or_else(|| guid.to_string()));
+    let mut pointer = crate::ui::host::PointerHost::default();
+    let mut ui_events = Vec::new();
+    let mut scenes = Vec::new();
+    let screen = if sim.screen.0 == 0 {
+        (reign::render::VIEW_WIDTH, reign::render::VIEW_HEIGHT)
+    } else {
+        sim.screen
+    };
     for tick in 0..sim.ticks {
         let mut frame = InputFrame::default();
-        for hold in sim.input.iter().filter(|h| h.from <= tick && tick <= h.to) {
-            frame.set(hold.button, true);
+        // The pointer: on a click's target from its first tick to the one
+        // after its last, held down until then.
+        let cells = &crate::ui::layout::font_cells;
+        if let Some(click) = sim.clicks.iter().find(|c| c.from <= tick && tick <= c.to + 1) {
+            let at = click_point(&world.scene, screen, &click.target);
+            let down = tick <= click.to;
+            frame.set_pointer(pointer.pointer(&world.scene, screen, at, down, cells));
+        } else if !sim.clicks.is_empty() {
+            frame.set_pointer(pointer.pointer(&world.scene, screen, None, false, cells));
         }
+        let (mut dx, mut dy) = (0, 0);
+        for hold in sim.input.iter().filter(|h| h.from <= tick && tick <= h.to) {
+            match hold.look {
+                Some((x, y)) => (dx, dy) = (dx + x, dy + y),
+                None => frame.set(hold.button, true),
+            }
+        }
+        frame.set_look(dx, dy);
         for event in runtime::tick(&mut world, frame, &behaviours, &schedule, &registry, Some(db)) {
-            let heard = match event {
-                Event::Sound { clip, .. } => ("sound", name(clip)),
-                Event::Music { clip, .. } => ("music", name(clip)),
-                Event::StopMusic => ("music", Json::Null),
-            };
-            sounds.push(Json::Map(vec![("tick", Json::Int(tick.into())), heard]));
+            let mut entry = vec![("tick", Json::Int(tick.into()))];
+            match event {
+                Event::Sound { clip, pan, .. } => {
+                    entry.push(("sound", name(clip)));
+                    if pan != 0 {
+                        entry.push(("pan", Json::Int(pan.into())));
+                    }
+                }
+                Event::Sound3D { clip, at, .. } => {
+                    entry.push(("sound", name(clip)));
+                    let at = [at.x, at.y, at.z].map(|v| Json::Number(v.to_string()));
+                    entry.push(("at", Json::List(at.to_vec())));
+                }
+                Event::Music { clip, .. } => entry.push(("music", name(clip))),
+                Event::StopMusic => entry.push(("music", Json::Null)),
+                Event::Volumes { master, music, effects } => entry.push((
+                    "volumes",
+                    Json::List([master, music, effects].map(|v| Json::Int(v.into())).to_vec()),
+                )),
+                Event::Quit => {
+                    entry.push(("quit", Json::Bool(true)));
+                    scenes.push(Json::Map(entry));
+                    continue;
+                }
+                Event::SceneEntered { path, ui } => {
+                    for (element, message, value) in ui {
+                        ui_events.push(Json::Map(vec![
+                            ("tick", Json::Int(tick.into())),
+                            ("element", Json::str(element)),
+                            ("message", Json::str(message)),
+                            ("value", Json::Int(value.into())),
+                        ]));
+                    }
+                    entry.push(("entered", Json::str(path)));
+                    scenes.push(Json::Map(entry));
+                    continue;
+                }
+            }
+            sounds.push(Json::Map(entry));
+        }
+        for (from, message, value) in &world.ui().events {
+            let element = world.scene.name(*from).unwrap_or("?");
+            ui_events.push(Json::Map(vec![
+                ("tick", Json::Int(tick.into())),
+                ("element", Json::str(element)),
+                ("message", Json::str(message)),
+                ("value", Json::Int((*value).into())),
+            ]));
         }
         if let Some(every) = sim.every.filter(|e| *e > 0)
             && (tick + 1) % every == 0
@@ -659,11 +867,255 @@ pub fn simulate(
     if !sounds.is_empty() {
         out.push(("sounds", Json::List(sounds)));
     }
+    if !ui_events.is_empty() {
+        out.push(("ui", Json::List(ui_events)));
+    }
+    if !scenes.is_empty() {
+        out.push(("flow", Json::List(scenes)));
+    }
+    let showing: Vec<Json> = world
+        .ui()
+        .screens
+        .iter()
+        .filter_map(|(canvas, stack)| {
+            let name = |id: &ObjectId| Json::str(world.scene.name(*id).unwrap_or("?"));
+            Some(Json::Map(vec![
+                ("canvas", name(canvas)),
+                ("screen", name(stack.last()?)),
+                ("back", Json::List(stack.iter().rev().skip(1).map(name).collect())),
+            ]))
+        })
+        .collect();
+    if !showing.is_empty() {
+        out.push(("screens", Json::List(showing)));
+    }
     if !steps.is_empty() {
         out.push(("steps", Json::List(steps)));
     }
     out.push(("end", snapshot(&mut world, &sim.watch)));
-    Json::Map(out)
+    (Json::Map(out), world)
+}
+
+/// A frame to draw after `--simulate`: where to write it and how big.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screenshot {
+    pub path: PathBuf,
+    /// Width and height in pixels; `None` is the game window's size from
+    /// Project Settings.
+    pub size: Option<(u32, u32)>,
+}
+
+/// How many frames `--bench` draws, and how big.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bench {
+    pub frames: u32,
+    /// `None` is the game window's size from Project Settings.
+    pub size: Option<(u32, u32)>,
+}
+
+/// Draws `scene` `frames` times (after a few to load its assets) and times
+/// each: the CPU's part (gathering and recording the frame) and the whole
+/// frame, waiting for the GPU to finish it.
+pub fn run_bench(
+    db: &AssetDb,
+    scene: &Scene,
+    background: [u8; 3],
+    size: (u32, u32),
+    frames: u32,
+) -> Result<Json, String> {
+    use reign::render::Renderer;
+    use reign::render::wgpu::{PollType, TextureFormat};
+    use std::time::Instant;
+    let mut renderer = pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb))
+        .map_err(|e| format!("no GPU to draw with: {e}"))?;
+    let mut sprites = crate::view::Sprites::default();
+    let clear = crate::view::background(background);
+    let started = Instant::now();
+    sprites.draw_game(&mut renderer, scene, Some(db), clear);
+    let _ = renderer.device().poll(PollType::wait_indefinitely());
+    let first = started.elapsed().as_secs_f64() * 1000.0;
+    // Levels of detail are made on worker threads: wait for them all.
+    let lods_started = Instant::now();
+    sprites.take_lods(&mut renderer, true);
+    let lod_build = lods_started.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..3 {
+        sprites.draw_game(&mut renderer, scene, Some(db), clear);
+        let _ = renderer.device().poll(PollType::wait_indefinitely());
+    }
+    let (mut cpu, mut total) = (Vec::new(), Vec::new());
+    for _ in 0..frames {
+        let t0 = Instant::now();
+        sprites.draw_game(&mut renderer, scene, Some(db), clear);
+        let t1 = Instant::now();
+        let _ = renderer.device().poll(PollType::wait_indefinitely());
+        cpu.push((t1 - t0).as_secs_f64() * 1000.0);
+        total.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (calls, instances) = renderer.mesh_stats();
+    let s = renderer.frame_stats();
+    let culled = renderer.gpu_culled_instances();
+    // Then again with the camera sliding sideways a quarter unit a frame,
+    // as when flying around: nothing cached by view holds.
+    let mut moving = scene.clone();
+    let camera = moving
+        .iter::<crate::scene3d::Camera3D>()
+        .min_by_key(|(id, c)| (std::cmp::Reverse(c.priority), *id))
+        .map(|(id, _)| id);
+    let (mut moving_cpu, mut moving_total) = (Vec::new(), Vec::new());
+    if let Some(camera) = camera {
+        for _ in 0..frames {
+            if let Some(t) = moving.get_mut::<crate::scene3d::Transform3D>(camera) {
+                t.position.x += reign::core::Fx::from_subpx(0, 64);
+            }
+            let t0 = Instant::now();
+            sprites.draw_game(&mut renderer, &moving, Some(db), clear);
+            let t1 = Instant::now();
+            let _ = renderer.device().poll(PollType::wait_indefinitely());
+            moving_cpu.push((t1 - t0).as_secs_f64() * 1000.0);
+            moving_total.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let moving_stats = renderer.frame_stats();
+    // GPU time by pass, over the still frame (timing slows the frame a
+    // little, so it's measured after the rest): how much each pass added
+    // to the frame, summed over passes of the same name.
+    let mut passes: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut gpu_frame = Vec::new();
+    if renderer.enable_gpu_timing() {
+        for _ in 0..frames.min(30) {
+            sprites.draw_game(&mut renderer, scene, Some(db), clear);
+            let timings = renderer.gpu_timings();
+            if let Some(end) = timings.iter().map(|t| t.end).reduce(f64::max) {
+                gpu_frame.push(end);
+            }
+            let mut frame: Vec<(String, f64)> = Vec::new();
+            for t in timings {
+                match frame.iter_mut().find(|(l, _)| *l == t.label) {
+                    Some((_, total)) => *total += t.added,
+                    None => frame.push((t.label, t.added)),
+                }
+            }
+            for (label, ms) in frame {
+                match passes.iter_mut().find(|(l, _)| *l == label) {
+                    Some((_, all)) => all.push(ms),
+                    None => passes.push((label, vec![ms])),
+                }
+            }
+        }
+    }
+    let gpu_passes = Json::List(
+        passes
+            .iter_mut()
+            .map(|(label, all)| {
+                all.sort_by(f64::total_cmp);
+                let median = all[all.len() / 2];
+                Json::Map(vec![
+                    ("pass", Json::Str(label.clone())),
+                    ("median_ms", Json::Number(format!("{median:.3}"))),
+                ])
+            })
+            .collect(),
+    );
+    // The last moving frame, for comparing culling modes.
+    if let Ok(path) = std::env::var("REIGN_BENCH_SHOT")
+        && let Some(mut pixels) = renderer.read_offscreen()
+    {
+        for alpha in pixels.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
+        }
+        write_png(Path::new(&path), size, &pixels)?;
+    }
+    let stat = |v: &mut Vec<f64>| {
+        if v.is_empty() {
+            return Json::Null;
+        }
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        Json::Map(vec![
+            ("median_ms", Json::Number(format!("{:.2}", at(0.5)))),
+            ("p95_ms", Json::Number(format!("{:.2}", at(0.95)))),
+            ("min_ms", Json::Number(format!("{:.2}", at(0.0)))),
+        ])
+    };
+    Ok(Json::Map(vec![
+        ("frames", Json::Int(frames.into())),
+        ("width", Json::Int(size.0.into())),
+        ("height", Json::Int(size.1.into())),
+        ("first_frame_ms", Json::Number(format!("{first:.1}"))),
+        ("lod_build_ms", Json::Number(format!("{lod_build:.1}"))),
+        ("cpu", stat(&mut cpu)),
+        ("frame", stat(&mut total)),
+        ("moving_cpu", stat(&mut moving_cpu)),
+        ("moving_frame", stat(&mut moving_total)),
+        ("moving_shadow_maps_cached", Json::Int(moving_stats.shadow_maps_cached as i128)),
+        ("mesh_batches", Json::Int(calls as i128)),
+        ("mesh_instances", Json::Int(instances as i128)),
+        ("draw_calls", Json::Int(s.draw_calls as i128)),
+        ("shadow_draw_calls", Json::Int(s.shadow_draw_calls as i128)),
+        ("instances_drawn", Json::Int(s.instances_drawn as i128)),
+        ("shadow_instances_drawn", Json::Int(s.shadow_instances_drawn as i128)),
+        ("gpu_culled_draws", Json::Int(s.gpu_draws as i128)),
+        ("shadow_maps_cached", Json::Int(s.shadow_maps_cached as i128)),
+        ("gpu_frame", stat(&mut gpu_frame)),
+        ("gpu_ms_by_pass", gpu_passes),
+        (
+            "gpu_instances_by_view",
+            Json::List(culled.iter().map(|&c| Json::Int(c as i128)).collect()),
+        ),
+    ]))
+}
+
+/// `WIDTHxHEIGHT`, such as `1280x720`, for `--size`.
+pub fn parse_size(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    (1..=8192).contains(&w).then_some(())?;
+    (1..=8192).contains(&h).then_some((w, h))
+}
+
+/// Draws `scene` on the GPU exactly as the game's window shows it, `size`
+/// pixels over `background`, and returns its sRGB pixels (opaque, rows top
+/// to bottom). 2D particles show as they are when the scene starts; 3D ones
+/// are run `seconds` on first (at most ten), as long as the game ran.
+pub fn render(
+    db: &AssetDb,
+    scene: &Scene,
+    background: [u8; 3],
+    size: (u32, u32),
+    seconds: f32,
+) -> Result<Vec<u8>, String> {
+    use reign::render::Renderer;
+    use reign::render::wgpu::TextureFormat;
+    let mut renderer = pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb))
+        .map_err(|e| format!("no GPU to draw with: {e}"))?;
+    let mut sprites = crate::view::Sprites::default();
+    sprites.prewarm_particles(scene, db, seconds);
+    sprites.draw_game(&mut renderer, scene, Some(db), crate::view::background(background));
+    if sprites.lods_pending() {
+        // Draw again with every level of detail made.
+        sprites.take_lods(&mut renderer, true);
+        sprites.draw_game(&mut renderer, scene, Some(db), crate::view::background(background));
+    }
+    let mut pixels = renderer.read_offscreen().ok_or("the frame couldn't be read back")?;
+    for alpha in pixels.iter_mut().skip(3).step_by(4) {
+        *alpha = 255;
+    }
+    Ok(pixels)
+}
+
+/// Writes RGBA pixels as a PNG.
+fn write_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(|e| fail(&e))?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| fail(&e))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), size.0, size.1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| fail(&e))?;
+    writer.write_image_data(rgba).map_err(|e| fail(&e))?;
+    writer.finish().map_err(|e| fail(&e))
 }
 
 /// Which headless command to run, from the command line.
@@ -679,8 +1131,22 @@ pub enum Command {
         ticks: u64,
         scene: Option<String>,
         input: Option<String>,
+        /// `--click`: pointer clicks on the UI.
+        click: Option<String>,
+        /// `--size`: the screen's size for clicks and screenshots.
+        size: Option<(u32, u32)>,
         every: Option<u64>,
         watch: Vec<String>,
+        screenshot: Option<Screenshot>,
+        bench: Option<Bench>,
+    },
+    /// Type-checks the project's code.
+    CheckCode,
+    /// Edits a scene and saves it.
+    Edit {
+        scene: Option<String>,
+        edits: Vec<crate::scene_edit::Edit>,
+        dry_run: bool,
     },
 }
 
@@ -692,6 +1158,162 @@ fn new_scene(db: &AssetDb, path: &str) -> Result<String, String> {
     let text = crate::editor::new_scene_text()?;
     db.create(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+/// `--check-code`: runs `cargo check` on the project's editor and reports
+/// its errors and warnings with their places, and whether it compiled.
+/// Cargo's other lines go to stderr as they come. A project without code
+/// has nothing to compile and passes.
+pub fn check_code(root: &Path) -> (Json, bool) {
+    use reign_build::diagnostics::{Level, parse_short};
+    use reign_build::progress::{Output, read_output};
+    use reign_build::project;
+    let fail = |message: String| {
+        (Json::Map(vec![("ok", Json::Bool(false)), ("error", Json::Str(message))]), false)
+    };
+    if !project::has_code(root) {
+        let report = Json::Map(vec![
+            ("ok", Json::Bool(true)),
+            ("compiled", Json::Bool(false)),
+            ("note", Json::str("the project has no code: nothing to compile")),
+        ]);
+        return (report, true);
+    }
+    let Some(name) = project::read_crate_name(root) else {
+        return fail("Cargo.toml has no package name".into());
+    };
+    let mut command = project::check_command(root, &name);
+    command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("couldn't run cargo: {e}")),
+    };
+    let mut lines = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        read_output(stderr, |output| {
+            if let Output::Line(line) = output {
+                eprintln!("{line}");
+                lines.push(line);
+            }
+        });
+    }
+    let compiled = child.wait().is_ok_and(|status| status.success());
+    let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+    for d in lines.iter().filter_map(|l| parse_short(l)) {
+        let mut entry = vec![
+            ("file", Json::str(d.file)),
+            ("line", Json::Int(d.line.into())),
+            ("column", Json::Int(d.column.into())),
+        ];
+        if !d.code.is_empty() {
+            entry.push(("code", Json::str(d.code)));
+        }
+        entry.push(("message", Json::str(d.message)));
+        match d.level {
+            Level::Error => errors.push(Json::Map(entry)),
+            Level::Warning => warnings.push(Json::Map(entry)),
+        }
+    }
+    let unexplained = !compiled && errors.is_empty();
+    let mut out = vec![
+        ("ok", Json::Bool(compiled)),
+        ("compiled", Json::Bool(compiled)),
+        ("errors", Json::List(errors)),
+        ("warnings", Json::List(warnings)),
+    ];
+    // Failed with nothing to point at (a bad Cargo.toml, no network): the
+    // end of cargo's output says why.
+    if unexplained {
+        let tail = lines.len().saturating_sub(20);
+        out.push(("log", Json::List(lines[tail..].iter().map(Json::str).collect())));
+    }
+    (Json::Map(out), compiled)
+}
+
+/// The scene a command works on: `wanted`, or the start scene.
+fn pick_scene(db: &AssetDb, root: &Path, wanted: Option<String>) -> Result<String, String> {
+    let start = Settings::read(root).start_scene;
+    let choice = wanted.as_deref().or(Some(start.as_str()));
+    let Some(path) = player::choose_scene(&player::scene_paths(db), choice) else {
+        return Err("the project has no scenes".into());
+    };
+    match wanted.filter(|w| *w != path) {
+        Some(wanted) => Err(format!("no scene {wanted:?}: try {path:?}")),
+        None => Ok(path),
+    }
+}
+
+/// `--spawn`, `--set` and `--remove`: applies `edits` to the scene at
+/// `path` in order and saves it in the editor's form (prefab instances as
+/// their prefab and overrides), unless `dry_run`. Any failed edit stops
+/// everything before the file is touched.
+pub fn edit_scene(
+    db: &AssetDb,
+    scripts: &Scripts,
+    root: &Path,
+    path: &str,
+    edits: &[crate::scene_edit::Edit],
+    dry_run: bool,
+) -> Result<Json, String> {
+    use crate::scene_edit::{Context, Edit, apply, object_of};
+    let registry = player::registry(scripts);
+    let mut scene = player::load_scene(db, &registry, path).map_err(|e| format!("{path}: {e}"))?;
+    let settings = Settings::read(root);
+    let cx = Context { registry: &registry, db: Some(db), layers: &settings.layers };
+    let mut changes = Vec::new();
+    for edit in edits {
+        let said = apply(&mut scene, edit, &cx).map_err(|e| {
+            let what = match edit {
+                Edit::Spawn(name) => format!("--spawn {name}"),
+                Edit::Set { target, value } => format!("--set {target}={value}"),
+                Edit::Remove(target) => format!("--remove {target}"),
+            };
+            format!("{what}: {e} (nothing was saved)")
+        })?;
+        changes.push(Json::str(said));
+    }
+    let prefabs = Prefabs::new(registry.clone());
+    let saved = prefab::saved_form(&scene, &prefabs.with(db))?;
+    let text = saved.to_ron().map_err(|e| e.to_string())?;
+    // What's written must load back.
+    let mut again = Scene::from_ron(&text, prefabs.registry()).map_err(|e| e.to_string())?;
+    if let Some(e) = prefab::expand_all(&mut again, &prefabs.with(db)).into_iter().next() {
+        return Err(format!("the edited scene wouldn't load: {e} (nothing was saved)"));
+    }
+    if !dry_run {
+        let guid = db.guid(path).ok_or_else(|| format!("no scene {path:?}"))?;
+        db.write(guid, text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let mut touched = Vec::new();
+    for edit in edits {
+        let target = match edit {
+            Edit::Spawn(name) => name,
+            Edit::Set { target, .. } => target,
+            Edit::Remove(_) => continue,
+        };
+        if let Some(name) = object_of(&scene, target).and_then(|id| scene.name(id)) {
+            let name = name.to_owned();
+            if !touched.contains(&name) {
+                touched.push(name);
+            }
+        }
+    }
+    let mut world = World::new(scene);
+    let objects = if touched.is_empty() {
+        Json::List(Vec::new())
+    } else {
+        match snapshot(&mut world, &touched) {
+            Json::Map(mut fields) => fields.pop().map_or(Json::Null, |(_, v)| v),
+            other => other,
+        }
+    };
+    Ok(Json::Map(vec![
+        ("ok", Json::Bool(true)),
+        ("scene", Json::str(path)),
+        ("saved", Json::Bool(!dry_run)),
+        ("changes", Json::List(changes)),
+        ("objects", objects),
+    ]))
 }
 
 /// Runs a command on the project at `root` and prints its JSON. Returns the
@@ -726,7 +1348,7 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 1
             }
         },
-        Command::Simulate { ticks, scene, input, every, watch } => {
+        Command::Simulate { ticks, scene, input, click, size, every, watch, screenshot, bench } => {
             let fail = |message: String| {
                 let error =
                     Json::Map(vec![("ok", Json::Bool(false)), ("error", Json::Str(message))]);
@@ -742,22 +1364,90 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 Err(e) => return fail(e),
             };
             // No --scene: the start scene from Project Settings.
-            let start = Settings::read(root).start_scene;
-            let wanted = scene.as_deref().or(Some(start.as_str()));
-            let Some(path) = player::choose_scene(&player::scene_paths(db), wanted) else {
-                return fail("the project has no scenes".into());
+            let path = match pick_scene(db, root, scene) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
             };
-            if let Some(wanted) = scene.filter(|w| *w != path) {
-                return fail(format!("no scene {wanted:?}: try {path:?}"));
-            }
             let registry = player::registry(scripts);
             let loaded = match player::load_scene(db, &registry, &path) {
                 Ok(s) => s,
                 Err(e) => return fail(format!("{path}: {e}")),
             };
-            let sim = Simulation { scene: Some(path.clone()), ticks, input: holds, every, watch };
-            println!("{}", simulate(db, loaded, &path, scripts, &sim).pretty());
+            let clicks = match parse_clicks(click.as_deref().unwrap_or("")) {
+                Ok(c) => c,
+                Err(e) => return fail(format!("--click: {e}")),
+            };
+            let settings = Settings::read(root);
+            let screen = size.unwrap_or((settings.window.width, settings.window.height));
+            let sim = Simulation {
+                scene: Some(path.clone()),
+                ticks,
+                input: holds,
+                every,
+                watch,
+                clicks,
+                screen,
+            };
+            let (mut report, world) = simulate_world(db, loaded, &path, scripts, &sim);
+            if let Some(shot) = screenshot {
+                let settings = Settings::read(root);
+                let size = shot.size.unwrap_or((settings.window.width, settings.window.height));
+                // Alone, a second: enough for 3D particles to show.
+                let seconds = if ticks == 0 { 1.0 } else { ticks as f32 / TICKS_PER_SECOND as f32 };
+                let drawn = render(db, &world.scene, settings.background, size, seconds)
+                    .and_then(|pixels| write_png(&shot.path, size, &pixels));
+                if let Err(e) = drawn {
+                    return fail(format!("--screenshot: {e}"));
+                }
+                if let Json::Map(fields) = &mut report {
+                    let at = std::path::absolute(&shot.path).unwrap_or(shot.path);
+                    fields.insert(
+                        4,
+                        (
+                            "screenshot",
+                            Json::Map(vec![
+                                ("file", Json::str(at.to_string_lossy())),
+                                ("width", Json::Int(size.0.into())),
+                                ("height", Json::Int(size.1.into())),
+                            ]),
+                        ),
+                    );
+                }
+            }
+            if let Some(bench) = bench {
+                let settings = Settings::read(root);
+                let size = bench.size.unwrap_or((settings.window.width, settings.window.height));
+                let measured =
+                    match run_bench(db, &world.scene, settings.background, size, bench.frames) {
+                        Ok(m) => m,
+                        Err(e) => return fail(format!("--bench: {e}")),
+                    };
+                if let Json::Map(fields) = &mut report {
+                    fields.insert(4, ("bench", measured));
+                }
+            }
+            println!("{}", report.pretty());
             0
+        }
+        Command::CheckCode => {
+            let (report, ok) = check_code(root);
+            println!("{}", report.pretty());
+            if ok { 0 } else { 1 }
+        }
+        Command::Edit { scene, edits, dry_run } => {
+            let done = pick_scene(db, root, scene)
+                .and_then(|path| edit_scene(db, scripts, root, &path, &edits, dry_run));
+            match done {
+                Ok(report) => {
+                    println!("{}", report.pretty());
+                    0
+                }
+                Err(e) => {
+                    let error = Json::Map(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]);
+                    println!("{}", error.pretty());
+                    1
+                }
+            }
         }
     }
 }
@@ -766,6 +1456,7 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
 mod tests {
     use super::*;
     use crate::editor::Project;
+    use std::fs::File;
 
     const SCENE: &str = r#"(
     version: 1,
@@ -846,9 +1537,9 @@ mod tests {
         assert_eq!(
             holds,
             vec![
-                Hold { button: Button::Right, from: 0, to: u64::MAX },
-                Hold { button: Button::Jump, from: 30, to: 45 },
-                Hold { button: Button::Attack, from: 7, to: 7 },
+                Hold { button: Button::Right, from: 0, to: u64::MAX, look: None },
+                Hold { button: Button::Jump, from: 30, to: 45, look: None },
+                Hold { button: Button::Attack, from: 7, to: 7, look: None },
             ]
         );
         assert_eq!(parse_input("", &map), Ok(vec![]));
@@ -896,11 +1587,87 @@ mod tests {
     }
 
     #[test]
+    fn simulate_3d_bodies_settle_and_replay_with_identical_state_hashes() {
+        let scene = r#"(version: 1, objects: [
+            (id: (0, 0), name: "Floor", components: {
+                "Transform3D": (position: (x: "0", y: "-0.5", z: "0")),
+                "BoxCollider3D": (size: (x: "20", y: "1", z: "20")),
+            }),
+            (id: (1, 0), name: "Sphere", components: {
+                "Transform3D": (position: (x: "-3", y: "4", z: "0")),
+                "SphereCollider3D": (radius: "0.5"),
+                "Rigidbody3D": (),
+            }),
+            (id: (2, 0), name: "Capsule", components: {
+                "Transform3D": (position: (x: "0", y: "5", z: "0")),
+                "CapsuleCollider3D": (radius: "0.5", height: "2"),
+                "Rigidbody3D": (),
+            }),
+            (id: (3, 0), name: "Box", components: {
+                "Transform3D": (position: (x: "3", y: "6", z: "0")),
+                "BoxCollider3D": (size: (x: "1", y: "1", z: "1")),
+                "Rigidbody3D": (),
+            }),
+        ])"#;
+        let (project, db) = temp_project("simulate-3d", scene);
+        let scripts = Scripts::none();
+        let registry = player::registry(&scripts);
+        let run = || {
+            let scene = player::load_scene(&db, &registry, "scenes/main.scene.ron").unwrap();
+            let sim = Simulation {
+                ticks: 600,
+                every: Some(120),
+                watch: vec!["Sphere".into(), "Capsule".into(), "Box".into()],
+                ..Simulation::default()
+            };
+            simulate(&db, scene, "scenes/main.scene.ron", &scripts, &sim)
+        };
+        fn field<'a>(json: &'a Json, name: &str) -> &'a Json {
+            let Json::Map(fields) = json else { panic!("expected object, got {json:?}") };
+            &fields.iter().find(|(key, _)| *key == name).unwrap().1
+        }
+        fn decimal(json: &Json) -> f32 {
+            let Json::Str(value) = json else { panic!("expected fixed point, got {json:?}") };
+            value.parse().unwrap()
+        }
+        let first = run();
+        let second = run();
+        assert_eq!(first, second, "the entire simulation output, including snapshots and hash");
+        let Json::Str(hash) = field(&first, "state_hash") else { panic!("missing state hash") };
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        let end = field(&first, "end");
+        assert_eq!(field(end, "tick"), &Json::Int(600));
+        let Json::List(objects) = field(end, "objects") else { panic!("missing objects") };
+        assert_eq!(objects.len(), 3, "the floor is not watched");
+        for (name, x, y) in [("Sphere", -3.0, 0.5), ("Capsule", 0.0, 1.0), ("Box", 3.0, 0.5)] {
+            let object = objects.iter().find(|o| field(o, "name") == &Json::str(name)).unwrap();
+            let components = field(object, "components");
+            let position = field(field(components, "Transform3D"), "position");
+            assert!((decimal(field(position, "x")) - x).abs() < 0.02, "{object:?}");
+            assert!((decimal(field(position, "y")) - y).abs() < 0.02, "{object:?}");
+            assert!(decimal(field(position, "z")).abs() < 0.02, "{object:?}");
+            let body = field(components, "Rigidbody3D");
+            assert_eq!(field(body, "grounded"), &Json::Bool(true), "{object:?}");
+            assert!(decimal(field(field(body, "velocity"), "y")).abs() < 0.1, "{object:?}");
+            assert_eq!(
+                field(object, "touching"),
+                &Json::List(vec![Json::List(vec![Json::Int(0), Json::Int(0),])])
+            );
+        }
+        let _ = std::fs::remove_dir_all(&project.root);
+    }
+
+    #[test]
     fn describe_lists_fields_with_defaults_and_hints() {
         let (project, db) = temp_project("describe", SCENE);
         let out = describe(&db, &Scripts::none(), "Test", &Settings::default()).pretty();
         for expected in [
             "\"name\": \"Rigidbody\"",
+            "\"name\": \"Rigidbody3D\"",
+            "\"name\": \"BoxCollider3D\"",
+            "\"name\": \"SphereCollider3D\"",
+            "\"name\": \"CapsuleCollider3D\"",
             "\"variants\": [\"Dynamic\", \"Kinematic\", \"Static\"]",
             "\"asset_kind\": \"Texture\"",
             "\"range\": [0, 31]",
@@ -909,6 +1676,104 @@ mod tests {
         ] {
             assert!(out.contains(expected), "missing {expected}: {out}");
         }
+        let _ = std::fs::remove_dir_all(&project.root);
+    }
+
+    #[test]
+    fn sizes_parse_as_width_by_height() {
+        assert_eq!(parse_size("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_size("64X36"), Some((64, 36)));
+        for bad in ["", "1280", "0x720", "x", "99999x10", "-1x5"] {
+            assert_eq!(parse_size(bad), None, "{bad:?}");
+        }
+    }
+
+    const RED_CUBE: &str = r#"(
+    version: 1,
+    objects: [
+        (id: (0, 0), name: "Eye", components: {
+            "Transform3D": (position: (x: "0", y: "0", z: "4")),
+            "Camera3D": (look_at: "Cube"),
+        }),
+        (id: (1, 0), name: "Cube", components: {
+            "Transform3D": (position: (x: "0", y: "0", z: "0")),
+            "MeshRenderer": (color: (r: 255, g: 0, b: 0, a: 255)),
+        }),
+    ],
+)"#;
+
+    #[test]
+    fn screenshots_draw_the_scene_into_a_png() {
+        use reign::render::Renderer;
+        use reign::render::wgpu::TextureFormat;
+        if let Err(e) =
+            pollster::block_on(Renderer::headless((16, 16), TextureFormat::Rgba8UnormSrgb))
+        {
+            eprintln!("No GPU adapter available ({e}): skipping the screenshot test");
+            return;
+        }
+        let (project, db) = temp_project("screenshot", RED_CUBE);
+        let db: &'static AssetDb = Box::leak(Box::new(db));
+        let path = project.root.join("shots").join("start.png");
+        let command = Command::Simulate {
+            ticks: 0,
+            scene: None,
+            input: None,
+            click: None,
+            size: None,
+            every: None,
+            watch: Vec::new(),
+            screenshot: Some(Screenshot { path: path.clone(), size: Some((64, 36)) }),
+            bench: None,
+        };
+        assert_eq!(run(command, db, &Scripts::none(), &project.root), 0);
+
+        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut rgba).unwrap();
+        assert_eq!((info.width, info.height), (64, 36));
+        let at = |x: usize, y: usize| &rgba[(y * 64 + x) * 4..][..4];
+        let [r, g, b, a] = at(32, 18).try_into().unwrap();
+        assert!(r > 100 && g < 60 && b < 60 && a == 255, "the cube is red: {:?}", at(32, 18));
+        // A corner shows the background, not the cube.
+        assert!(at(0, 0)[0] < 100 || at(0, 0)[2] > 60, "{:?}", at(0, 0));
+        let _ = std::fs::remove_dir_all(&project.root);
+    }
+
+    #[test]
+    fn edits_save_the_scene_only_when_every_one_works() {
+        use crate::scene_edit::Edit;
+        let (project, db) = temp_project("edit", SCENE);
+        let file = project.scenes().join("main.scene.ron");
+        let scripts = Scripts::none();
+        let path = "scenes/main.scene.ron";
+        let set = |arg: &str| Edit::set(arg).unwrap();
+
+        // A dry run changes nothing on disk.
+        let dry = edit_scene(&db, &scripts, &project.root, path, &[set("Box.z=4")], true).unwrap();
+        assert!(dry.pretty().contains("\"saved\": false"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SCENE);
+
+        let edits = [
+            Edit::Spawn("Coin".into()),
+            set("Coin.position=(40, 20)"),
+            set("Coin.BoxCollider.is_trigger=true"),
+            set("Box.Rigidbody.gravity_scale=0.5"),
+            Edit::Remove("Floor".into()),
+        ];
+        let out = edit_scene(&db, &scripts, &project.root, path, &edits, false).unwrap().pretty();
+        assert!(out.contains("\"name\": \"Coin\""), "{out}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"Coin\"") && !text.contains("Floor"), "{text}");
+        assert!(text.contains("gravity_scale: \"0.5\""), "{text}");
+        assert!(text.contains("is_trigger: true"), "{text}");
+
+        // One bad edit and nothing is written, not even the good ones.
+        let bad = [set("Box.z=7"), set("Box.Rigidbody.gravity_scale=heavy")];
+        let err = edit_scene(&db, &scripts, &project.root, path, &bad, false).unwrap_err();
+        assert!(err.contains("isn't a number") && err.contains("nothing was saved"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         let _ = std::fs::remove_dir_all(&project.root);
     }
 }

@@ -498,8 +498,8 @@ pub fn generate_light_mask(albedo: &RgbaImage, params: &MaskParams) -> RgbaImage
         }
     }
 
-    for i in 0..w * h {
-        let v = (mask[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+    for (i, value) in mask.iter().enumerate().take(w * h) {
+        let v = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         out.rgba[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, albedo.rgba[i * 4 + 3]]);
     }
     out

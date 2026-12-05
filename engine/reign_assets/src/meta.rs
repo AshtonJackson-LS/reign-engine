@@ -26,11 +26,23 @@ pub struct TextureSettings {
     /// and showpiece props on the same 640x360 view.
     #[reflect(range(1, 4))]
     pub density: u8,
+    /// Scales the image down on import, halving it until neither side is
+    /// over this many texels (Unity's Max Size): less GPU memory and faster
+    /// drawing for textures on 3D models. 0 keeps it as it is. Leave it at 0
+    /// for sprite sheets, whose sprites are measured in the full image.
+    #[reflect(range(0, 8192))]
+    pub max_size: u16,
+    /// On a 3D model's material, the texture is stored on the GPU
+    /// compressed (BC7: a quarter of the memory, faster to draw), where
+    /// the GPU can read that and the sides are multiples of 4. Turn it off
+    /// for crisp pixel art or a texture whose fine detail suffers.
+    /// Sprites are never compressed.
+    pub compress: bool,
 }
 
 impl Default for TextureSettings {
     fn default() -> Self {
-        TextureSettings { density: 1 }
+        TextureSettings { density: 1, max_size: 0, compress: true }
     }
 }
 
@@ -59,6 +71,11 @@ pub enum Importer {
     Prefab,
     MoveSet,
     ParticleEffect,
+    /// A mesh: Wavefront `.obj`, glTF 2.0 `.gltf` / `.glb`, or FBX `.fbx`.
+    Mesh,
+    Material,
+    /// An Animator3D state machine (`*.controller.ron`).
+    AnimatorController,
     /// Anything else: kept and packed as plain bytes.
     Data,
 }
@@ -68,7 +85,7 @@ impl Importer {
     pub fn for_path(path: &str) -> Importer {
         let lower = path.to_ascii_lowercase();
         let ends = |s: &str| lower.ends_with(s);
-        if ends(".png") {
+        if ends(".png") || ends(".jpg") || ends(".jpeg") {
             Importer::Texture(TextureSettings::default())
         } else if ends(".wav") {
             let stream = lower.contains("music/");
@@ -91,6 +108,12 @@ impl Importer {
             Importer::MoveSet
         } else if ends(".particles.ron") {
             Importer::ParticleEffect
+        } else if ends(".obj") || ends(".gltf") || ends(".glb") || ends(".fbx") {
+            Importer::Mesh
+        } else if ends(".material.ron") {
+            Importer::Material
+        } else if ends(".controller.ron") {
+            Importer::AnimatorController
         } else {
             Importer::Data
         }
@@ -110,6 +133,9 @@ impl Importer {
             Importer::Prefab => AssetKind::Prefab,
             Importer::MoveSet => AssetKind::MoveSet,
             Importer::ParticleEffect => AssetKind::ParticleEffect,
+            Importer::Mesh => AssetKind::Mesh,
+            Importer::Material => AssetKind::Material,
+            Importer::AnimatorController => AssetKind::AnimatorController,
             Importer::Data => AssetKind::Data,
         }
     }
@@ -126,6 +152,24 @@ impl Meta {
     /// A new meta for the file at `path`, with a fresh GUID.
     pub fn new_for(path: &str) -> Meta {
         Meta { guid: Guid::new(), importer: Importer::for_path(path) }
+    }
+
+    /// Brings a meta made by an older Reign up to date for the file at
+    /// `path`, and says whether it changed: `.jpg` and `.jpeg` files were
+    /// plain [`Importer::Data`] before JPEG textures, and are now
+    /// [`Importer::Texture`] with the default settings; `.fbx` files were
+    /// plain data before FBX import, and are now [`Importer::Mesh`]. The
+    /// GUID stays.
+    pub fn upgrade(&mut self, path: &str) -> bool {
+        if !matches!(self.importer, Importer::Data) {
+            return false;
+        }
+        let now = Importer::for_path(path);
+        let upgraded = matches!(now, Importer::Texture(_) | Importer::Mesh);
+        if upgraded {
+            self.importer = now;
+        }
+        upgraded
     }
 
     pub fn to_ron(&self) -> String {
@@ -148,6 +192,7 @@ mod tests {
     fn metas_round_trip_and_pick_importers_by_name() {
         for path in [
             "a/hero.png",
+            "a/sky.jpg",
             "audio/hit.wav",
             "audio/music/boss.wav",
             "x.sheet.ron",
@@ -157,6 +202,8 @@ mod tests {
             "ui/font.font.ron",
             "scenes/a.scene.ron",
             "fx/blood.particles.ron",
+            "models/crate.obj",
+            "models/crate.material.ron",
             "notes.json",
         ] {
             let meta = Meta::new_for(path);
@@ -166,10 +213,48 @@ mod tests {
         assert_eq!(Importer::for_path("audio/music/boss.wav").kind(), AssetKind::Music);
         assert_eq!(Importer::for_path("audio/hit.wav").kind(), AssetKind::AudioClip);
         assert_eq!(Importer::for_path("a/HERO.PNG").kind(), AssetKind::Texture);
+        for jpeg in ["a/sky.jpg", "a/Sky.JPG", "a/sky.jpeg", "a/Sky.JpEg"] {
+            assert_eq!(
+                Importer::for_path(jpeg),
+                Importer::Texture(TextureSettings::default()),
+                "{jpeg}"
+            );
+        }
         assert_eq!(Importer::for_path("fx/blood.particles.ron").kind(), AssetKind::ParticleEffect);
-        let text =
-            Meta { guid: Guid(5), importer: Importer::Texture(TextureSettings { density: 2 }) }
-                .to_ron();
+        assert_eq!(Importer::for_path("models/Crate.OBJ").kind(), AssetKind::Mesh);
+        assert_eq!(Importer::for_path("models/ship.gltf").kind(), AssetKind::Mesh);
+        assert_eq!(Importer::for_path("models/Ship.GLB").kind(), AssetKind::Mesh);
+        assert_eq!(Importer::for_path("models/hero.fbx").kind(), AssetKind::Mesh);
+        assert_eq!(Importer::for_path("models/Hero.FBX").kind(), AssetKind::Mesh);
+        assert_eq!(Importer::for_path("models/ship.bin").kind(), AssetKind::Data);
+        assert_eq!(Importer::for_path("models/crate.material.ron").kind(), AssetKind::Material);
+        let text = Meta { guid: Guid(5), importer: Importer::Mesh }.to_ron();
+        assert_eq!(Meta::from_ron(&text).unwrap().importer, Importer::Mesh, "{text}");
+        let text = Meta {
+            guid: Guid(5),
+            importer: Importer::Texture(TextureSettings { density: 2, ..Default::default() }),
+        }
+        .to_ron();
         assert!(text.contains("density: 2"), "{text}");
+    }
+
+    #[test]
+    fn old_data_metas_of_jpegs_become_textures() {
+        let mut meta = Meta { guid: Guid(7), importer: Importer::Data };
+        assert!(!meta.clone().upgrade("notes.json"));
+        assert!(meta.upgrade("art/Sky.JPEG"));
+        assert_eq!(
+            meta,
+            Meta { guid: Guid(7), importer: Importer::Texture(TextureSettings::default()) }
+        );
+        assert!(!meta.upgrade("art/Sky.JPEG"), "already a texture");
+        let mut fbx = Meta { guid: Guid(8), importer: Importer::Data };
+        assert!(fbx.upgrade("models/Hero.FBX"));
+        assert_eq!(fbx, Meta { guid: Guid(8), importer: Importer::Mesh });
+        let mut dense = Meta {
+            guid: Guid(7),
+            importer: Importer::Texture(TextureSettings { density: 3, ..Default::default() }),
+        };
+        assert!(!dense.upgrade("a.jpg"));
     }
 }

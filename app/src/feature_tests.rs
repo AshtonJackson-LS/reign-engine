@@ -54,6 +54,27 @@ impl Behaviour<World> for Probe {
     }
 }
 
+/// Asks to be kept across scenes when it starts, and counts its starts and
+/// updates. `hat` points at an object under it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+#[serde(default)]
+struct Keeper {
+    starts: u32,
+    updates: u32,
+    hat: Option<ObjectId>,
+}
+
+impl Behaviour<World> for Keeper {
+    fn start(ctx: &mut Ctx, me: ObjectId) {
+        ctx.keep_across_scenes(me);
+        ctx.get_mut::<Keeper>(me).unwrap().starts += 1;
+    }
+
+    fn fixed_update(ctx: &mut Ctx, me: ObjectId) {
+        ctx.get_mut::<Keeper>(me).unwrap().updates += 1;
+    }
+}
+
 /// Fires `prefab` at the object called "Target" on its first two ticks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
 #[serde(default)]
@@ -172,7 +193,8 @@ impl Game {
             .register::<Gun>()
             .register::<Bullet>()
             .register::<Sparker>()
-            .register::<Walker>();
+            .register::<Walker>()
+            .register::<Keeper>();
         let mut behaviours = Behaviours::new();
         register_builtin_behaviours(&mut behaviours);
         // Bullet after Gun: a bullet fired this tick comes up later in
@@ -182,7 +204,8 @@ impl Game {
             .behaviour::<Gun>()
             .behaviour::<Bullet>()
             .behaviour::<Sparker>()
-            .behaviour::<Walker>();
+            .behaviour::<Walker>()
+            .behaviour::<Keeper>();
         Game { project, db, registry, behaviours, schedule: schedule() }
     }
 
@@ -265,6 +288,231 @@ fn projects_get_a_font_that_new_text_uses() {
 }
 
 #[test]
+fn copies_of_a_mesh_draw_as_one_instanced_call() {
+    use crate::scene3d::{Camera3D, MeshRenderer, Shape, Transform3D};
+    use reign::core::FxVec3;
+    use reign::render::{Renderer, VIEW_HEIGHT, VIEW_WIDTH, wgpu::TextureFormat};
+    let size = (VIEW_WIDTH, VIEW_HEIGHT);
+    let mut r = match pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("No GPU adapter available ({e}): skipping the instancing test");
+            return;
+        }
+    };
+    let game = Game::new("instancing", &[]);
+    let mut scene = Scene::new();
+    let eye = scene.spawn("Eye");
+    let back = FxVec3::new(Fx::ZERO, Fx::from_px(5), Fx::from_px(30));
+    scene.insert(eye, Transform3D { position: back, ..Default::default() });
+    scene.insert(eye, Camera3D::default());
+    // Cubes and spheres, alternating, in object order.
+    for i in 0..60 {
+        let id = scene.spawn(format!("Thing {i}"));
+        let at = FxVec3::new(Fx::from_px(i % 10 - 5), Fx::ZERO, Fx::from_px(i / 10));
+        scene.insert(id, Transform3D { position: at, ..Default::default() });
+        let shape = if i % 2 == 0 { Shape::Cube } else { Shape::Sphere };
+        scene.insert(id, MeshRenderer { shape, ..Default::default() });
+    }
+    let mut sprites = crate::view::Sprites::default();
+    sprites.draw_game(&mut r, &scene, Some(&game.db), reign::render::Color::BLACK);
+    assert_eq!(r.mesh_stats(), (2, 60), "one call per shape");
+}
+
+#[test]
+fn levels_of_detail_follow_screen_size_and_cull_the_smallest() {
+    use crate::scene3d::{Camera3D, LodGroup, MeshRenderer, Shape, Transform3D};
+    use reign::core::FxVec3;
+    use reign::render::{Renderer, VIEW_HEIGHT, VIEW_WIDTH, wgpu::TextureFormat};
+    let lod = LodGroup::default();
+    assert_eq!(lod.level(0.9).unwrap().detail, 100);
+    assert_eq!(lod.level(0.2).unwrap().detail, 40);
+    assert_eq!(lod.level(0.02).unwrap().detail, 15);
+    assert!(lod.level(0.001).is_none(), "culled");
+
+    let size = (VIEW_WIDTH, VIEW_HEIGHT);
+    let mut r = match pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("No GPU adapter available ({e}): skipping the LOD test");
+            return;
+        }
+    };
+    let game = Game::new("lod", &[]);
+    let mut scene = Scene::new();
+    let eye = scene.spawn("Eye");
+    scene.insert(eye, Transform3D { position: FxVec3::ZERO, ..Default::default() });
+    scene.insert(eye, Camera3D::default());
+    // Straight ahead (-z): near, middling and very far.
+    for (name, z) in [("Near", -3), ("Mid", -10), ("Far", -2000)] {
+        let id = scene.spawn(name);
+        let at = FxVec3::new(Fx::ZERO, Fx::ZERO, Fx::from_px(z));
+        scene.insert(id, Transform3D { position: at, ..Default::default() });
+        scene.insert(id, MeshRenderer { shape: Shape::Sphere, ..Default::default() });
+        scene.insert(id, LodGroup::default());
+    }
+    let mut sprites = crate::view::Sprites::default();
+    sprites.draw_game(&mut r, &scene, Some(&game.db), reign::render::Color::BLACK);
+    // Simplified meshes are made on worker threads: until they're done
+    // every level draws the full sphere, so all three share one mesh.
+    assert_eq!(r.mesh_stats().0, 1);
+    assert!(sprites.take_lods(&mut r, true), "the simplified spheres arrive");
+    sprites.draw_game(&mut r, &scene, Some(&game.db), reign::render::Color::BLACK);
+    // Near and Mid fill under half the view: both the 40% sphere. Far is
+    // too small to see but still casts its shadow, with the 15% one.
+    assert_eq!(r.mesh_stats(), (2, 3));
+}
+
+#[test]
+fn particles_play_in_3d_as_glowing_quads() {
+    use crate::particles3d::ParticleSystem3D;
+    use crate::scene3d::{Camera3D, Transform3D};
+    use reign::core::FxVec3;
+    use reign::render::{Renderer, VIEW_HEIGHT, VIEW_WIDTH, wgpu::TextureFormat};
+    let size = (VIEW_WIDTH, VIEW_HEIGHT);
+    if let Err(e) = pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        eprintln!("No GPU adapter available ({e}): skipping the 3D particle test");
+        return;
+    }
+    let fire = r#"(
+        main: (lifetime: (1.0, 1.0), speed: (16.0, 16.0), size: (24.0, 24.0), color: ((255, 120, 0, 255), (255, 120, 0, 255))),
+        emission: (rate: 200.0),
+        shape: (kind: Point, spread: 20.0),
+        render: (mode: Glow, blend: Add),
+    )"#;
+    let game = Game::new("particles3d", &[("fire.particles.ron", fire.as_bytes().to_vec())]);
+    let effect = game.db.handle("fire.particles.ron").expect("the effect");
+    let mut scene = Scene::new();
+    let eye = scene.spawn("Eye");
+    let back = FxVec3::new(Fx::ZERO, Fx::ZERO, Fx::from_px(4));
+    scene.insert(eye, Transform3D { position: back, ..Default::default() });
+    scene.insert(eye, Camera3D { look_at: "Fire".into(), ..Default::default() });
+    let id = scene.spawn("Fire");
+    scene.insert(id, Transform3D::default());
+    scene.insert(id, ParticleSystem3D { effect, ..Default::default() });
+    let orange = |seconds: f32| {
+        let frame = crate::headless::render(&game.db, &scene, [0, 0, 0], size, seconds).unwrap();
+        frame.chunks(4).filter(|p| p[0] > 150 && p[1] > 40 && p[2] < 80).count()
+    };
+    assert_eq!(orange(0.0), 0, "nothing yet");
+    assert!(orange(0.5) > 200, "a glowing plume");
+}
+
+#[test]
+fn the_material_preview_draws_with_the_games_renderer() {
+    use reign::render::{Renderer, wgpu::TextureFormat};
+    let size = (1280, 720);
+    let mut r = match pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("No GPU adapter available ({e}): skipping the material preview test");
+            return;
+        }
+    };
+    let game = Game::new("material-preview", &[]);
+    let mut sprites = crate::view::Sprites::default();
+    let red = reign::assets::Material { base_color: [220, 30, 30, 255], ..Default::default() };
+    let sky = reign::editor::PreviewSetup::default().sky;
+    sprites.draw_material_preview(&mut r, &game.db, &red, false, 0.6, sky);
+    let frame = r.read_offscreen().unwrap();
+    if let Ok(dir) = std::env::var("REIGN_PREVIEW_PNG") {
+        let file = std::fs::File::create(dir).unwrap();
+        let mut png = png::Encoder::new(std::io::BufWriter::new(file), size.0, size.1);
+        png.set_color(png::ColorType::Rgba);
+        png.write_header().unwrap().write_image_data(&frame).unwrap();
+    }
+    let at = |x: u32, y: u32| {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [frame[i], frame[i + 1], frame[i + 2]]
+    };
+    let [r0, g0, b0] = at(640, 360);
+    assert!(r0 > 2 * g0.max(b0).max(20), "the sphere is red in the middle: {:?}", at(640, 360));
+    let [r1, _, b1] = at(640, 40);
+    assert!(b1 > r1, "sky above it: {:?}", at(640, 40));
+    // The same material again changes nothing; another colour does.
+    sprites.draw_material_preview(&mut r, &game.db, &red, false, 0.6, sky);
+    assert_eq!(r.read_offscreen().unwrap(), frame);
+    let blue = reign::assets::Material { base_color: [30, 30, 220, 255], ..red };
+    sprites.draw_material_preview(&mut r, &game.db, &blue, false, 0.6, sky);
+    let [r2, _, b2] = {
+        let f = r.read_offscreen().unwrap();
+        let i = ((360 * size.0 + 640) * 4) as usize;
+        [f[i], f[i + 1], f[i + 2]]
+    };
+    assert!(b2 > r2, "now blue");
+    // A cube, turned to show three faces.
+    sprites.draw_material_preview(&mut r, &game.db, &red, true, 0.6, sky);
+    let cube = r.read_offscreen().unwrap();
+    if let Ok(path) = std::env::var("REIGN_PREVIEW_CUBE_PNG") {
+        let file = std::fs::File::create(path).unwrap();
+        let mut png = png::Encoder::new(std::io::BufWriter::new(file), size.0, size.1);
+        png.set_color(png::ColorType::Rgba);
+        png.write_header().unwrap().write_image_data(&cube).unwrap();
+    }
+    let i = ((360 * size.0 + 640) * 4) as usize;
+    assert!(cube[i] > 2 * cube[i + 1].max(cube[i + 2]).max(20), "the cube is red in the middle");
+}
+
+#[test]
+fn text_effects_draw_a_coloured_copy_behind_the_text() {
+    use reign::render::{Renderer, VIEW_HEIGHT, VIEW_WIDTH, wgpu::TextureFormat};
+    let size = (VIEW_WIDTH, VIEW_HEIGHT);
+    if let Err(e) = pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        eprintln!("No GPU adapter available ({e}): skipping the text effect test");
+        return;
+    }
+    let game = Game::new("text-effect", &[]);
+    // Counts whitish and reddish pixels in a white "HI" over black.
+    let draw = |effect: TextEffect| {
+        let mut scene = Scene::new();
+        let id = scene.spawn("Label");
+        scene.transform_mut(id).unwrap().position = FxVec2::from_px(40, 40);
+        let text = Text {
+            text: "HI".into(),
+            scale: 4,
+            screen: true,
+            effect,
+            effect_color: Rgba8::rgb(255, 0, 0),
+            ..Text::default()
+        };
+        scene.insert(id, text);
+        let frame = crate::headless::render(&game.db, &scene, [0, 0, 0], size, 0.0).unwrap();
+        // Near enough: the game's vignette darkens towards the edges.
+        let white = frame.chunks(4).filter(|p| p[..3].iter().all(|&c| c > 150)).count();
+        let red = frame.chunks(4).filter(|p| p[0] > 120 && p[1] < 60 && p[2] < 60).count();
+        (white, red)
+    };
+    let (white, red) = draw(TextEffect::None);
+    assert!(white > 0 && red == 0, "plain: {white} white, {red} red");
+    let (shadowed, shadow) = draw(TextEffect::Shadow);
+    assert_eq!(shadowed, white, "the text itself is unchanged");
+    assert!(shadow > 0, "a shadow shows");
+    let (_, outline) = draw(TextEffect::Outline);
+    assert!(outline > shadow, "an outline shows more than a shadow: {outline} vs {shadow}");
+}
+
+#[test]
+fn dropping_a_clip_into_the_view_makes_an_animated_sprite() {
+    let files = [("anims/walk.anim.ron", clip(&[0, 1], LoopMode::Loop, None))];
+    let game = Game::new("drop-clip", &files);
+    let walk: Handle<AnimationClip> = game.db.handle("anims/walk.anim.ron").expect("walk");
+    let mut scene = Scene::new();
+    let id = crate::editor::object_from_asset(&mut scene, &game.db, walk.guid, None, (10, -20))
+        .expect("a clip makes an object");
+    assert_eq!(scene.name(id), Some("walk"));
+    assert_eq!(scene.transform(id).unwrap().position, FxVec2::from_px(10, -20));
+    let animator = scene.get::<Animator>(id).expect("an Animator");
+    assert_eq!(animator.clip, walk);
+    assert_eq!((animator.clips[0].name.as_str(), animator.clips[0].clip), ("walk", walk));
+    let sheet = game.db.load(walk).unwrap().sheet;
+    assert_eq!(scene.get::<SpriteRenderer>(id).expect("drawn by a SpriteRenderer").sheet, sheet);
+    // Input actions don't make objects.
+    let input = game.db.guid("input.ron").expect("every project has input.ron");
+    assert_eq!(crate::editor::object_from_asset(&mut scene, &game.db, input, None, (0, 0)), None);
+    assert_eq!(scene.len(), 1);
+}
+
+#[test]
 fn an_animator_steps_through_frames_and_reports_events_and_the_end() {
     let files = [
         ("anims/once.anim.ron", clip(&[0, 1], LoopMode::Once, Some((1, "step")))),
@@ -329,6 +577,40 @@ fn an_animator_steps_through_frames_and_reports_events_and_the_end() {
 }
 
 #[test]
+fn spatial_sounds_pan_by_where_they_are_in_the_view() {
+    use reign::render::VIEW_WIDTH;
+    let files = [("sounds/blip.wav", wav())];
+    let game = Game::new("pan", &files);
+    let blip = game.db.guid("sounds/blip.wav").expect("blip");
+    let mut scene = Scene::new();
+    let camera = scene.spawn("Main Camera");
+    scene.insert(camera, Camera::default());
+    scene.transform_mut(camera).unwrap().position = FxVec2::from_px(1000, 0);
+    // Half way from the middle of the view to its right edge, and far off
+    // to the left.
+    let half = VIEW_WIDTH as i32 / 4;
+    for (name, x, spatial) in
+        [("Right", 1000 + half, true), ("Far", -5000, true), ("Flat", 0, false)]
+    {
+        let id = scene.spawn(name);
+        scene.transform_mut(id).unwrap().position = FxVec2::from_px(x, 0);
+        scene
+            .insert(id, AudioSource { clip: Handle::new(blip), spatial, ..AudioSource::default() });
+    }
+    let mut world = World::new(scene);
+    let pans: Vec<i8> = game
+        .run(&mut world, 1)
+        .into_iter()
+        .map(|e| match e {
+            Event::Sound { pan, .. } => pan,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(pans, [50, -100, 0]);
+    assert_eq!(runtime::pan_at(&world.scene, FxVec2::from_px(1000, 77)), 0);
+}
+
+#[test]
 fn scripts_and_audio_sources_make_sounds() {
     let files = [("sounds/blip.wav", wav()), ("music/theme.wav", wav())];
     let game = Game::new("sound", &files);
@@ -338,7 +620,8 @@ fn scripts_and_audio_sources_make_sounds() {
     let script = scene.spawn("Script");
     scene.insert(script, Probe { sound: "sounds/blip.wav".into(), at: 999, ..Probe::default() });
     let source = scene.spawn("Source");
-    scene.insert(source, AudioSource { clip: Handle::new(blip), volume: 60, play_on_start: true });
+    let at_60 = AudioSource { clip: Handle::new(blip), volume: 60, ..AudioSource::default() };
+    scene.insert(source, at_60);
     let quiet = scene.spawn("Quiet");
     scene.insert(quiet, AudioSource { play_on_start: false, ..AudioSource::default() });
     let mut world = World::new(scene);
@@ -347,7 +630,10 @@ fn scripts_and_audio_sources_make_sounds() {
     let events = game.run(&mut world, 1);
     assert_eq!(
         events,
-        [Event::Sound { clip: blip, volume: 60 }, Event::Sound { clip: blip, volume: 100 }]
+        [
+            Event::Sound { clip: blip, volume: 60, pan: 0 },
+            Event::Sound { clip: blip, volume: 100, pan: 0 }
+        ]
     );
     assert_eq!(game.run(&mut world, 5), [], "once each");
 
@@ -399,6 +685,86 @@ fn a_script_changes_scene_and_changes_text() {
     let mut world = World::new(scene);
     game.run(&mut world, 2);
     assert_eq!(world.scene.name(door), Some("Door"));
+}
+
+#[test]
+fn a_zoomed_camera_sees_less_of_the_world_around_it() {
+    use reign::render::{VIEW_HEIGHT, VIEW_WIDTH};
+    let mut scene = Scene::new();
+    assert_eq!(crate::view::camera_view(&scene), ((0.0, 0.0), 1.0), "no camera");
+    let id = scene.spawn("Main Camera");
+    scene.insert(id, Camera { zoom: 200, ..Camera::default() });
+    scene.transform_mut(id).unwrap().position = FxVec2::from_px(100, 50);
+    let ((x, y), zoom) = crate::view::camera_view(&scene);
+    // Twice as big: a quarter of the view's width either side of it.
+    assert_eq!(zoom, 2.0);
+    assert_eq!((x, y), (100.0 - VIEW_WIDTH as f32 / 4.0, 50.0 - VIEW_HEIGHT as f32 / 4.0));
+    // Old scenes load at 100%, and silly zooms are held in range.
+    assert_eq!(Camera::default().scale(), 1.0);
+    assert_eq!(Camera { zoom: 0, ..Camera::default() }.scale(), 0.1);
+}
+
+#[test]
+fn a_camera_can_have_its_own_background() {
+    use reign::render::{Renderer, wgpu::TextureFormat};
+    let size = (64, 36);
+    if let Err(e) = pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+        eprintln!("No GPU adapter available ({e}): skipping the background test");
+        return;
+    }
+    let game = Game::new("camera-background", &[]);
+    let mut scene = Scene::new();
+    let id = scene.spawn("Main Camera");
+    scene.insert(id, Camera::default());
+    let middle = |scene: &Scene| {
+        let f = crate::headless::render(&game.db, scene, [200, 200, 200], size, 0.0).unwrap();
+        let i = ((18 * 64 + 32) * 4) as usize;
+        [f[i], f[i + 1], f[i + 2]]
+    };
+    let [r, _, b] = middle(&scene);
+    assert!(r > 150 && b > 150, "the project's grey: {r} {b}");
+    scene.get_mut::<Camera>(id).unwrap().background = Some(Rgba8::rgb(0, 0, 200));
+    let [r, _, b] = middle(&scene);
+    assert!(r < 40 && b > 120, "the camera's blue: {r} {b}");
+}
+
+#[test]
+fn kept_objects_come_along_into_the_next_scene() {
+    let level2 = r#"(version: 1, objects: [
+        (id: (0, 0), name: "Main Camera", components: {"Camera": ()}),
+        (id: (1, 0), name: "Sign", components: {"Text": (text: "Level 2")}),
+    ])"#;
+    let game = Game::new("keep", &[("scenes/level2.scene.ron", level2.as_bytes().to_vec())]);
+    let play = || {
+        let mut scene = Scene::new();
+        let door = scene.spawn("Door");
+        scene.insert(
+            door,
+            Probe { scene: "scenes/level2.scene.ron".into(), at: 3, ..Probe::default() },
+        );
+        let player = scene.spawn("Player");
+        let hat = scene.spawn_child(player, "Hat");
+        scene.insert(player, Keeper { hat: Some(hat), ..Keeper::default() });
+        scene.transform_mut(player).unwrap().position = FxVec2::from_px(12, 34);
+        let mut world = World::new(scene);
+        game.run(&mut world, 6);
+        world
+    };
+    let world = play();
+    assert_eq!(world.scenes_entered(), 1);
+    let find =
+        |name: &str| world.scene.walk().into_iter().find(|id| world.scene.name(*id) == Some(name));
+    assert!(find("Sign").is_some(), "level 2 loaded");
+    assert!(find("Door").is_none(), "what wasn't kept stayed behind");
+    let player = find("Player").expect("the player came along");
+    let hat = find("Hat").expect("with what's under it");
+    assert_eq!(world.scene.parent(hat), Some(player));
+    assert_eq!(world.scene.world_position(player), FxVec2::from_px(12, 34));
+    let keeper = world.scene.get::<Keeper>(player).unwrap();
+    assert_eq!(keeper.hat, Some(hat), "ids between kept objects follow them");
+    assert_eq!((keeper.starts, keeper.updates), (1, 6), "it didn't start again, and kept counting");
+    assert!(world.is_kept(player), "and goes on to the scene after");
+    assert_eq!(world, play(), "the same every time");
 }
 
 #[test]

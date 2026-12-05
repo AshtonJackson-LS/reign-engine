@@ -22,9 +22,7 @@ reign_build.workspace = true
 env_logger.workspace = true
 # The folder picker for Export Game.
 rfd = "0.15"
-
-[dev-dependencies]
-# Waits for the GPU in the lighting tests.
+# Waits for the GPU when --screenshot draws a frame without a window.
 pollster.workspace = true
 
 # Gives the Windows .exe its icon (taskbar, Desktop, Start menu search).

@@ -1,10 +1,10 @@
-//! Gizmos in the editor's Scene view: lines that show what a component does
-//! while the game is stopped, like Unity's. Built-in ones here (the camera's
+//! Gizmos in the editor's Scene view: lines that show what a component does,
+//! stopped or playing, like Unity's. Built-in ones here (the camera's
 //! view, colliders, lights, particle emitters' shapes, an optional grid), and
 //! any a project's own components add with
 //! [`reign::behaviour::Behaviour::gizmos`].
 //!
-//! Never drawn in Play or in an exported game, and never part of the
+//! Never drawn in the Game view or in an exported game, and never part of the
 //! simulation: they are floats in world pixels, drawn over the finished frame.
 
 use reign::assets::AssetDb;
@@ -101,6 +101,8 @@ pub fn menu(ui: &mut egui::Ui, o: &mut Options) {
 }
 
 const CAMERA: Rgba8 = Rgba8::rgba(90, 170, 255, 230);
+/// 2D grass strips.
+const GRASS: Rgba8 = Rgba8::rgb(120, 200, 90);
 const EMITTER: Rgba8 = Rgba8::rgba(255, 130, 220, 230);
 const LIGHT: Rgba8 = Rgba8::rgba(255, 220, 110, 230);
 /// A light that is switched off.
@@ -149,9 +151,11 @@ pub fn collect(
     // What each camera sees: the view's rectangle, centred on the camera.
     if options.cameras {
         g.set_color(CAMERA);
-        for (id, _) in scene.iter::<Camera>().filter(|(id, _)| shown(*id)) {
+        for (id, camera) in scene.iter::<Camera>().filter(|(id, _)| shown(*id)) {
             let p = scene.world_position(id);
-            let (w, h) = (VIEW_WIDTH as f32, VIEW_HEIGHT as f32);
+            // What it sees: less of the world when it zooms in.
+            let zoom = camera.scale();
+            let (w, h) = (VIEW_WIDTH as f32 / zoom, VIEW_HEIGHT as f32 / zoom);
             g.rect(p.x.to_f32() - w / 2.0, p.y.to_f32() - h / 2.0, w, h);
             g.cross((p.x.to_f32(), p.y.to_f32()), 4.0);
         }
@@ -186,6 +190,21 @@ pub fn collect(
             sun(&mut g, (p.x.to_f32(), p.y.to_f32()));
         }
     }
+    // Grass: the ground line it grows along, and how tall it stands.
+    if options.lights {
+        g.set_color(GRASS);
+        for (id, f) in scene.iter::<crate::Foliage2D>().filter(|(id, _)| shown(*id)) {
+            let p = scene.world_position(id);
+            let (x, y) = (p.x.to_f32(), p.y.to_f32());
+            let half = f32::from(f.width) / 2.0;
+            let tall = if f.blade_size[1] > 0 { f32::from(f.blade_size[1]) } else { 14.0 };
+            let tall = tall * f32::from(f.max_scale) / 100.0;
+            g.line((x - half, y), (x + half, y));
+            g.line((x - half, y), (x - half, y - tall));
+            g.line((x + half, y), (x + half, y - tall));
+            g.cross((x, y), 4.0);
+        }
+    }
     if options.scripts {
         g.set_color(Rgba8::WHITE);
         behaviours.draw_gizmos_where(scene, shown, &mut g);
@@ -193,7 +212,7 @@ pub fn collect(
     g
 }
 
-/// Box colliders' outlines (triggers in their own colour) of the objects
+/// Box and circle colliders' outlines (triggers in their own colour) of the objects
 /// `shown` accepts, and with `tiles` the solid edges and one-way tops of
 /// tilemaps inside `view`.
 fn colliders(
@@ -229,6 +248,17 @@ fn colliders(
     {
         g.set_color(if triggers.contains(&id) { TRIGGER } else { COLLIDER });
         g.rect(b.x as f32 + 0.5, b.y as f32 + 0.5, b.w as f32 - 1.0, b.h as f32 - 1.0);
+    }
+    let triggers: Vec<_> = scene
+        .iter::<physics::CircleCollider>()
+        .filter(|(_, c)| c.is_trigger)
+        .map(|(id, _)| id)
+        .collect();
+    for (id, [x, y], r) in
+        physics::circle_colliders(scene, &sprite_size).into_iter().filter(|(id, ..)| shown(*id))
+    {
+        g.set_color(if triggers.contains(&id) { TRIGGER } else { COLLIDER });
+        g.circle((x as f32, y as f32), (r as f32 - 0.5).max(0.5));
     }
 }
 

@@ -17,10 +17,14 @@ pub enum Button {
     Parry = 1 << 7,
     Ex = 1 << 8,
     Relics = 1 << 9,
+    /// More buttons for games that need more actions.
+    Aux1 = 1 << 10,
+    Aux2 = 1 << 11,
+    Aux3 = 1 << 12,
 }
 
 impl Button {
-    pub const ALL: [Button; 10] = [
+    pub const ALL: [Button; 13] = [
         Button::Left,
         Button::Right,
         Button::Up,
@@ -31,32 +35,129 @@ impl Button {
         Button::Parry,
         Button::Ex,
         Button::Relics,
+        Button::Aux1,
+        Button::Aux2,
+        Button::Aux3,
     ];
 }
 
-/// Buttons held during one simulation tick.
+/// Where the pointer is on the game's UI this tick, as the host found it.
+///
+/// Layout depends on the window's size, which isn't game state, so the
+/// host (the game window, the editor, `--simulate`) hit-tests the UI and
+/// sends what it found: which element the pointer is over, where inside it,
+/// and whether the button is down. A replay or a peer with another window
+/// size then sees exactly the same clicks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct InputFrame(u16);
+pub struct Pointer {
+    /// The UI element under the pointer (or the one held since the press),
+    /// as its object index plus one; 0 for none.
+    pub target: u16,
+    /// Where in the element, from its left and top edges, in
+    /// [`Pointer::SPAN`]ths of its width and height (clamped to the edges).
+    pub at: [u16; 2],
+    /// The pointer's main button is held.
+    pub down: bool,
+}
+
+impl Pointer {
+    /// The far edge of an element in [`Pointer::at`].
+    pub const SPAN: u16 = 10_000;
+
+    /// Over the object with index `index`, at `at`.
+    pub fn over(index: u32, at: [u16; 2], down: bool) -> Self {
+        let target = u16::try_from(index + 1).unwrap_or(0);
+        Pointer { target, at: at.map(|v| v.min(Self::SPAN)), down }
+    }
+
+    /// The index of the object it's over, if any.
+    pub fn index(self) -> Option<u32> {
+        (self.target > 0).then(|| u32::from(self.target) - 1)
+    }
+}
+
+/// Buttons held during one simulation tick, how far the mouse moved, and
+/// the UI [`Pointer`].
+///
+/// `look` is the raw mouse motion since the last frame (device counts, y
+/// down), so a look camera replays and rolls back like the buttons do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InputFrame {
+    buttons: u16,
+    look: [i16; 2],
+    pointer: Pointer,
+}
 
 impl InputFrame {
     pub const fn from_bits(bits: u16) -> Self {
-        InputFrame(bits)
+        InputFrame {
+            buttons: bits,
+            look: [0, 0],
+            pointer: Pointer { target: 0, at: [0, 0], down: false },
+        }
     }
 
+    /// The UI pointer this tick.
+    pub fn pointer(self) -> Pointer {
+        self.pointer
+    }
+
+    pub fn set_pointer(&mut self, pointer: Pointer) {
+        self.pointer = pointer;
+    }
+
+    /// The buttons alone.
     pub const fn bits(self) -> u16 {
-        self.0
+        self.buttons
+    }
+
+    /// Buttons, look and pointer in one number, for netcode and replay
+    /// files.
+    pub const fn pack(self) -> u128 {
+        let p = self.pointer;
+        self.buttons as u128
+            | ((self.look[0] as u16 as u128) << 16)
+            | ((self.look[1] as u16 as u128) << 32)
+            | ((p.target as u128) << 48)
+            | ((p.at[0] as u128) << 64)
+            | ((p.at[1] as u128) << 80)
+            | ((p.down as u128) << 96)
+    }
+
+    /// The inverse of [`InputFrame::pack`].
+    pub const fn unpack(packed: u128) -> Self {
+        InputFrame {
+            buttons: packed as u16,
+            look: [(packed >> 16) as u16 as i16, (packed >> 32) as u16 as i16],
+            pointer: Pointer {
+                target: (packed >> 48) as u16,
+                at: [(packed >> 64) as u16, (packed >> 80) as u16],
+                down: (packed >> 96) & 1 == 1,
+            },
+        }
     }
 
     pub fn held(self, button: Button) -> bool {
-        self.0 & button as u16 != 0
+        self.buttons & button as u16 != 0
     }
 
     pub fn set(&mut self, button: Button, down: bool) {
         if down {
-            self.0 |= button as u16;
+            self.buttons |= button as u16;
         } else {
-            self.0 &= !(button as u16);
+            self.buttons &= !(button as u16);
         }
+    }
+
+    /// Mouse motion this tick: x right, y down.
+    pub fn look(self) -> (i32, i32) {
+        (self.look[0] as i32, self.look[1] as i32)
+    }
+
+    /// Sets the mouse motion, clamped to what a frame can carry.
+    pub fn set_look(&mut self, dx: i32, dy: i32) {
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.look = [clamp(dx), clamp(dy)];
     }
 
     /// -1, 0 or 1 from Left/Right; pressing both cancels out.
@@ -72,7 +173,7 @@ pub struct InputBuffer {
     current: InputFrame,
     previous: InputFrame,
     /// Ticks since each button was last pressed, indexed like `Button::ALL`.
-    since_press: [u16; 10],
+    since_press: [u16; Button::ALL.len()],
 }
 
 impl Default for InputBuffer {
@@ -81,7 +182,7 @@ impl Default for InputBuffer {
         InputBuffer {
             current: InputFrame::default(),
             previous: InputFrame::default(),
-            since_press: [u16::MAX; 10],
+            since_press: [u16::MAX; Button::ALL.len()],
         }
     }
 }
@@ -133,6 +234,18 @@ mod tests {
             f.set(*b, true);
         }
         f
+    }
+
+    #[test]
+    fn pack_round_trips_buttons_and_look() {
+        let mut f = frame(&[Button::Jump, Button::Relics]);
+        f.set_look(-300, 70_000);
+        f.set_pointer(Pointer::over(41, [9_999, 20_000], true));
+        assert_eq!(f.look(), (-300, i16::MAX as i32));
+        assert_eq!(f.pointer().index(), Some(41));
+        assert_eq!(f.pointer().at, [9_999, Pointer::SPAN]);
+        assert_eq!(InputFrame::unpack(f.pack()), f);
+        assert_eq!(InputFrame::unpack(f.pack()).bits(), f.bits());
     }
 
     #[test]

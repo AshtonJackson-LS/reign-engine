@@ -10,7 +10,7 @@ use crate::{DB, physics};
 
 /// Where the Game view looks: the highest-priority active camera's position is the
 /// centre of the view.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
 #[serde(default)]
 pub struct Camera {
     /// Higher priorities win. Equal priorities use the lowest object ID.
@@ -23,6 +23,35 @@ pub struct Camera {
     pub bounded: bool,
     pub min: reign::core::FxVec2,
     pub max: reign::core::FxVec2,
+    /// Percent: 200 shows the world twice as big (half as much of it), 50
+    /// half as big. Text on `screen` keeps its size.
+    #[reflect(range(10, 800))]
+    pub zoom: u16,
+    /// The colour behind everything while this camera shows the game;
+    /// `None` uses the project's (Project Settings).
+    pub background: Option<Rgba8>,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera {
+            priority: 0,
+            follow: String::new(),
+            smoothing: 0,
+            bounded: false,
+            min: reign::core::FxVec2::ZERO,
+            max: reign::core::FxVec2::ZERO,
+            zoom: 100,
+            background: None,
+        }
+    }
+}
+
+impl Camera {
+    /// [`Camera::zoom`] as a scale for drawing: 1 is 100%.
+    pub fn scale(&self) -> f32 {
+        f32::from(self.zoom.clamp(10, 800)) / 100.0
+    }
 }
 
 pub(crate) fn update_cameras(scene: &mut Scene) {
@@ -219,6 +248,30 @@ pub enum TextAlign {
     Right,
 }
 
+/// What's drawn behind a [`Text`] so it reads over a busy background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+pub enum TextEffect {
+    #[default]
+    None,
+    /// A copy in `effect_color`, one font pixel down and right.
+    Shadow,
+    /// Copies in `effect_color` one font pixel away all round.
+    Outline,
+}
+
+impl TextEffect {
+    /// Where its copies go, in font pixels from the text.
+    pub fn offsets(self) -> &'static [(i32, i32)] {
+        match self {
+            TextEffect::None => &[],
+            TextEffect::Shadow => &[(1, 1)],
+            TextEffect::Outline => {
+                &[(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+            }
+        }
+    }
+}
+
 /// Draws text with a bitmap font, its top at the object's position. A new
 /// Text uses the built-in pixel font. Characters the font doesn't have are
 /// skipped; `\n` starts a new line. Scripts change it with
@@ -237,6 +290,10 @@ pub struct Text {
     /// Stays put on screen (a score, a health bar): the position counts
     /// from the view's top-left corner instead of the world's origin.
     pub screen: bool,
+    /// A shadow or outline behind it, so it reads over busy backgrounds.
+    pub effect: TextEffect,
+    /// The shadow's or outline's colour.
+    pub effect_color: Rgba8,
 }
 
 impl Default for Text {
@@ -248,6 +305,8 @@ impl Default for Text {
             scale: 1,
             align: TextAlign::Left,
             screen: false,
+            effect: TextEffect::None,
+            effect_color: Rgba8::rgb(0, 0, 0),
         }
     }
 }
@@ -294,11 +353,13 @@ pub struct AudioSource {
     #[reflect(range(0, 200))]
     pub volume: u8,
     pub play_on_start: bool,
+    /// Pans left or right by where the object is in the view.
+    pub spatial: bool,
 }
 
 impl Default for AudioSource {
     fn default() -> Self {
-        AudioSource { clip: Handle::NONE, volume: 100, play_on_start: true }
+        AudioSource { clip: Handle::NONE, volume: 100, play_on_start: true, spatial: false }
     }
 }
 
@@ -496,13 +557,50 @@ pub fn register_builtins(r: &mut ComponentRegistry) {
         .register::<Animator>()
         .register::<Text>()
         .register::<AudioSource>()
+        .register::<crate::audio3d::AudioSource3D>()
+        .register::<crate::audio3d::AudioListener3D>()
         .register::<ParticleSystem>()
         .register::<TrailRenderer>()
         .register::<Light2D>()
         .register::<AmbientLight>()
+        .register::<crate::scene3d::Transform3D>()
+        .register::<crate::scene3d::MeshRenderer>()
+        .register::<crate::scene3d::LodGroup>()
+        .register::<crate::foliage::Foliage>()
+        .register::<crate::wind::WindZone>()
+        .register::<crate::wind::FoliageBender>()
+        .register::<crate::wind::WindSway>()
+        .register::<crate::foliage2d::Foliage2D>()
+        .register::<crate::terrain::Terrain3D>()
+        .register::<crate::ocean::Ocean3D>()
+        .register::<crate::ocean::Buoyancy3D>()
+        .register::<crate::ocean_spray::OceanSpray>()
+        .register::<crate::navmesh::NavMeshSurface>()
+        .register::<crate::navmesh::NavAgent3D>()
+        .register::<crate::particles3d::ParticleSystem3D>()
+        .register::<crate::scene3d::Camera3D>()
+        .register::<crate::scene3d::DirectionalLight>()
+        .register::<crate::scene3d::Light3D>()
+        .register::<crate::scene3d::Environment3D>()
+        .register::<crate::daynight::DayNightCycle>()
+        .register::<crate::clouds::Clouds>()
+        .register::<crate::fog3d::FogVolume3D>()
+        .register::<crate::decal::Decal3D>()
+        .register::<crate::scene3d::PostProcess>()
+        .register::<crate::scene3d::ReflectionProbe3D>()
+        .register::<crate::scene3d::Animator3D>()
+        .register::<crate::physics3d::Rigidbody3D>()
+        .register::<crate::physics3d::BoxCollider3D>()
+        .register::<crate::physics3d::SphereCollider3D>()
+        .register::<crate::physics3d::CapsuleCollider3D>()
+        .register::<crate::physics3d::Joint3D>()
+        .register::<crate::physics3d::CharacterController3D>()
+        .register::<crate::physics3d::PlayerController3D>()
         .register::<physics::Rigidbody>()
         .register::<physics::BoxCollider>()
+        .register::<physics::CircleCollider>()
         .register::<physics::TilemapCollider>();
+    crate::ui::register(r);
 }
 
 /// How big an object's sprite draws, in world pixels: what an unsized

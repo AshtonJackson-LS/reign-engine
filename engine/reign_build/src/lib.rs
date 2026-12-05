@@ -25,6 +25,7 @@
 //! ([`project`]), opening it in a code editor ([`ide`]) and reading how far a
 //! build is ([`progress`]).
 
+pub mod diagnostics;
 pub mod ide;
 pub mod progress;
 pub mod project;

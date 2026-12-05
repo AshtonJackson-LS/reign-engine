@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn default_map_round_trips_and_knows_every_binding() {
         let map = InputMap::default();
-        assert_eq!(map.actions.len(), MAX_ACTIONS);
+        assert!(map.actions.len() <= MAX_ACTIONS);
         assert!(map.unknown_bindings().is_empty(), "{:?}", map.unknown_bindings());
         assert_eq!(InputMap::parse(&map.to_text()).unwrap(), map);
         // The first eight line up with the engine's buttons.
@@ -475,7 +475,10 @@ mod tests {
     #[test]
     fn too_many_actions_is_an_error() {
         let mut map = InputMap::default();
-        map.actions.push(Action { name: "Eleventh".into(), ..Action::default() });
+        while map.actions.len() <= MAX_ACTIONS {
+            let name = format!("Extra {}", map.actions.len());
+            map.actions.push(Action { name, ..Action::default() });
+        }
         assert!(InputMap::parse(&map.to_text()).is_err());
     }
 }

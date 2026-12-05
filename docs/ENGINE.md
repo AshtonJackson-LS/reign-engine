@@ -213,8 +213,62 @@ desyncing.
 
 ## The editor
 
-See the README's "Running the editor directly" section for running it. On
-the scene:
+See the README's "Running the editor directly" section for running it.
+
+**Tabs and layout.** The panels are tabs in a dock: drag a tab to move it,
+or its × to close it (every tab but Scene and Game, the two views). The
+**Window** menu lists every tab, ticked when open; choosing a closed one
+opens it where it belongs (asset tools with Scene, Hierarchy on the left,
+Inspector and Debug on the right, Project and Console underneath) and
+choosing an open one brings it to the front. **Reset Layout** goes back to
+the default: Scene and Game as tabs in the middle (Scene in front),
+Hierarchy left, Inspector right, Project and Console below. Drag Game out
+by its tab to see both side by side. Opening an asset in a closed tool (a
+tilemap, sprite sheet, animation, particle effect, lighting or material)
+opens that tab. The layout is saved per project in
+`.reign/editor-layout.ron` (the folder ignores itself in git) when it
+changes and on exit; a missing or unreadable file, or one with neither
+view, means the default layout, and one saved before Scene had its own tab
+gets Scene just before Game. Tabs are listed once, in `TABS` in
+`engine/reign_editor/src/layout.rs`: a new tab is a `Tab` variant plus a
+row there (title, default spot, closable, open by default).
+
+**Scene and Game.** As in Unity, the two views look through different
+cameras in every mode:
+
+- **Scene** always looks through the editor's own camera
+  (`EditorApp::draw_scene`), stopped, playing or paused. While the game
+  runs it shows the live scene with its gizmos: click an object to select
+  it (the Inspector shows its live values) and drag it to move it. Those
+  are play-time edits, which Stop discards. The camera controls work in
+  every mode, and the keys over the Scene view are always the editor's.
+- **Game** always shows the game's camera (`App::draw`). Stopped, that's
+  the scene as it would start, with nothing simulated. While it plays the
+  Game view has a blue outline, while paused an amber one. Its strip
+  picks the window shape (**Free Aspect** fills the tab; **Game window**
+  is Project Settings' window size, one pixel per pixel where it fits; 16:9
+  and 4:3 make a window that shape and the game letterboxes itself in it
+  as the exported game would), a **Scale** that magnifies the middle,
+  **Maximize on Play** (the Game view fills the editor below the toolbar
+  until Stop) and **Stats** (frames a second, the run's tick, objects).
+- **Play** brings Game to the front and gives it the keyboard; **Stop**
+  puts back whatever was in front before. The game gets keys, the mouse,
+  the wheel and pads only while it plays and the Game view is focused
+  (clicked last) or under the pointer, and never while the pointer is in
+  the Scene view (`game_view::game_gets_input`).
+- Both are drawn by the one renderer, which points its offscreen frame at
+  each view's texture in turn (`Session::draw_views` in `shell.rs`), and
+  only while that view's tab is showing: in one group, one view is drawn a
+  frame. The game ticks once a frame however many views draw it. Side by
+  side, the Scene view is drawn at the Game view's scale (and resized), so
+  the renderer never remakes its targets between the two; GPU occlusion
+  culling guesses from the other camera's last frame, which can cost a
+  little time but never hides anything.
+- In **Prefab Mode** the Scene view draws the prefab, and only the Scene
+  view draws (never the game's own frame); the Game view says to leave
+  Prefab Mode to play, and Play waits for the scene. See Prefabs below.
+
+On the scene:
 
 - **Hierarchy**: the scene as a tree. Select, toggle active, drag onto
   another object to reparent (keeping world position), drop on empty space
@@ -227,11 +281,11 @@ the scene:
   list ends with Create Component, which opens the Scripts → New Component
   dialog with the typed text as the name (an app says it can through
   `EditorApp::can_create_component` and `create_component`).
-- **Game view**, while not playing: click selects the topmost object under the
+- **Scene view**, in every mode: click selects the topmost object under the
   cursor (highest `z`, then drawn last), using its component bounds or a
   default 16 px box. Drag moves it, snapped to pixels; hold Ctrl to snap to
   the 16 px grid.
-- **Gizmos**: while stopped, the Scene view draws helper lines over the
+- **Gizmos**: the Scene view draws helper lines over the
   scene, unlit: each camera's view rectangle; collider outlines (boxes in
   green, triggers in blue, tilemaps' solid edges, one-way tops in yellow);
   each `Light2D`'s reach (dim when it's off) and a sun at the
@@ -398,7 +452,7 @@ sim-affecting asset.
 - **Project**: folder tree, thumbnail grid, search and type filter. Create,
   rename, move (drag onto a folder) and delete, always with the `.meta`;
   deleting something that other files refer to lists them first. Drag an
-  asset onto a handle field, or a sprite into the Game view to place it
+  asset onto a handle field, or a sprite into the Scene view to place it
   (`EditorApp::create_from_asset`; the standalone editor makes an object
   with a `SpriteRenderer` for a sprite or an `Image` for a texture). Selecting an
   asset shows it in the Inspector, with import settings, Apply and Revert.
@@ -525,10 +579,10 @@ it exercises lifecycle, messages, Systems and snapshot/replay anyway.
 - **`on_destroy`** just before a despawn through the command buffer
   removes the object (and for everything under it).
 - **`gizmos`** is not part of the tick. The editor's Scene view calls it
-  (through `Behaviours::draw_gizmos`) for every object while the game is
-  stopped, to collect lines in a `Gizmos` (`reign_scene`): a float,
-  world-pixel list of lines that is drawn over the frame, never in Play or
-  an exported game, and never part of the state.
+  (through `Behaviours::draw_gizmos`) for every object, stopped or
+  playing, to collect lines in a `Gizmos` (`reign_scene`): a float,
+  world-pixel list of lines that is drawn over the Scene view's frame, never
+  in the Game view or an exported game, and never part of the state.
 
 ### Stages and order
 
@@ -715,9 +769,19 @@ In the editor:
 - **Make a prefab:** drag an object from the Hierarchy onto a Project
   folder (or the empty space of the grid). The object becomes an instance.
 - **Prefab Mode:** double-click a prefab (or press Open on an instance).
-  The scene is set aside with its undo history; the prefab's objects take
-  its place in the Hierarchy and Inspector, drawn on a canvas in the Game
-  view. Ctrl+S saves the prefab; `< Scene` goes back. Play waits for the
+  The scene is set aside with its undo history and Scene-view camera; the
+  prefab's objects take its place in the Hierarchy and Inspector and are
+  drawn by the renderer in the Scene view, through a camera of Prefab
+  Mode's own, framed on the prefab (in 3D if it has 3D objects). The Scene
+  tools all work: select, move, the 3D handles, Focus, 2D / 3D, Reset view
+  (which frames the prefab again). New objects (Create, assets dropped in
+  the view) go under the prefab's root, since a prefab saves one root.
+  A bar over the Scene view names the prefab (`*` while unsaved), with
+  `< Scene` (back to the scene, its camera as it was, its instances
+  re-stamped), Save (also Ctrl+S) and **Auto Save** (on by default, for
+  the session: saves once each change is finished, not mid-drag or
+  mid-typing). The game's `sync_scene` doesn't run in Prefab Mode: outside
+  state is the game's and would land in the prefab. Play waits for the
   scene.
 - **Instances in the Inspector** show their prefab, with Select (the
   asset), Open, Apply All, Revert All and Unpack. Overridden fields are
@@ -726,6 +790,80 @@ In the editor:
   prefab is saved or hot reloaded, keeping their overrides (kept up to date
   on every edit). Objects a game instantiates at runtime pick up prefab
   changes the next time the game instantiates them.
+
+## UI (Canvas)
+
+`app/src/ui/` is a uGUI-style canvas system, built on `reign::ui`
+(`engine/reign_ui`): the layout maths on its own, with no scene or
+components — `Rect`, `Anchors` (a RectTransform's placement and its
+inverse), `scale_with_screen`, `row`/`column`/`grid`, `nearest` (what
+navigation moves to: in line first, then within 45 degrees, then the rest)
+and `nine_slice`. A game with its own loop can use `reign::ui` directly and
+send the mouse as the input frame's `Pointer`.
+Its components (`Canvas`,
+`RectTransform`, `UiImage`, `UiText`, `UiButton`, `UiToggle`, `UiSlider`,
+the three layout groups and `ContentSizeFitter`) are ordinary components in
+scene files, and layout is pure fixed-point maths:
+
+- **Layout** (`layout.rs`) takes the scene and a screen size and returns a
+  `UiLayout`: every element's rect in screen pixels (overlay canvases) or
+  world pixels (world canvases), parents first. A canvas's scale comes from
+  `Canvas::scale_for`; a `RectTransform`'s rect is its anchors placed in the
+  parent's rect plus `position`/`size`, moved so `pivot` is at the anchored
+  point; a layout group overrides its children's rects and a fitter its own
+  size. A slider's fill and handle are placed from its value, and an off
+  toggle's `check` is hidden by the tick.
+- **Input** never puts a float or a window size into the simulation. The host
+  (`host.rs`, `PointerHost`) lays out at its own window size, hit-tests the
+  cursor (overlay canvases first, then world ones through the camera) and
+  puts a `reign::core::Pointer` in the `InputFrame`: the selectable it is
+  over (object index + 1), how far across it in ten-thousandths, and the
+  button. That packs into the frame (now a `u128`), so replays, rollback and
+  peers see the same clicks whatever their windows. While the button is held
+  the pointer stays with what it pressed. `Keyboard::frame_with_ui` leaves
+  mouse-bound actions unpressed while the pointer is over UI.
+- **The tick** (`system.rs`) runs as the `"ui"` system, after `Start` and
+  before `FixedUpdate`, so messages it sends arrive in the same tick. Its
+  `EventSystem` (hover, press, selection, this tick's clicks and events)
+  lives in `World` and is hashed with it. Navigation lays out at the
+  canvas's `reference` size (`reference_layout`), never the window's, and
+  picks the nearest selectable in the pressed direction.
+- **Drawing** (`draw.rs`) puts overlay canvases on the renderer's
+  `Layer::Screen`, a pass over the whole window in window pixels after the
+  letterboxed game; world canvases draw at their object's `z` with the
+  sprites.
+- **Editing** (`edit.rs`, `engine/reign_editor/src/rect_tool.rs`) previews
+  overlay canvases in the Scene view at the project's window size, mapped
+  onto the camera's view; the rect tool moves, resizes and re-anchors
+  through `EditorApp::ui_rect`/`set_ui_rect`/`set_ui_anchors`, snapping to
+  whole canvas pixels. GameObject → UI items come from `CREATE_ITEMS`.
+- **Screens and flow.** A canvas's children with a `UiScreen` are its
+  screens (a title menu, settings, pause). One shows at a time: the
+  canvas's `start_screen`, else the first. `EventSystem::screens` holds each
+  canvas's stack (game state, so rollback and replays see it), and the tick
+  makes the top screen the only active one. A `UiButton`'s `action` is the
+  flow: `OpenScreen` (its `screen`), `Back`, `LoadScene` (its `scene`, a
+  scene asset; the runtime loads it at the end of the tick) or `Quit` (an
+  `Event::Quit`: the exported game closes, the editor stops Play). Opening a
+  screen already on the stack goes back to it. A canvas's `back_action`
+  (an input action, say `"Cancel"`) also goes back. With `navigation` on, a
+  newly shown screen selects its `first_selected` or its first control.
+  The button's message is still sent first, to its `target`, and a copy
+  goes to its canvas, so one script on the canvas hears every `"Click"`.
+  There is no separate flow asset: the flow is these fields, so `--set`
+  and the Inspector edit it too.
+- **The Canvas tab** (`engine/reign_editor/src/canvas_tab.rs`, Window →
+  Canvas, or double-click a canvas or element in the Hierarchy) has two
+  views. *Design* draws the canvas through a second renderer
+  (`Renderer::sibling`) at its reference resolution (or the game window's,
+  1920×1080 or 1024×768), one screen at a time, with the same rect tool as
+  the Scene view (snapping to the parent's edges and centre), anchor
+  presets and an Add menu. *Flow* shows the screens as boxes and each
+  button's action as an arrow: drag from a button to a screen to make it
+  open that screen, right-click for Back, Load Scene and Quit, and set the
+  start screen. Every change is a scene edit, so it undoes like any other.
+  UI prefabs open in Prefab Mode under a stand-in canvas
+  (`edit::preview_scene`), so they lay out and draw there too.
 
 ## Particle effects
 
@@ -771,6 +909,84 @@ back into the simulation, so they can't change a replay or an online game.
 Shape module gizmo (a cone's fan out to `reach(effect)`, a circle, a box,
 and the heading), placed and turned as particles are. The Particles tab's
 preview and the Scene view's gizmos both draw it.
+
+## Wind and swaying plants
+
+Wind is presentation, like particles: the simulation never reads it, nothing in rollback depends
+on it, and its maths runs in floats in the renderer. Components still keep to `Fx` and integers.
+
+- **Where it comes from.** `WindZone` components, up to 8 a frame (`Directional` along a
+  direction, or `Spherical` out from the object and fading at its `radius`, for a fan or a
+  blast), each with `main` strength, `turbulence`, and gusts that roll downwind. A scene without
+  zones has a gentle breeze. The renderer gets them as `reign::render::Wind`, and the shader's
+  `wind_at` and the CPU's `Wind::at` give the same answer, so particles, clouds and plants
+  agree.
+- **What sways.** A draw sways when its `MeshFlags::sway` is set: a `reign::render::Sway` with a
+  world `pivot`, the plant's `height` above it, `bend`, `flutter`, `stiffness`, `phase` and a
+  `SwayMask`. The app fills it in from:
+  1. a `WindSway` component on the object or any object above it, which wins; then
+  2. the `wind` of the material that part is drawn with (`MaterialWind` in `.material.ron`).
+
+  The pivot is the `WindSway` object's origin (else the renderer's own), and every renderer under
+  one `WindSway` shares it and its height (the tallest of them). A trunk, a canopy and their
+  levels of detail therefore bend as one plant. `Foliage` copies use their own roots.
+- **How it moves.** In the `WIND` shader code, a vertex `h` of the way up the plant (along the
+  model's own up) moves by a lean along the wind times `h²` (`h` for `Rigid`). The lean grows
+  with the wind's strength and gusts, rocks slowly about itself (slower and less the stiffer it
+  is), and drops the tip so the plant keeps about its length. Leaves add a quick shiver that
+  grows with distance from the trunk's axis, or with a painted vertex colour channel. The
+  pivot's position sets each plant's rhythm.
+- **On the GPU.** Each frame's sways go in a storage table, and an instance points at its entry
+  through its wind slot (a negative number), so instancing, GPU culling, Hi-Z and the resident
+  drawer carry it unchanged. A resident renderer works out its pivot and height when the scene
+  changes, and again only when its transforms move. Nothing runs per plant per frame. Culling
+  spheres and boxes are grown by the sway's reach.
+- **Cut-out leaves.** A material with `alpha_clip` draws after the solid meshes, first in a
+  depth-only prepass that tests its alpha, then shaded where the depth it left is equal (the
+  mesh shader's `@invariant` position keeps the two passes on the same pixels). The shading
+  never discards, so overlapping leaves are lit once per pixel, and solid meshes draw with a
+  shader whose alpha test is taken out, so tiled GPUs keep hiding what's behind them. Cut-outs
+  cast shadows through the same alpha test, so leaves throw leaf shapes rather than cards.
+- **Shadows.** A swaying plant's shadow sways in the nearest sun cascade only, which is redrawn
+  every frame while there are any. Farther cascades and spot lights' maps draw plants still, and
+  a plant's sway table entry is left out of the caster signature, so those maps stay cached.
+  Level-of-detail copies drawn only into shadows stand still. Grass `Foliage` swaying the old
+  way (its `wind` percent) still redraws every map.
+- **Interaction.** With `interactive`, a plant tilts away from the frame's benders about its
+  pivot: moving `Rigidbody3D`s and `FoliageBender`s, with their trails, exactly as interactive
+  grass does.
+- **2D.** A `SpriteRenderer` with a `WindSway` gets a shear: its top edge moves by
+  `wind::sprite_lean` (the shader's trunk sway in one dimension), and its bottom stays put.
+  `interactive` puts it on a spring that bodies push, as for 2D grass below.
+
+### 2D grass (`reign::foliage`)
+
+`reign_foliage` (re-exported as `reign::foliage`) is the 2D grass itself, so a game that draws
+with the renderer directly uses it the same way it uses `reign::water`:
+
+- `Grass::new(x, ground, w)` is a strip of blades, configured with `with_style(GrassStyle)`,
+  `with_art(BladeArt)` and `with_seed`. A `GrassStyle` holds `density` (blades per 16 pixels),
+  `blade` size, `scale`, `color`, `color_variation`, root `depth`, `front_share`, a `Plant` (`bend`,
+  `flutter`, `stiffness`), `interactive` and `regrow`. A `BladeArt` is a texture with blade
+  sprites, each rooted at its bottom edge. Without one it uses a built-in set.
+- Each frame: `set_wind(w)` (signed; a breeze is about 0.6), `touch(key, x, y, w, h)` for each
+  body nearby (the key lets it work out the body's speed), `cut(x, y, w, h)` for a swing (it
+  returns how many blades were cut), then `step(dt)`. Draw `draw_back` before the characters and
+  `draw_front` after them, each with the view's x range.
+- Each blade is a damped spring (`Spring`: ω = 10 + 20·stiffness, damping ratio 0.22, stepped at
+  most 1/120 s at a time). Its first step, or a step longer than 0.1 s, jumps straight to the
+  target. The target is `wind_lean` (the 3D trunk sway in one dimension) plus the strongest
+  `push` from a body. The renderer draws a blade as a sprite sheared by `sway_sprite`, and
+  shortens it as it leans so it keeps about its length. Cut blades show only their bottom
+  quarter and grow back with an ease.
+- The app's `Foliage2D` component wraps a `Grass` per object, in the view's drawing state. It is
+  grown again when the component, its position or its art changes. Its back blades draw at the
+  object's `z`, and its front blades at `front_z` as a 2D item of their own. Pushers are objects
+  with a non-static `Rigidbody` and a solid `BoxCollider` or `CircleCollider`, plus 2D
+  `FoliageBender`s (a square `radius × 16` pixels across). With `cut_on_trigger`, cutters are
+  trigger colliders that moved since the last frame. Headless renders draw a single frame, so a
+  `--screenshot` shows blades pushed and cut where the bodies are now, but not the trail behind
+  them.
 
 ## Combat data
 

@@ -13,9 +13,18 @@ reign_physics.workspace = true
 reign_scene.workspace = true
 reign_combat.workspace = true
 png.workspace = true
+zune-jpeg.workspace = true
+# Inflates the zlib-compressed arrays of binary FBX files.
+miniz_oxide.workspace = true
 serde.workspace = true
 ron.workspace = true
 log.workspace = true
+# The material extensions the importer maps onto `Material` (no new crates).
+gltf = { workspace = true, features = [
+    "KHR_materials_emissive_strength",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+] }
 notify = { version = "8", optional = true, default-features = false, features = ["macos_fsevent"] }
 
 [features]

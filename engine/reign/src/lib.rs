@@ -12,6 +12,9 @@
 //! | [`combat`] | `reign_combat` | Frame data, hitboxes, hitstop and screen shake. |
 //! | [`render`] | `reign_render` | The wgpu renderer and its post-effect chain. |
 //! | [`particles`] | `reign_particles` | Particle systems: plays and draws particle effect assets. |
+//! | [`water`] | `reign_water` | Reactive water: rippling, splashing, reflective surfaces. |
+//! | [`foliage`] | `reign_foliage` | 2D grass and plants that sway in the wind, part around bodies and can be cut. |
+//! | [`ui`] | `reign_ui` | UI layout in fixed point: anchors, canvas scaling, rows, grids, nine-slices, navigation. |
 //! | [`audio`] | `reign_audio` | PCM playback, spatial mixing and buses. |
 //! | [`net`] | `reign_net` | Rollback netcode over the deterministic simulation. |
 //! | [`assets`] | `reign_assets` | Asset decoding (PNG). |
@@ -28,8 +31,11 @@ pub use reign_combat as combat;
 pub use reign_core as core;
 #[cfg(feature = "editor")]
 pub use reign_editor as editor;
+pub use reign_foliage as foliage;
 pub use reign_net as net;
 pub use reign_particles as particles;
 pub use reign_physics as physics;
 pub use reign_render as render;
 pub use reign_scene as scene;
+pub use reign_ui as ui;
+pub use reign_water as water;

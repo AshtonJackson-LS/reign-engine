@@ -153,6 +153,11 @@ pub struct Player {
     audio: Audio,
     sprites: Sprites,
     background: reign::render::Color,
+    /// Escape freed the cursor; a click in the window takes it back.
+    cursor_freed: bool,
+    /// Whether the game wanted the cursor locked last frame: when it asks
+    /// again (a pause menu closing), Escape's freeing is forgotten.
+    wanted_lock: bool,
 }
 
 impl Player {
@@ -166,13 +171,15 @@ impl Player {
             audio: Audio::default(),
             sprites: Sprites::default(),
             background: crate::view::background(background),
+            cursor_freed: false,
+            wanted_lock: false,
         }
     }
 }
 
 impl App for Player {
     fn tick(&mut self, ctx: &mut TickCtx) {
-        let input = self.keyboard.frame(Some(ctx.pads()));
+        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene);
         let events = runtime::tick(
             &mut self.world,
             input,
@@ -181,7 +188,10 @@ impl App for Player {
             &self.registry,
             DB.get(),
         );
-        self.audio.play(events, DB.get());
+        if events.contains(&runtime::Event::Quit) {
+            ctx.exit();
+        }
+        self.audio.play(events, &self.world, DB.get());
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {
@@ -189,7 +199,31 @@ impl App for Player {
         self.sprites.draw_game(r, &self.world.scene, DB.get(), self.background);
     }
 
+    fn mouse_motion(&mut self, _ctx: &mut Ctx, dx: f64, dy: f64) {
+        if self.cursor_freed {
+            return;
+        }
+        self.keyboard.mouse_motion(dx, dy);
+    }
+
+    fn late_update(&mut self, ctx: &mut Ctx, _frame: &reign::app::Frame) {
+        let wanted = self.world.cursor_locked();
+        if wanted && !self.wanted_lock {
+            self.cursor_freed = false;
+        }
+        self.wanted_lock = wanted;
+        ctx.set_cursor_locked(wanted && !self.cursor_freed);
+    }
+
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let screen = ctx.renderer().screen_size();
+                self.keyboard.cursor(ctx.screen_point(position.x, position.y), screen);
+            }
+            WindowEvent::CursorLeft { .. } => self.keyboard.cursor(None, (0, 0)),
+            _ => {}
+        }
         // F11 switches between fullscreen and a window.
         if let WindowEvent::KeyboardInput { event: key, .. } = event
             && key.state == ElementState::Pressed
@@ -197,6 +231,16 @@ impl App for Player {
             && key.physical_key == PhysicalKey::Code(KeyCode::F11)
         {
             ctx.set_fullscreen(!ctx.is_fullscreen());
+        }
+        // Escape gives the cursor back; clicking in the window locks it again.
+        if let WindowEvent::KeyboardInput { event: key, .. } = event
+            && key.state == ElementState::Pressed
+            && key.physical_key == PhysicalKey::Code(KeyCode::Escape)
+        {
+            self.cursor_freed = true;
+        }
+        if let WindowEvent::MouseInput { state: ElementState::Pressed, .. } = event {
+            self.cursor_freed = false;
         }
         self.keyboard.event(event);
     }

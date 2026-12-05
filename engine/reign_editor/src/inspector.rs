@@ -37,10 +37,13 @@ fn join(prefix: &str, name: &str) -> String {
 }
 
 /// What the Inspector asked the editor to do, besides editing in place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// A label for the undo step the next change makes.
     Edit(String),
+    /// A RectTransform's anchor preset: set the UI element's anchors to
+    /// these (min, max), keeping it where it is (`EditorApp::set_ui_anchors`).
+    Anchors(ObjectId, [f32; 2], [f32; 2]),
     /// Something to do with the selected object's prefab.
     Prefab(PrefabAction),
     /// Add this tag to the project's tags (the object already has it).
@@ -178,6 +181,11 @@ pub fn inspector(
                 .default_open(true)
                 .show(ui, |ui| {
                     if let Some(value) = scene.component_mut(id, name) {
+                        if name == "RectTransform"
+                            && let Some((min, max)) = crate::rect_tool::anchor_presets(ui, value)
+                        {
+                            action = Some(Action::Anchors(id, min, max));
+                        }
                         fields_at(ui, value, &pick, (name, id), name);
                     }
                 });
@@ -194,12 +202,36 @@ pub fn inspector(
                     action = Some(Action::Edit(format!("Remove {name}")));
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Copy component").clicked() {
+                    COMPONENT_CLIPBOARD.with_borrow_mut(|c| *c = Some((scene.clone(), id, name)));
+                    ui.close();
+                }
+                let copied = COMPONENT_CLIPBOARD.with_borrow(|c| c.as_ref().map(|c| c.2));
+                if ui
+                    .add_enabled(copied == Some(name), egui::Button::new("Paste component values"))
+                    .clicked()
+                    && paste_component(scene, id)
+                {
+                    action = Some(Action::Edit(format!("Paste {name} values")));
+                    ui.close();
+                }
             });
-            open.header_response.on_hover_text("Right-click to reset or remove");
+            open.header_response.on_hover_text("Right-click to reset, remove, copy or paste");
         }
 
         if let (Some(path), Some(p)) = (pick.revert.borrow_mut().take(), prefab) {
             action = Some(Action::Prefab(PrefabAction::Revert(p.root, id, path)));
+        }
+        // A copied component this object lacks can go on as a new one.
+        let copied = COMPONENT_CLIPBOARD.with_borrow(|c| c.as_ref().map(|c| c.2));
+        if let Some(copied) = copied
+            && !scene.component_names(id).contains(&copied)
+        {
+            ui.add_space(8.0);
+            if ui.button(format!("Paste {copied} as new")).clicked() && paste_component(scene, id) {
+                action = Some(Action::Edit(format!("Paste {copied}")));
+            }
         }
         if let Some(registry) = registry {
             ui.add_space(8.0);
@@ -1016,4 +1048,18 @@ mod tests {
         assert_eq!(mask_summary(1 << 9, &names), "Layer 9");
         assert_eq!(mask_summary(0b11110, &names), "4 layers");
     }
+}
+
+thread_local! {
+    /// The component the Inspector's "Copy component" took: a snapshot of
+    /// its scene (cheap, the storages are shared), the object, and which.
+    static COMPONENT_CLIPBOARD: std::cell::RefCell<Option<(reign_scene::Scene, ObjectId, &'static str)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the copied component on `id`, replacing its own of that type.
+fn paste_component(scene: &mut reign_scene::Scene, id: ObjectId) -> bool {
+    COMPONENT_CLIPBOARD.with_borrow(|c| {
+        c.as_ref().is_some_and(|(src, from, name)| scene.copy_component_from(id, src, *from, name))
+    })
 }

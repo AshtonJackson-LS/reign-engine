@@ -7,6 +7,9 @@ members = [
     "engine/reign_combat",
     "engine/reign_render",
     "engine/reign_particles",
+    "engine/reign_water",
+    "engine/reign_foliage",
+    "engine/reign_ui",
     "engine/reign_net",
     "engine/reign_assets",
     "engine/reign_app",
@@ -37,6 +40,9 @@ reign_physics = { path = "engine/reign_physics" }
 reign_combat = { path = "engine/reign_combat" }
 reign_render = { path = "engine/reign_render" }
 reign_particles = { path = "engine/reign_particles" }
+reign_water = { path = "engine/reign_water" }
+reign_foliage = { path = "engine/reign_foliage" }
+reign_ui = { path = "engine/reign_ui" }
 reign_net = { path = "engine/reign_net" }
 reign_assets = { path = "engine/reign_assets" }
 reign_app = { path = "engine/reign_app" }
@@ -57,9 +63,18 @@ gilrs = "0.11"
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 erased-serde = "0.4"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+# zlib for FBX arrays (already built for `png`).
+miniz_oxide = "0.8"
+# Pure-Rust JPEG decoding for textures. `std` lets it pick SIMD at run time.
+zune-jpeg = { version = "0.4.21", default-features = false, features = ["std", "x86", "neon"] }
 
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 3
+
+# Decoding and shrinking textures is the bulk of opening a big scene.
+[profile.dev.package.reign_assets]
 opt-level = 3

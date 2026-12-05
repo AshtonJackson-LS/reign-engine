@@ -309,8 +309,11 @@ fn load_image(db: &AssetDb, guid: Guid) -> Option<RgbaImage> {
 
 /// `sprites/hero.png` and `_n` -> `sprites/hero_n.png`.
 fn sibling_path(texture_path: &str, suffix: &str) -> String {
+    // Maps are data and must stay exact, so they're PNG even beside a JPEG.
     match texture_path.rsplit_once('.') {
-        Some((stem, ext)) if !stem.ends_with('/') => format!("{stem}{suffix}.{ext}"),
+        Some((stem, ext)) if !ext.contains('/') && !stem.ends_with('/') => {
+            format!("{stem}{suffix}.png")
+        }
         _ => format!("{texture_path}{suffix}.png"),
     }
 }
@@ -1763,6 +1766,9 @@ mod tests {
         assert_eq!(sibling_path("hero.png", "_m"), "hero_m.png");
         assert_eq!(sibling_path("a.b/hero.png", "_n"), "a.b/hero_n.png");
         assert_eq!(sibling_path("noext", "_n"), "noext_n.png");
+        // A JPEG's maps are lossless PNGs beside it.
+        assert_eq!(sibling_path("art/wall.jpg", "_n"), "art/wall_n.png");
+        assert_eq!(sibling_path("a.b/noext", "_n"), "a.b/noext_n.png");
     }
 
     #[test]

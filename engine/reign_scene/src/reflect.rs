@@ -10,10 +10,11 @@
 //! `#[derive(Reflect)]` and `#[derive(Component)]` write these impls; the
 //! ones here cover the leaf types: integers, `bool`, [`Fx`], [`FxVec2`],
 //! [`Rgba8`], `String`, [`ObjectId`], `Option<T>`, `Vec<T>` and arrays.
+//! [`FxVec3`] reflects as a struct of three [`Fx`] fields.
 
 use std::any::Any;
 
-use reign_core::{Fx, FxVec2};
+use reign_core::{Fx, FxVec2, FxVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::ObjectId;
@@ -247,6 +248,37 @@ leaf!(FxVec2, FxVec2, "FxVec2");
 leaf!(Rgba8, Color, "Rgba8");
 leaf!(String, String, "String");
 leaf!(ObjectId, Object, "ObjectId");
+
+impl Reflect for FxVec3 {
+    fn type_name(&self) -> &'static str {
+        "FxVec3"
+    }
+    fn reflect_mut(&mut self) -> Mut<'_> {
+        Mut::Struct(self)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl ReflectStruct for FxVec3 {
+    fn fields(&self) -> &'static [FieldInfo] {
+        const FIELDS: [FieldInfo; 3] =
+            [FieldInfo::new("x", "Fx"), FieldInfo::new("y", "Fx"), FieldInfo::new("z", "Fx")];
+        &FIELDS
+    }
+    fn field_mut(&mut self, index: usize) -> Option<&mut dyn Reflect> {
+        match index {
+            0 => Some(&mut self.x),
+            1 => Some(&mut self.y),
+            2 => Some(&mut self.z),
+            _ => None,
+        }
+    }
+}
 
 impl<T: Reflect + Default> Reflect for Option<T> {
     fn type_name(&self) -> &'static str {
