@@ -6,8 +6,9 @@
 //! run's opaque meshes (and before its ambient occlusion, ocean and
 //! transparent meshes), each decal's box is drawn, its back faces only and
 //! with no depth test, so it covers every pixel whose surface could be
-//! inside it, even with the camera inside the box. For each pixel (each
-//! sample, when antialiased) the fragment shader:
+//! inside it, even with the camera inside the box. For each pixel the
+//! fragment shader (reading an antialiased depth's first sample, as the
+//! other passes that read it do; shading each sample broke on Windows):
 //!
 //! - reads the run's depth and works out where the surface is in the
 //!   world, and from the nearer of its neighbours either side, the
@@ -228,7 +229,7 @@ impl GpuDecal {
 /// shading, fog) and the decal code, reading depth single or multisampled.
 pub(crate) fn decal_shader(multisampled: bool) -> String {
     let (depth, sample) = if multisampled {
-        ("texture_depth_multisampled_2d", "i32(s)")
+        ("texture_depth_multisampled_2d", "0")
     } else {
         ("texture_depth_2d", "0")
     };

@@ -4971,7 +4971,8 @@ fn decal_lit(world: vec3<f32>, geometry: vec3<f32>, n: vec3<f32>, eye: vec3<f32>
 }
 
 @fragment
-fn fs_decal(in: DecalOut, @builtin(sample_index) s: u32) -> @location(0) vec4<f32> {
+fn fs_decal(in: DecalOut) -> @location(0) vec4<f32> {
+    let s = 0u;
     let d = decals[in.index];
     let camera = u32(d.params.w);
     let inverse = decal_views[camera];
