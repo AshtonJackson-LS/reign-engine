@@ -137,6 +137,8 @@ pub struct ReignEngine {
     was_playing: bool,
     /// Playing and not paused: only then may a script lock the cursor.
     unpaused: bool,
+    /// A UI button's Quit was clicked while playing: Stop.
+    quit_requested: bool,
     code: Code,
     /// The Project Settings dialog.
     settings: ProjectSettings,
@@ -145,8 +147,13 @@ pub struct ReignEngine {
     background: Color,
     layer_names: Vec<String>,
     tag_names: Vec<String>,
+    /// The game's window size from Project Settings, for the Game tab.
+    window_size: (u32, u32),
     scene_file: Option<PathBuf>,
     sprites: Sprites,
+    /// Textures for the Canvas tab's own renderer, which can't share
+    /// `sprites`' (each renderer owns its textures).
+    ui_sprites: Sprites,
     view_origin: (f32, f32),
     /// The game camera's zoom in that frame.
     view_zoom: f32,
@@ -191,6 +198,7 @@ impl ReignEngine {
         self.background = view::background(settings.background);
         self.layer_names = settings.layer_names();
         self.tag_names = settings.tag_names();
+        self.window_size = (settings.window.width, settings.window.height);
     }
 
     pub fn new(project: Project, scripts: Scripts, scene: Option<PathBuf>) -> Self {
@@ -207,13 +215,19 @@ impl ReignEngine {
             audio: Audio::default(),
             was_playing: false,
             unpaused: false,
+            quit_requested: false,
             code,
             settings: ProjectSettings::default(),
             background: view::background(crate::settings::DEFAULT_BACKGROUND),
             layer_names: Vec::new(),
             tag_names: Vec::new(),
+            window_size: {
+                let w = crate::settings::Window::default();
+                (w.width, w.height)
+            },
             scene_file: None,
             sprites: Sprites::default(),
+            ui_sprites: Sprites::default(),
             view_origin: (0.0, 0.0),
             view_zoom: 1.0,
             preview: Sprites::default(),
@@ -261,7 +275,7 @@ impl ReignEngine {
 
 impl App for ReignEngine {
     fn tick(&mut self, ctx: &mut TickCtx) {
-        let input = self.keyboard.frame(Some(ctx.pads()));
+        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene);
         let events = runtime::tick(
             &mut self.world,
             input,
@@ -270,6 +284,7 @@ impl App for ReignEngine {
             &self.registry,
             DB.get(),
         );
+        self.quit_requested |= events.contains(&runtime::Event::Quit);
         self.audio.play(events, &self.world, DB.get());
     }
 
@@ -287,7 +302,15 @@ impl App for ReignEngine {
         ctx.set_cursor_locked(self.unpaused && self.world.cursor_locked());
     }
 
-    fn event(&mut self, _ctx: &mut Ctx, event: &WindowEvent) {
+    fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let screen = ctx.renderer().screen_size();
+                self.keyboard.cursor(ctx.screen_point(position.x, position.y), screen);
+            }
+            WindowEvent::CursorLeft { .. } => self.keyboard.cursor(None, (0, 0)),
+            _ => {}
+        }
         self.keyboard.event(event);
     }
 }
@@ -382,6 +405,154 @@ impl EditorApp for ReignEngine {
         self.view_zoom
     }
 
+    fn game_window_size(&self) -> Option<(u32, u32)> {
+        Some(self.window_size)
+    }
+
+    fn ui_pick(&self, at: (f32, f32)) -> Option<ObjectId> {
+        crate::ui::edit::pick(&self.world.scene, self.window_size, at)
+    }
+
+    fn ui_rect(&self, object: ObjectId) -> Option<reign::editor::UiRect> {
+        let p = crate::ui::edit::placed(&self.world.scene, self.window_size, object)?;
+        Some(reign::editor::UiRect {
+            rect: p.rect,
+            parent: p.parent,
+            anchor_min: p.anchor_min,
+            anchor_max: p.anchor_max,
+            pivot: p.pivot,
+            in_group: p.in_group,
+        })
+    }
+
+    fn set_ui_rect(&mut self, object: ObjectId, rect: [f32; 4]) -> bool {
+        crate::ui::edit::set_rect(&mut self.world.scene, self.window_size, object, rect)
+    }
+
+    fn set_ui_anchors(&mut self, object: ObjectId, min: [f32; 2], max: [f32; 2]) -> bool {
+        crate::ui::edit::set_anchors(&mut self.world.scene, self.window_size, object, min, max)
+    }
+
+    fn ui_canvases(&self) -> Vec<reign::editor::UiCanvas> {
+        crate::ui::edit::canvases(&self.world.scene)
+            .into_iter()
+            .map(|(id, name, [w, h])| reign::editor::UiCanvas {
+                id,
+                name,
+                reference: (u32::from(w), u32::from(h)),
+            })
+            .collect()
+    }
+
+    fn ui_canvas_of(&self, object: ObjectId) -> Option<ObjectId> {
+        crate::ui::edit::top_canvas(&self.world.scene, object)
+    }
+
+    fn ui_screens(&self, canvas: ObjectId) -> (Vec<ObjectId>, Option<ObjectId>) {
+        let scene = &self.world.scene;
+        (crate::ui::screens_of(scene, canvas), crate::ui::start_screen(scene, canvas))
+    }
+
+    fn ui_design(
+        &self,
+        canvas: ObjectId,
+        screen: (u32, u32),
+        showing: Option<ObjectId>,
+    ) -> Vec<reign::editor::UiDesignElement> {
+        let scene = &self.world.scene;
+        crate::ui::edit::design(scene, canvas, screen, showing)
+            .into_iter()
+            .map(|e| reign::editor::UiDesignElement {
+                id: e.id,
+                parent: e.parent,
+                name: scene
+                    .name(e.id)
+                    .map_or_else(|| crate::ui::edit::STAND_IN.to_owned(), str::to_owned),
+                kind: e.kind.to_owned(),
+                rect: e.rect,
+                anchor_min: e.anchor_min,
+                anchor_max: e.anchor_max,
+                pivot: e.pivot,
+                in_group: e.in_group,
+                screen: e.screen,
+            })
+            .collect()
+    }
+
+    fn draw_ui_design(
+        &mut self,
+        r: &mut Renderer,
+        canvas: ObjectId,
+        showing: Option<ObjectId>,
+    ) -> bool {
+        let Some(db) = DB.get() else { return false };
+        self.ui_sprites.draw_ui_design(r, &self.world.scene, db, canvas, showing);
+        r.present(Color::rgba8(0, 0, 0, 0));
+        true
+    }
+
+    fn set_ui_design_rect(
+        &mut self,
+        canvas: ObjectId,
+        screen: (u32, u32),
+        showing: Option<ObjectId>,
+        object: ObjectId,
+        rect: [f32; 4],
+    ) -> bool {
+        let scene = &mut self.world.scene;
+        crate::ui::edit::set_design_rect(scene, canvas, screen, showing, object, rect)
+    }
+
+    fn set_ui_design_anchors(
+        &mut self,
+        canvas: ObjectId,
+        screen: (u32, u32),
+        showing: Option<ObjectId>,
+        object: ObjectId,
+        (min, max): ([f32; 2], [f32; 2]),
+    ) -> bool {
+        let scene = &mut self.world.scene;
+        crate::ui::edit::set_design_anchors(scene, canvas, screen, showing, object, min, max)
+    }
+
+    fn ui_flow(&self, canvas: ObjectId) -> Vec<reign::editor::UiFlowLink> {
+        use crate::ui::edit::FlowTarget as F;
+        use reign::editor::UiFlowTarget as T;
+        let scene = &self.world.scene;
+        crate::ui::edit::flow_links(scene, canvas)
+            .into_iter()
+            .map(|(button, screen, target)| reign::editor::UiFlowLink {
+                button,
+                name: scene.name(button).unwrap_or("Button").to_owned(),
+                screen,
+                target: match target {
+                    F::None => T::None,
+                    F::Screen(s) => T::Screen(s),
+                    F::Back => T::Back,
+                    F::Scene(g) => T::Scene(g),
+                    F::Quit => T::Quit,
+                },
+            })
+            .collect()
+    }
+
+    fn set_ui_flow(&mut self, button: ObjectId, target: reign::editor::UiFlowTarget) -> bool {
+        use crate::ui::edit::FlowTarget as F;
+        use reign::editor::UiFlowTarget as T;
+        let target = match target {
+            T::None => F::None,
+            T::Screen(s) => F::Screen(s),
+            T::Back => F::Back,
+            T::Scene(g) => F::Scene(g),
+            T::Quit => F::Quit,
+        };
+        crate::ui::edit::set_flow(&mut self.world.scene, button, target)
+    }
+
+    fn set_ui_start_screen(&mut self, screen: ObjectId) -> bool {
+        crate::ui::edit::set_start_screen(&mut self.world.scene, screen)
+    }
+
     fn draw_material_preview(
         &mut self,
         r: &mut Renderer,
@@ -403,9 +574,15 @@ impl EditorApp for ReignEngine {
             let (w, h) = view.size();
             let seen = [view.origin.0, view.origin.1, w, h];
             self.sprites.note_scene(self.world.scenes_entered());
-            self.sprites.refresh_probes_on_change = true;
+            // Stopped, things are moved by hand: probes follow. While the
+            // game runs (the Scene view shows it live) they're the game's.
+            self.sprites.refresh_probes_on_change = !self.was_playing;
             self.sprites.draw_objects(r, &self.world.scene, db, seen, view.camera3d());
             self.sprites.refresh_probes_on_change = false;
+            if !view.three_d {
+                // Overlay UI where the game shows it, over the camera's view.
+                self.sprites.draw_ui_in_scene(r, &self.world.scene, db, self.window_size);
+            }
         }
         let (w, h) = view.size();
         let seen = [view.origin.0, view.origin.1, w, h];
@@ -440,7 +617,12 @@ impl EditorApp for ReignEngine {
     }
 
     fn object_3d(&self, object: ObjectId) -> Option<([f32; 3], f32)> {
-        crate::scene3d::bounding_sphere(&self.world.scene, object)
+        let corners = crate::scene3d::world_box(&self.world.scene, object, DB.get())?;
+        Some(crate::scene3d::bounding_sphere_of_box(&corners))
+    }
+
+    fn box_3d(&self, object: ObjectId) -> Option<[[f32; 3]; 8]> {
+        crate::scene3d::world_box(&self.world.scene, object, DB.get())
     }
 
     fn move_3d(&mut self, object: ObjectId, begin: bool, offset: [f32; 3]) -> bool {
@@ -491,7 +673,9 @@ impl EditorApp for ReignEngine {
         if self.settings.take_edit_input() {
             self.code.open_input_dialog();
         }
-        self.code.toolbar_ui(ui, scene_file.as_deref())
+        let mut asked = self.code.toolbar_ui(ui, scene_file.as_deref());
+        asked.stop_play |= std::mem::take(&mut self.quit_requested);
+        asked
     }
 
     fn take_window_icon(&mut self) -> Option<reign::assets::RgbaImage> {
@@ -537,6 +721,8 @@ impl EditorApp for ReignEngine {
         items.push("2D Object/Physics/Static Platform".to_owned());
         items.push("2D Object/Tilemap".to_owned());
         items.push("2D Object/Text".to_owned());
+        items.push("2D Object/Grass".to_owned());
+        items.extend(crate::ui::edit::CREATE_ITEMS.iter().map(|&i| i.to_owned()));
         items.extend(crate::scene3d::CREATE_ITEMS.iter().map(|&i| i.to_owned()));
         items
     }
@@ -545,9 +731,22 @@ impl EditorApp for ReignEngine {
         if item == "2D Object/Tilemap" {
             return Some(self.create_tilemap(parent, at));
         }
+        if let Some(id) = crate::ui::edit::create(&mut self.world.scene, item, parent) {
+            return Some(id);
+        }
         if let Some(id) = crate::scene3d::create(&mut self.world.scene, item, parent) {
             // Where to find it in the 2D Scene view; 3D ignores it.
             self.world.scene.set_world_position(id, FxVec2::from_px(at.0, at.1));
+            return Some(id);
+        }
+        if item == "2D Object/Grass" {
+            let scene = &mut self.world.scene;
+            let id = match parent {
+                Some(p) => scene.spawn_child(p, "Grass"),
+                None => scene.spawn("Grass"),
+            };
+            scene.set_world_position(id, FxVec2::from_px(at.0, at.1));
+            scene.insert(id, crate::Foliage2D::default());
             return Some(id);
         }
         if item == "2D Object/Text" {

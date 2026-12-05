@@ -52,6 +52,8 @@ struct Sprite {
     @location(3) uv_max: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) crimson: vec2<f32>,
+    // How far the top edge leans sideways, in pixels.
+    @location(7) sway: f32,
 };
 
 struct VsOut {
@@ -70,7 +72,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite) -> VsOut {
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size) / VIEW * 2.0 - 1.0;
+    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     out.clip = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(s.uv_min, s.uv_max, c);
@@ -228,6 +230,8 @@ struct Sprite {
     @location(3) uv_max: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) crimson: vec2<f32>,
+    // How far the top edge leans sideways, in pixels.
+    @location(7) sway: f32,
 };
 
 struct VsOut {
@@ -245,7 +249,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite) -> VsOut {
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size) / VIEW * 2.0 - 1.0;
+    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     out.clip = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(s.uv_min, s.uv_max, c);
@@ -1065,6 +1069,8 @@ struct Frame {
 @group(0) @binding(12) var<storage, read> cluster_lights: array<u32>;
 // The scene's wind and what bends foliage (see WIND, added to this shader).
 @group(0) @binding(13) var<uniform> wind: Wind;
+// Each swaying plant's pivot and motion (see `Sway`, in WIND).
+@group(0) @binding(18) var<storage, read> sways: array<Sway>;
 // Volumetric clouds' noise (clouds.rs): where clouds are and their kind
 // (weather), their 3D shape, and the detail that erodes it.
 @group(0) @binding(14) var cloud_weather: texture_2d<f32>;
@@ -1135,7 +1141,9 @@ struct Instance {
 };
 
 struct VsOut {
-    @builtin(position) clip: vec4<f32>,
+    // Invariant: a cut-out's depth prepass and its shading must place every
+    // vertex identically, as the shading only draws where depth is equal.
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
@@ -1187,9 +1195,9 @@ fn place(v: Vertex, i: Instance) -> VsOut {
         vertex_tangent = s3 * vertex_tangent;
     }
     var world = model * vec4(position, 1.0);
-    if i.skin.y > 0.0 || i.skin.z > 0.0 {
+    if i.skin.y != 0.0 || i.skin.z > 0.0 {
         // Sways in the wind and parts round what pushes through it.
-        world = sway(position, world, model, i.skin);
+        world = sway(position, world, model, i.skin, v.color, 1.0);
     }
     var out: VsOut;
     out.clip = frame.cameras[camera].view_projection * world;
@@ -1630,6 +1638,19 @@ fn env_brdf(f0: vec3<f32>, roughness: f32, n_v: f32) -> vec3<f32> {
     return f0 * ab.x + ab.y;
 }
 
+// A cut-out's depth prepass: only whether the pixel is solid. Its shading
+// then draws where the depth is equal, with no discard, so the GPU can
+// still skip pixels hidden behind others (a discard stops that).
+@fragment
+fn fs_clip(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv * material.uv.xy + material.uv.zw;
+    let alpha = textureSample(base_map, material_sampler, uv).a * material.base_color.a * in.color.a;
+    if alpha < material.params.z {
+        discard;
+    }
+    return vec4(0.0);
+}
+
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = in.uv * material.uv.xy + material.uv.zw;
@@ -1638,9 +1659,11 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     let surface = textureSample(metallic_map, material_sampler, uv);
     let occluded = textureSample(occlusion_map, material_sampler, uv).r;
     let glow = material.emission.rgb * textureSample(emission_map, material_sampler, uv).rgb;
+    // CLIP BEGIN
     if material.params.z > 0.0 && base.a < material.params.z {
         discard;
     }
+    // CLIP END
     if material.params.w > 0.5 {
         return vec4(fogged(base.rgb + glow, in.world, in.eye, in.probing), coverage(base.a));
     }
@@ -2225,10 +2248,17 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 
 pub const SHADOW_CASTER: &str = r#"
 // Mesh depths as the sun sees them, for its shadow map.
-@group(0) @binding(0) var<uniform> light_view_projection: mat4x4<f32>;
+// The map's view, and whether plants swaying about a pivot sway in it (x is
+// 1: the nearest cascade) or stand still (so the rest stay cached).
+struct CasterView {
+    view_projection: mat4x4<f32>,
+    options: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> caster: CasterView;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 // The same wind as the mesh shader, so swaying foliage's shadows sway too.
 @group(0) @binding(2) var<uniform> wind: Wind;
+@group(0) @binding(3) var<storage, read> sways: array<Sway>;
 
 struct Instance {
     @location(5) model0: vec4<f32>,
@@ -2243,10 +2273,61 @@ struct Instance {
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
+    @location(4) color: vec4<f32>,
     @location(13) ids: vec4<u32>,
     @location(14) w: vec4<f32>,
     i: Instance,
 ) -> @builtin(position) vec4<f32> {
+    return place_caster(position, color, ids, w, i);
+}
+
+// A cut-out's material (leaves, grass, fences): its alpha test, so its
+// shadow has the holes it's drawn with. The first fields of the mesh
+// shader's own.
+struct Material {
+    base_color: vec4<f32>,
+    emission: vec4<f32>,
+    params: vec4<f32>,  // metallic, smoothness, alpha clip, unlit
+    uv: vec4<f32>,      // tiling, offset
+};
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var base_map: texture_2d<f32>;
+@group(1) @binding(3) var material_sampler: sampler;
+
+struct ClipOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+@vertex
+fn vs_clip(
+    @location(0) position: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(4) color: vec4<f32>,
+    @location(13) ids: vec4<u32>,
+    @location(14) w: vec4<f32>,
+    @location(12) tint: vec4<f32>,
+    i: Instance,
+) -> ClipOut {
+    var out: ClipOut;
+    out.clip = place_caster(position, color, ids, w, i);
+    out.uv = uv;
+    out.alpha = color.a * tint.a;
+    return out;
+}
+
+@fragment
+fn fs_clip(in: ClipOut) {
+    let uv = in.uv * material.uv.xy + material.uv.zw;
+    let alpha = textureSample(base_map, material_sampler, uv).a * in.alpha * material.base_color.a;
+    if alpha < material.params.z {
+        discard;
+    }
+}
+
+// Where a vertex lands in the map.
+fn place_caster(position: vec3<f32>, color: vec4<f32>, ids: vec4<u32>, w: vec4<f32>, i: Instance) -> vec4<f32> {
     if i.normal1.w < 0.5 {
         // Doesn't cast: put it out of the map's depth range.
         return vec4(0.0, 0.0, -2.0, 1.0);
@@ -2260,10 +2341,10 @@ fn vs_main(
     }
     let model = mat4x4<f32>(i.model0, i.model1, i.model2, i.model3);
     var world = model * vec4(p, 1.0);
-    if i.skin.y > 0.0 || i.skin.z > 0.0 {
-        world = sway(p, world, model, i.skin);
+    if i.skin.y != 0.0 || i.skin.z > 0.0 {
+        world = sway(p, world, model, i.skin, color, caster.options.x);
     }
-    let clip = light_view_projection * world;
+    let clip = caster.view_projection * world;
     // Things behind the box still cast onto what's in it: clamp them to
     // its near face rather than clipping them away.
     return vec4(clip.xy, max(clip.z, 0.0), clip.w);
@@ -2851,6 +2932,8 @@ struct Sprite {
     @location(3) uv_max: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) crimson: vec2<f32>,
+    // How far the top edge leans sideways, in pixels.
+    @location(7) sway: f32,
 };
 
 struct VsOut {
@@ -2867,7 +2950,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite, @location(6) depth: f32) ->
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size) / VIEW * 2.0 - 1.0;
+    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     // A sprite with no depth folds to a point off screen: nothing drawn.
     out.clip = select(vec4(ndc.x, -ndc.y, 0.0, 1.0), vec4(2.0, 2.0, 0.0, 1.0), depth < 0.0);
@@ -3003,45 +3086,142 @@ fn wind_at(p: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
-// A foliage vertex (`local`, placed at `world` by `model`) bent: parted
-// round the benders near its root if `skin.z` is 1, then swayed by the
-// wind as far as `skin.y` (its flexibility, 0 to 1) lets it.
-fn sway(local: vec3<f32>, world_in: vec4<f32>, model: mat4x4<f32>, skin: vec4<f32>) -> vec4<f32> {
+// One plant swaying about its pivot (`MeshFlags::sway`).
+struct Sway {
+    pivot: vec4<f32>,   // xyz in the world, height
+    motion: vec4<f32>,  // bend, flutter, stiffness, mask code + phase
+};
+
+// `world` tilted away from the frame's benders about `root`: almost flat
+// within half a bender's radius, standing again at its edge.
+fn part(world_in: vec4<f32>, root: vec3<f32>) -> vec4<f32> {
+    var world = world_in;
+    var tilt = vec2(0.0);
+    let count = min(u32(wind.counts.y), 64u);
+    for (var n = 0u; n < count; n++) {
+        let b = wind.benders[n];
+        let s = wind.strengths[n / 4u][n % 4u];
+        let off = root.xz - b.xz;
+        let d = length(off);
+        let above = b.y - root.y;
+        if d < b.w && above > -0.5 * b.w && above < 1.5 * b.w + 0.5 {
+            let g = clamp(2.0 - 2.0 * d / b.w, 0.0, 1.0);
+            let away = select(vec2(1.0, 0.0), off / d, d > 1e-4);
+            tilt += away * s * g * (2.0 - g);
+        }
+    }
+    let amount = length(tilt);
+    if amount > 1e-4 {
+        let angle = min(amount, 1.0) * 1.35;
+        let rel = world.xyz - root;
+        let up = rel.y;
+        let way = tilt / amount;
+        world = vec4(
+            world.x + way.x * up * sin(angle),
+            root.y + up * cos(angle),
+            world.z + way.y * up * sin(angle),
+            world.w,
+        );
+    }
+    return world;
+}
+
+// A plant's vertex at `world_in` swayed about its pivot, as Unity's tree
+// wind and Unreal's foliage materials do it: the trunk leans along the wind
+// (gusts and all) and rocks about that lean, more the higher up, slower and
+// less the stiffer it is; leaves and branch tips flutter quickly on top,
+// more the farther they are from the trunk (or as a vertex colour paints
+// them). The pivot sets each plant's rhythm, so neighbours differ.
+fn sway_plant(
+    world_in: vec4<f32>,
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    s: Sway,
+    interactive: bool,
+) -> vec4<f32> {
+    var world = world_in;
+    let pivot = s.pivot.xyz;
+    let tall = max(s.pivot.w, 1e-3);
+    if interactive {
+        world = part(world, pivot);
+    }
+    let up = normalize(model[1].xyz);
+    let rel = world_in.xyz - pivot;
+    let above = dot(rel, up);
+    if above <= 0.0 {
+        return world;
+    }
+    let h = min(above / tall, 1.5);
+    let code = floor(s.motion.w);
+    let t = wind.counts.z;
+    let spot = fract(sin(dot(pivot.xz, vec2(12.9898, 78.233))) * 43758.5453);
+    let phase = (fract(s.motion.w) + spot) * WIND_TAU;
+    // The wind at the pivot, across the plant; a breeze without zones.
+    var w = select(vec3(0.6, 0.0, 0.25), wind_at(pivot), wind.counts.w > 0.5);
+    w -= up * dot(w, up);
+    let strength = min(length(w), 4.0);
+    if strength < 1e-4 {
+        return world;
+    }
+    let way = w / length(w);
+    let side = cross(up, way);
+    let stiff = s.motion.z;
+    // The trunk: a lean along the wind, rocking slowly about it.
+    let rate = mix(1.6, 0.55, stiff);
+    let rock = 0.6 * sin(t * rate + phase) + 0.25 * sin(t * rate * 2.13 + phase * 1.7);
+    let sideways = 0.3 * sin(t * rate * 0.77 + phase * 2.3);
+    let lean = strength * s.motion.x * (1.0 - 0.75 * stiff) * 0.07;
+    let tilt = way * lean * (0.7 + 0.45 * rock) + side * lean * sideways;
+    // Rigid: one lean for the whole model; else bending up the trunk.
+    let bend = select(h * h, h, code > 4.5);
+    var offset = tilt * tall * bend;
+    // The tip drops as it leans, so it keeps about its length.
+    let l = length(offset);
+    offset -= up * min(l * l / (2.0 * above), l);
+    // Leaves and twigs: a quick shiver, each corner a little out of step.
+    if code < 4.5 && s.motion.y > 0.0 {
+        let radial = length(rel - up * above);
+        var leaf = clamp(radial / (0.35 * tall), 0.0, 1.0) * min(h * 1.5, 1.0);
+        if code > 0.5 {
+            leaf = color[min(u32(code) - 1u, 3u)];
+        }
+        let quick = t * (7.0 + 4.0 * strength) * mix(1.0, 0.7, stiff);
+        let own = dot(world_in.xyz, vec3(1.9, 2.7, 1.3)) + phase;
+        let shiver = 0.6 * sin(quick + own) + 0.4 * sin(quick * 1.73 + own * 1.31);
+        let amount = s.motion.y * leaf * (0.15 + 0.35 * strength) * 0.02 * tall;
+        offset += (up * 0.5 + way * 0.6 + side * (0.4 * sin(own))) * shiver * amount;
+    }
+    return vec4(world.xyz + offset, world.w);
+}
+
+// A vertex (`local`, placed at `world` by `model`, coloured `color`) moved
+// by the wind. A negative `skin.y` is a plant swaying about a pivot (entry
+// -1 - skin.y of `sways`), drawn still unless `full` is 1 (far shadow
+// cascades). Otherwise it's foliage: parted round the benders near its
+// root if `skin.z` is 1, then swayed as far as `skin.y` (its flexibility,
+// 0 to 1) lets it.
+fn sway(
+    local: vec3<f32>,
+    world_in: vec4<f32>,
+    model: mat4x4<f32>,
+    skin: vec4<f32>,
+    color: vec4<f32>,
+    full: f32,
+) -> vec4<f32> {
+    if skin.y < 0.0 {
+        if full < 0.5 {
+            return world_in;
+        }
+        let s = sways[u32(-skin.y) - 1u];
+        return sway_plant(world_in, model, color, s, skin.z > 0.5);
+    }
     var world = world_in;
     let root = model[3].xyz;
     let height = max(local.y, 0.0);
     let tall = height * length(model[1].xyz);
     let t = wind.counts.z;
     if skin.z > 0.5 && tall > 0.0 {
-        // Each bender tilts the copy away from it about its root: almost
-        // flat within half its radius, standing again at its edge.
-        var tilt = vec2(0.0);
-        let count = min(u32(wind.counts.y), 64u);
-        for (var n = 0u; n < count; n++) {
-            let b = wind.benders[n];
-            let s = wind.strengths[n / 4u][n % 4u];
-            let off = root.xz - b.xz;
-            let d = length(off);
-            let above = b.y - root.y;
-            if d < b.w && above > -0.5 * b.w && above < 1.5 * b.w + 0.5 {
-                let g = clamp(2.0 - 2.0 * d / b.w, 0.0, 1.0);
-                let away = select(vec2(1.0, 0.0), off / d, d > 1e-4);
-                tilt += away * s * g * (2.0 - g);
-            }
-        }
-        let amount = length(tilt);
-        if amount > 1e-4 {
-            let angle = min(amount, 1.0) * 1.35;
-            let rel = world.xyz - root;
-            let up = rel.y;
-            let way = tilt / amount;
-            world = vec4(
-                world.x + way.x * up * sin(angle),
-                root.y + up * cos(angle),
-                world.z + way.y * up * sin(angle),
-                world.w,
-            );
-        }
+        world = part(world, root);
     }
     if skin.y <= 0.0 {
         return world;

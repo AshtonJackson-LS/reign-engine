@@ -34,6 +34,11 @@
 //!   (colours made linear), added after lighting. A map with the default
 //!   black `emission` shows nothing.
 //!
+//! - **Wind**: with `wind: Some((...))`, every model drawn with the material
+//!   sways in the scene's wind about its object's origin, like the wind
+//!   on Unity's foliage shaders: see [`MaterialWind`]. A `WindSway`
+//!   component on the object (or one above it) overrides it.
+//!
 //! Textures are referenced by GUID like every other asset reference, so
 //! `reign-assets check` (and `--check`) report a material whose texture is
 //! gone. Materials are presentation only.
@@ -72,6 +77,56 @@ pub enum MetallicChannels {
     /// glTF's `metallicRoughnessTexture`: blue is metallic, green is
     /// roughness (1 - smoothness).
     Gltf,
+}
+
+/// Which of a model's corners sway how much in the wind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindMask {
+    /// From the shape: corners bend more the higher they are above the
+    /// pivot and flutter more the farther they are from the trunk.
+    #[default]
+    Auto,
+    /// The vertex colours' red channel (0 still to 1 free) scales the
+    /// flutter, as many model packs paint it.
+    Red,
+    Green,
+    Blue,
+    Alpha,
+    /// The whole model leans as one, without flutter.
+    Rigid,
+}
+
+/// How models drawn with a material sway in the wind (see the
+/// [module docs](self)). Every field has a default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialWind {
+    /// How far the trunk bends: 1 is a tree in a breeze, 2 a grass clump.
+    pub bend: f32,
+    /// How much leaves and tips flutter: 1 is a light shiver, 0 none.
+    pub flutter: f32,
+    /// 0 to 1: stiffer plants rock more slowly and less far.
+    pub stiffness: f32,
+    pub mask: WindMask,
+    /// How tall the plants are, in the model's units; 0 measures each
+    /// model.
+    pub height: f32,
+    /// Pushed aside by what moves through it (`FoliageBender`s and moving
+    /// bodies), like interactive grass.
+    pub interactive: bool,
+}
+
+impl Default for MaterialWind {
+    fn default() -> Self {
+        MaterialWind {
+            bend: 1.0,
+            flutter: 1.0,
+            stiffness: 0.5,
+            mask: WindMask::Auto,
+            height: 0.0,
+            interactive: false,
+        }
+    }
 }
 
 /// A material: a `*.material.ron` file.
@@ -119,6 +174,8 @@ pub struct Material {
     pub offset: [f32; 2],
     /// Draws back faces too (leaves, cloth, flat cards).
     pub double_sided: bool,
+    /// Sways in the wind: leaves, grass, palms. None stands still.
+    pub wind: Option<MaterialWind>,
 }
 
 impl Default for Material {
@@ -142,6 +199,7 @@ impl Default for Material {
             tiling: [1.0, 1.0],
             offset: [0.0, 0.0],
             double_sided: false,
+            wind: None,
         }
     }
 }
@@ -192,6 +250,16 @@ mod tests {
     }
 
     #[test]
+    fn a_material_sways_only_when_it_says_so_and_each_setting_has_a_default() {
+        assert_eq!(load("()").unwrap().wind, None, "still by default");
+        let m = load("(wind: Some((bend: 2.5, mask: Red, interactive: true)))").unwrap();
+        let w = m.wind.expect("it sways");
+        assert_eq!((w.bend, w.flutter, w.stiffness, w.height), (2.5, 1.0, 0.5, 0.0));
+        assert_eq!((w.mask, w.interactive), (WindMask::Red, true));
+        assert_eq!(load(&m.to_ron()).unwrap(), m, "it round-trips");
+    }
+
+    #[test]
     fn materials_round_trip_with_handles_as_guids() {
         let m = Material {
             shader: MaterialShader::Unlit,
@@ -212,6 +280,7 @@ mod tests {
             tiling: [2.0, 3.0],
             offset: [0.5, -0.5],
             double_sided: true,
+            wind: Some(MaterialWind { flutter: 0.0, mask: WindMask::Rigid, ..Default::default() }),
         };
         let text = m.to_ron();
         assert!(text.contains("base_map: \"00000000000000000000000000000abc\""), "{text}");

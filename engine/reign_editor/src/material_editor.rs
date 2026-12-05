@@ -356,6 +356,54 @@ fn settings(ui: &mut Ui, db: &AssetDb, m: &mut Material) {
         ui.label("Double Sided").on_hover_text("Draws the backs of faces too (leaves, cloth)");
         ui.checkbox(&mut m.double_sided, "");
         ui.end_row();
+
+        ui.label("Wind").on_hover_text(
+            "Models drawn with it sway in the scene's wind about their origin (leaves, grass, \
+             palms); a WindSway component on the object overrides it",
+        );
+        let mut sways = m.wind.is_some();
+        if ui.checkbox(&mut sways, "").changed() {
+            m.wind = sways.then(reign_assets::MaterialWind::default);
+        }
+        ui.end_row();
+        if let Some(w) = &mut m.wind {
+            ui.label("  Bend").on_hover_text("How far the trunk bends: 1 a tree, 2 a grass clump");
+            ui.add(egui::Slider::new(&mut w.bend, 0.0..=4.0));
+            ui.end_row();
+            ui.label("  Flutter").on_hover_text("How much leaves and tips shiver; 0 none");
+            ui.add(egui::Slider::new(&mut w.flutter, 0.0..=4.0));
+            ui.end_row();
+            ui.label("  Stiffness").on_hover_text("Stiffer plants rock more slowly and less far");
+            ui.add(egui::Slider::new(&mut w.stiffness, 0.0..=1.0));
+            ui.end_row();
+            ui.label("  Mask").on_hover_text(
+                "Which corners move: worked out from the shape, painted in a vertex colour \
+                 channel, or the whole model rigidly",
+            );
+            use reign_assets::WindMask;
+            egui::ComboBox::from_id_salt("material wind mask")
+                .selected_text(format!("{:?}", w.mask))
+                .show_ui(ui, |ui| {
+                    for mask in [
+                        WindMask::Auto,
+                        WindMask::Red,
+                        WindMask::Green,
+                        WindMask::Blue,
+                        WindMask::Alpha,
+                        WindMask::Rigid,
+                    ] {
+                        ui.selectable_value(&mut w.mask, mask, format!("{mask:?}"));
+                    }
+                });
+            ui.end_row();
+            ui.label("  Height")
+                .on_hover_text("How tall the plants are, in model units; 0 measures each");
+            ui.add(egui::DragValue::new(&mut w.height).range(0.0..=1000.0).speed(0.05));
+            ui.end_row();
+            ui.label("  Interactive").on_hover_text("Pushed aside by what moves through it");
+            ui.checkbox(&mut w.interactive, "");
+            ui.end_row();
+        }
     });
 }
 

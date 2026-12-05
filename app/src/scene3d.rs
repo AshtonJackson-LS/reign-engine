@@ -1389,6 +1389,73 @@ pub fn bounding_sphere(scene: &Scene, id: ObjectId) -> Option<([f32; 3], f32)> {
     Some((centre.to_array(), radius * stretch))
 }
 
+/// The box round what `id` draws, in its own space (min, max): a model's
+/// corners from `db`, a shape's own size, or a small box for an empty or a
+/// camera. `None` for an object that isn't 3D.
+pub fn local_bounds(
+    scene: &Scene,
+    id: ObjectId,
+    db: Option<&reign::assets::AssetDb>,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mesh = scene.get::<MeshRenderer>(id);
+    if mesh.is_none() && scene.get::<Transform3D>(id).is_none() {
+        return None;
+    }
+    let model = mesh
+        .filter(|m| !m.mesh.is_none())
+        .and_then(|m| db?.load(m.mesh).ok())
+        .filter(|asset| !asset.positions.is_empty());
+    if let Some(asset) = model {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &asset.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        return Some((lo, hi));
+    }
+    Some(match mesh.map(|m| m.shape) {
+        Some(Shape::Cube | Shape::Sphere) => ([-0.5; 3], [0.5; 3]),
+        Some(Shape::Plane) => ([-5.0, 0.0, -5.0], [5.0, 0.0, 5.0]),
+        Some(Shape::Grass) => ([-0.3, 0.0, -0.3], [0.3, 0.6, 0.3]),
+        None => ([-0.25; 3], [0.25; 3]),
+    })
+}
+
+/// The eight corners of [`local_bounds`]' box in the world.
+pub fn world_box(
+    scene: &Scene,
+    id: ObjectId,
+    db: Option<&reign::assets::AssetDb>,
+) -> Option<[[f32; 3]; 8]> {
+    let (lo, hi) = local_bounds(scene, id, db)?;
+    let world = world_matrix(scene, id);
+    Some(std::array::from_fn(|i| {
+        let pick = |k: usize| if i >> k & 1 == 0 { lo[k] } else { hi[k] };
+        world.transform_point(Vec3::new(pick(0), pick(1), pick(2))).to_array()
+    }))
+}
+
+/// A sphere round [`world_box`]: for focusing on and picking a model by
+/// its real size.
+pub fn bounding_sphere_of_box(corners: &[[f32; 3]; 8]) -> ([f32; 3], f32) {
+    let mut centre = [0.0f32; 3];
+    for c in corners {
+        for k in 0..3 {
+            centre[k] += c[k] / 8.0;
+        }
+    }
+    let radius = corners
+        .iter()
+        .map(|c| {
+            ((c[0] - centre[0]).powi(2) + (c[1] - centre[1]).powi(2) + (c[2] - centre[2]).powi(2))
+                .sqrt()
+        })
+        .fold(0.0, f32::max);
+    (centre, radius.max(0.05))
+}
+
 /// Which 3D gizmos the Scene view draws.
 #[derive(Clone, Copy, Debug)]
 pub struct Gizmos3D {
@@ -1506,6 +1573,71 @@ pub fn draw_gizmos(
         }
     }
     if show.lights {
+        // Wind: each zone's way as arrows (a Directional zone's in a small
+        // fan of three, a Spherical one's pointing out round its reach),
+        // longer the stronger it blows; each swaying plant's pivot and the
+        // height it bends over.
+        let teal = Color::rgba8(120, 230, 200, 220);
+        let arrow = |from: Vec3, way: Vec3, length: f32| {
+            let to = from + way * length;
+            let side =
+                if way.y.abs() < 0.9 { way.cross(Vec3::Y) } else { way.cross(Vec3::X) }.normalize();
+            let head = length.min(1.0) * 0.3;
+            [
+                (from, to),
+                (to, to - way * head + side * head * 0.6),
+                (to, to - way * head - side * head * 0.6),
+            ]
+        };
+        let wind_sources = crate::wind::sources(scene);
+        for ((id, zone), source) in scene.iter::<crate::wind::WindZone>().zip(&wind_sources) {
+            if !shown(id) {
+                continue;
+            }
+            let length = 1.0 + source.main.abs().min(10.0) * 0.5;
+            if source.spherical {
+                let r = source.radius.max(0.1);
+                for way in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z, Vec3::Y] {
+                    for (a, b) in
+                        arrow(source.position + way * (r * 0.15), way, (r * 0.35).min(length))
+                    {
+                        line(a, b, teal);
+                    }
+                    line(source.position + way * (r * 0.95), source.position + way * r, teal);
+                }
+            } else {
+                let d = source.direction;
+                let side =
+                    if d.y.abs() < 0.9 { d.cross(Vec3::Y) } else { d.cross(Vec3::X) }.normalize();
+                for offset in [-0.6, 0.0, 0.6] {
+                    for (a, b) in
+                        arrow(source.position + side * offset - d * (length * 0.5), d, length)
+                    {
+                        line(a, b, teal);
+                    }
+                }
+            }
+            // Gusts and turbulence as a faint cross-wind tick.
+            if zone.turbulence > reign::core::Fx::ZERO {
+                let faint = Color::rgba8(120, 230, 200, 110);
+                let p = source.position + Vec3::Y * 0.3;
+                line(p - Vec3::X * 0.3, p + Vec3::X * 0.3, faint);
+                line(p - Vec3::Z * 0.3, p + Vec3::Z * 0.3, faint);
+            }
+        }
+        let green = Color::rgba8(150, 230, 110, 200);
+        for (id, sway) in scene.iter::<crate::wind::WindSway>().filter(|(id, _)| shown(*id)) {
+            let m = world_matrix(scene, id);
+            let pivot = m.transform_point(Vec3::ZERO);
+            let up = m.transform_vector(Vec3::Y);
+            let up = if up.length() > 1e-6 { up.normalize() } else { Vec3::Y };
+            let set = sway.height.to_f32();
+            let tall = if set > 0.0 { set * m.transform_vector(Vec3::Y).length() } else { 1.0 };
+            for axis in [Vec3::X, Vec3::Z] {
+                line(pivot - axis * 0.2, pivot + axis * 0.2, green);
+            }
+            line(pivot, pivot + up * tall, green);
+        }
         // Each reflection probe's box, in pale blue.
         let blue = Color::rgba8(150, 210, 255, 160);
         for (id, probe) in scene.iter::<ReflectionProbe3D>().filter(|(id, _)| shown(*id)) {
@@ -1705,9 +1837,10 @@ fn clip_line(view_projection: &Mat4, a: Vec3, b: Vec3) -> Option<((f32, f32), (f
 
 /// The camera's post-processing, like a Unity Volume with its overrides:
 /// depth of field, tonemapping, white balance, chromatic aberration and
-/// lens distortion, over the whole frame, 2D and 3D alike. It needs no
-/// camera: put it on any object. The first active one counts. Bloom,
-/// grading and the vignette are the scene's lighting settings.
+/// lens distortion, bloom, colour grading, the vignette and film grain,
+/// over the whole frame, 2D and 3D alike. It needs no camera: put it on
+/// any object. The first active one counts. Scripts can change its fields
+/// every tick for effects (a flash of aberration when a gun fires).
 ///
 /// Depth of field needs depths: meshes have their own; 2D sprites get one
 /// from their `z` with `layer_blur` (the focus layer at the focus
@@ -1776,6 +1909,27 @@ pub struct PostProcess {
     pub distortion_scale: Fx,
     /// Colours the bloom.
     pub bloom_tint: Rgba8,
+    /// How much bright light glows past its edges: 0 is off.
+    #[reflect(range(0, 4))]
+    pub bloom: Fx,
+    /// Brightness where bloom starts, in linear light.
+    #[reflect(range(0, 4))]
+    pub bloom_threshold: Fx,
+    /// Multiplies the light before tonemapping: above 1 brighter.
+    #[reflect(range(0, 8))]
+    pub exposure: Fx,
+    /// 0 grey, 1 as drawn, above 1 more vivid.
+    #[reflect(range(0, 3))]
+    pub saturation: Fx,
+    /// Around mid grey: 1 as drawn.
+    #[reflect(range(0, 3))]
+    pub contrast: Fx,
+    /// Darkens the corners: 0 none.
+    #[reflect(range(0, 2))]
+    pub vignette: Fx,
+    /// Film grain: 0 none.
+    #[reflect(range(0, 1))]
+    pub grain: Fx,
 }
 
 /// How a [`PostProcess`] blurs what's out of focus.
@@ -1838,7 +1992,27 @@ impl Default for PostProcess {
             lens_distortion: Fx::ZERO,
             distortion_scale: Fx::ONE,
             bloom_tint: Rgba8::rgb(255, 255, 255),
+            bloom: Fx::ZERO,
+            bloom_threshold: Fx::ONE,
+            exposure: Fx::ONE,
+            saturation: Fx::ONE,
+            contrast: Fx::ONE,
+            vignette: Fx::from_subpx(0, 141),
+            grain: Fx::ZERO,
         }
+    }
+}
+
+impl PostProcess {
+    /// Puts its bloom, grading, vignette and grain into the frame's lighting.
+    pub fn grade(&self, lighting: &mut reign::render::Lighting) {
+        lighting.bloom = self.bloom.to_f32().max(0.0);
+        lighting.bloom_threshold = self.bloom_threshold.to_f32().max(0.0);
+        lighting.exposure = self.exposure.to_f32().max(0.0);
+        lighting.saturation = self.saturation.to_f32().max(0.0);
+        lighting.contrast = self.contrast.to_f32().max(0.0);
+        lighting.vignette = self.vignette.to_f32().max(0.0);
+        lighting.grain = self.grain.to_f32().max(0.0);
     }
 }
 

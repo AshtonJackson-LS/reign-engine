@@ -32,11 +32,17 @@ pub struct TextureSettings {
     /// for sprite sheets, whose sprites are measured in the full image.
     #[reflect(range(0, 8192))]
     pub max_size: u16,
+    /// On a 3D model's material, the texture is stored on the GPU
+    /// compressed (BC7: a quarter of the memory, faster to draw), where
+    /// the GPU can read that and the sides are multiples of 4. Turn it off
+    /// for crisp pixel art or a texture whose fine detail suffers.
+    /// Sprites are never compressed.
+    pub compress: bool,
 }
 
 impl Default for TextureSettings {
     fn default() -> Self {
-        TextureSettings { density: 1, max_size: 0 }
+        TextureSettings { density: 1, max_size: 0, compress: true }
     }
 }
 

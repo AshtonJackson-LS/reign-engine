@@ -1,4 +1,4 @@
-//! Picking and moving objects in the Game view while not playing.
+//! Picking and moving objects in the Scene view, stopped or playing.
 //!
 //! Click selects the topmost object under the cursor: the one with the
 //! highest `z`, and of those the one drawn last (later in hierarchy order).

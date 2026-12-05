@@ -1,0 +1,145 @@
+// A Reign scene. Objects are listed parents first; ids are (index, generation).
+// Fixed-point numbers are exact decimal strings. Edit by hand or in the editor.
+(
+    version: 1,
+    objects: [
+        (
+            id: (0, 0),
+            name: "Main Camera",
+            components: {"Camera": (background: Some((r: 40, g: 60, b: 90, a: 255)))},
+        ),
+        (
+            id: (1, 0),
+            name: "Canvas",
+            components: {"Canvas": (navigation: true, first_selected: Some((13, 0)))},
+        ),
+        (
+            id: (2, 0),
+            name: "Panel",
+            parent: Some((1, 0)),
+            components: {
+                "RectTransform": (size: (x: "280", y: "190")),
+                "UiImage": (sheet: "524549474e0053484150455300000002", sprite: "rounded_square", color: (r: 24, g: 28, b: 40, a: 235), slice: (8, 8, 8, 8)),
+                "VerticalLayout": (padding: (left: 14, top: 12, right: 14, bottom: 12), spacing: 10),
+                "ContentSizeFitter": (vertical: Preferred),
+            },
+        ),
+        (
+            id: (3, 0),
+            name: "Title",
+            parent: Some((2, 0)),
+            components: {"UiText": (text: "SETTINGS", scale: 2, effect: Shadow)},
+        ),
+        (
+            id: (4, 0),
+            name: "Volume Row",
+            parent: Some((2, 0)),
+            components: {"HorizontalLayout": (padding: (left: 0, top: 0, right: 0, bottom: 0), spacing: 8, align: Left, fill_height: false)},
+        ),
+        (
+            id: (5, 0),
+            name: "Volume Label",
+            parent: Some((4, 0)),
+            components: {
+                "RectTransform": (size: (x: "72", y: "10")),
+                "UiText": (text: "Volume 50", align: Left),
+            },
+        ),
+        (
+            id: (6, 0),
+            name: "Volume",
+            parent: Some((4, 0)),
+            components: {
+                "RectTransform": (size: (x: "150", y: "8")),
+                "UiImage": (color: (r: 70, g: 76, b: 96, a: 255)),
+                "UiSlider": (min: 0, max: 100, value: 50, step: 5, fill: Some((7, 0)), handle: Some((8, 0))),
+            },
+        ),
+        (
+            id: (7, 0),
+            name: "Fill",
+            parent: Some((6, 0)),
+            components: {
+                "RectTransform": (anchor_min: (x: "0", y: "0"), anchor_max: (x: "0.5", y: "1"), pivot: (x: "0", y: "0.5"), size: (x: "0", y: "0")),
+                "UiImage": (color: (r: 110, g: 190, b: 255, a: 255), raycast: false),
+            },
+        ),
+        (
+            id: (8, 0),
+            name: "Handle",
+            parent: Some((6, 0)),
+            components: {
+                "RectTransform": (anchor_min: (x: "0.5", y: "0"), anchor_max: (x: "0.5", y: "1"), size: (x: "6", y: "6")),
+                "UiImage": (color: (r: 240, g: 244, b: 255, a: 255), raycast: false),
+            },
+        ),
+        (
+            id: (9, 0),
+            name: "Fullscreen Row",
+            parent: Some((2, 0)),
+            components: {"HorizontalLayout": (padding: (left: 0, top: 0, right: 0, bottom: 0), spacing: 8, align: Left, fill_height: false)},
+        ),
+        (
+            id: (10, 0),
+            name: "Fullscreen",
+            parent: Some((9, 0)),
+            components: {
+                "RectTransform": (size: (x: "12", y: "12")),
+                "UiImage": (color: (r: 70, g: 76, b: 96, a: 255)),
+                "UiToggle": (on: false, check: Some((11, 0))),
+            },
+        ),
+        (
+            id: (11, 0),
+            name: "Check",
+            parent: Some((10, 0)),
+            components: {
+                "RectTransform": (anchor_min: (x: "0", y: "0"), anchor_max: (x: "1", y: "1"), size: (x: "-6", y: "-6")),
+                "UiImage": (color: (r: 110, g: 190, b: 255, a: 255), raycast: false),
+            },
+        ),
+        (
+            id: (12, 0),
+            name: "Fullscreen Label",
+            parent: Some((9, 0)),
+            components: {
+                "RectTransform": (size: (x: "80", y: "12")),
+                "UiText": (text: "Fullscreen", align: Left),
+            },
+        ),
+        (
+            id: (13, 0),
+            name: "Play",
+            parent: Some((2, 0)),
+            components: {
+                "RectTransform": (size: (x: "0", y: "30")),
+                "UiImage": (sheet: "524549474e0053484150455300000002", sprite: "rounded_square", color: (r: 80, g: 140, b: 230, a: 255), slice: (8, 8, 8, 8)),
+                "UiButton": (target: Some((1, 0))),
+            },
+        ),
+        (
+            id: (14, 0),
+            name: "Play Label",
+            parent: Some((13, 0)),
+            components: {"UiText": (text: "PLAY", scale: 2, effect: Shadow, effect_color: (r: 20, g: 40, b: 90, a: 255))},
+        ),
+        (
+            id: (15, 0),
+            name: "Clicks",
+            parent: Some((1, 0)),
+            components: {
+                "RectTransform": (anchor_min: (x: "0", y: "0"), anchor_max: (x: "0", y: "0"), pivot: (x: "0", y: "0"), position: (x: "8", y: "8"), size: (x: "160", y: "16")),
+                "UiText": (text: "Clicks: 0", scale: 2, align: TopLeft, effect: Outline),
+            },
+        ),
+        (
+            id: (16, 0),
+            name: "Hint",
+            parent: Some((1, 0)),
+            components: {
+                "RectTransform": (anchor_min: (x: "1", y: "1"), anchor_max: (x: "1", y: "1"), pivot: (x: "1", y: "1"), position: (x: "-8", y: "-8"), size: (x: "260", y: "10")),
+                "UiText": (text: "Mouse, or arrows and Space", align: BottomRight, color: (r: 180, g: 190, b: 210, a: 255)),
+            },
+        ),
+    ],
+)

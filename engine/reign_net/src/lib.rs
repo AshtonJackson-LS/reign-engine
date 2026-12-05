@@ -40,7 +40,7 @@ pub trait Simulation: Clone + 'static {
 pub struct Net<S>(PhantomData<S>);
 
 impl<S: Simulation> Config for Net<S> {
-    type Input = u64;
+    type Input = u128;
     type InputPredictor = PredictRepeatLast;
     type State = S;
     type Address = SocketAddr;
@@ -169,7 +169,7 @@ mod tests {
         }
     }
 
-    fn input(player: usize, tick: u32) -> u64 {
+    fn input(player: usize, tick: u32) -> u128 {
         let mut f = InputFrame::default();
         f.set(
             if (tick / 7 + player as u32).is_multiple_of(2) { Button::Left } else { Button::Right },

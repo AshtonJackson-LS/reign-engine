@@ -18,7 +18,13 @@
 //!    to be in sight are drawn too.
 //!
 //! Phase 1 only guesses, so a guess that's wrong costs a little time, never
-//! a missing object: nothing hidden in phase 2 can be in sight.
+//! a missing object: nothing hidden in phase 2 can be in sight (with
+//! antialiasing, to within a pixel's samples: see [`seed_shader`]).
+//!
+//! The Hi-Z is half the depth buffer's size, each texel the farthest of two
+//! by two pixels, and instances are tested by their world boxes (within
+//! their spheres), so tall or flat ones (trees, walls) aren't kept in view
+//! by the empty corners of a sphere round them.
 
 use crate::math3d::{Mat4, Vec3};
 
@@ -77,11 +83,18 @@ fn planes(vp: &Mat4) -> [[f32; 4]; 6] {
     let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
     let add =
         |a: [f32; 4], b: [f32; 4], k: f32| std::array::from_fn::<f32, 4, _>(|i| a[i] + b[i] * k);
-    [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), r2, add(r3, r2, -1.0)]
-        .map(|p| {
-            let len = Vec3::new(p[0], p[1], p[2]).length();
-            if len > 0.0 { p.map(|v| v / len) } else { [0.0, 0.0, 0.0, 1.0] }
-        })
+    [
+        add(r3, r0, 1.0),
+        add(r3, r0, -1.0),
+        add(r3, r1, 1.0),
+        add(r3, r1, -1.0),
+        r2,
+        add(r3, r2, -1.0),
+    ]
+    .map(|p| {
+        let len = Vec3::new(p[0], p[1], p[2]).length();
+        if len > 0.0 { p.map(|v| v / len) } else { [0.0, 0.0, 0.0, 1.0] }
+    })
 }
 
 /// The hierarchical depth buffer.
@@ -92,7 +105,10 @@ struct Hiz {
     all: wgpu::TextureView,
     /// One view per mip, to write.
     mips: Vec<wgpu::TextureView>,
+    /// The depth it covers, in its first mip's texels (half the depth
+    /// buffer's pixels); its texture is padded past that.
     size: (u32, u32),
+    texture_size: (u32, u32),
     /// Each mip's reduce bind group (reading the one above it).
     reduce_groups: Vec<wgpu::BindGroup>,
 }
@@ -109,6 +125,8 @@ pub(crate) struct GpuCull {
     /// Stands in for the Hi-Z before there is one.
     blank: wgpu::TextureView,
     spheres: wgpu::Buffer,
+    /// Each instance's world box, half its size (zero: only the sphere).
+    boxes: wgpu::Buffer,
     draw_of: wgpu::Buffer,
     starts: wgpu::Buffer,
     retest: wgpu::Buffer,
@@ -154,7 +172,11 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+    multisampled: bool,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -180,7 +202,12 @@ fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
@@ -229,8 +256,8 @@ impl GpuCull {
         };
         let (cull, seed, seed_ms, reduce) = (
             module("gpu cull", SHADER),
-            module("hiz seed", SEED),
-            module("hiz seed (multisampled)", SEED_MS),
+            module("hiz seed", &seed_shader(false)),
+            module("hiz seed (multisampled)", &seed_shader(true)),
             module("hiz reduce", REDUCE),
         );
         let float = wgpu::TextureSampleType::Float { filterable: false };
@@ -250,21 +277,26 @@ impl GpuCull {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<GpuView>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<GpuView>() as u64
+                        ),
                     },
                     count: None,
                 },
                 texture_entry(8, float, false),
+                storage_entry(9, true),
             ],
         });
-        let seed_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hiz seed layout"),
-            entries: &[texture_entry(0, wgpu::TextureSampleType::Depth, false), storage_texture_entry(1)],
-        });
-        let seed_ms_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hiz seed layout (multisampled)"),
-            entries: &[texture_entry(0, wgpu::TextureSampleType::Depth, true), storage_texture_entry(1)],
-        });
+        let seed_layout = |label, multisampled| {
+            let mut entries = vec![texture_entry(0, wgpu::TextureSampleType::Depth, multisampled)];
+            entries.extend((1..=SEED_LEVELS).map(storage_texture_entry));
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &entries,
+            })
+        };
+        let seed_ms_layout = seed_layout("hiz seed layout (multisampled)", true);
+        let seed_layout = seed_layout("hiz seed layout", false);
         let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hiz reduce layout"),
             entries: &[texture_entry(0, float, false), storage_texture_entry(1)],
@@ -285,7 +317,7 @@ impl GpuCull {
         Some(GpuCull {
             cull_pipeline: pipeline(device, &cull, &cull_layout, "cull"),
             seed_pipeline: pipeline(device, &seed, &seed_layout, "seed"),
-            seed_ms_pipeline: pipeline(device, &seed_ms, &seed_ms_layout, "seed_ms"),
+            seed_ms_pipeline: pipeline(device, &seed_ms, &seed_ms_layout, "seed"),
             reduce_pipeline: pipeline(device, &reduce, &reduce_layout, "reduce"),
             cull_layout,
             seed_layout,
@@ -293,6 +325,7 @@ impl GpuCull {
             reduce_layout,
             blank,
             spheres: buffer(device, "cull spheres", 16, U::STORAGE),
+            boxes: buffer(device, "cull boxes", 16, U::STORAGE),
             draw_of: buffer(device, "cull draw of", 16, U::STORAGE),
             starts: buffer(device, "cull starts", 16, U::STORAGE),
             retest: buffer(device, "cull retest", 16, U::STORAGE),
@@ -377,6 +410,7 @@ impl GpuCull {
         encoder: &mut wgpu::CommandEncoder,
         instances: &wgpu::Buffer,
         spheres: &[[f32; 4]],
+        boxes: &[[f32; 4]],
         draws: &[(u32, u32, u32, u32)],
         camera: Option<(Mat4, u32)>,
         shadows: &[(usize, Mat4, f32)],
@@ -398,6 +432,7 @@ impl GpuCull {
             self.instance_capacity = n.next_power_of_two();
             let c = self.instance_capacity as u64;
             self.spheres = buffer(device, "cull spheres", c * 16, U::STORAGE);
+            self.boxes = buffer(device, "cull boxes", c * 16, U::STORAGE);
             self.draw_of = buffer(device, "cull draw of", c * 4, U::STORAGE);
             self.retest = buffer(device, "cull retest", c * 4, U::STORAGE);
             self.group = None;
@@ -406,12 +441,15 @@ impl GpuCull {
             self.draw_capacity = (draws.len() * MAX_VIEWS).next_power_of_two();
             let c = self.draw_capacity as u64;
             self.starts = buffer(device, "cull starts", c * 4, U::STORAGE);
-            self.args = buffer(device, "cull args", c * ARGS_SIZE, U::STORAGE | U::INDIRECT | U::COPY_SRC);
+            self.args =
+                buffer(device, "cull args", c * ARGS_SIZE, U::STORAGE | U::INDIRECT | U::COPY_SRC);
             self.group = None;
         }
         if dst_size > self.dst_capacity {
-            self.dst_capacity = dst_size.next_power_of_two().min(device.limits().max_storage_buffer_binding_size);
-            self.dst = buffer(device, "culled instances", self.dst_capacity, U::STORAGE | U::VERTEX);
+            self.dst_capacity =
+                dst_size.next_power_of_two().min(device.limits().max_storage_buffer_binding_size);
+            self.dst =
+                buffer(device, "culled instances", self.dst_capacity, U::STORAGE | U::VERTEX);
             self.group = None;
         }
         // Each instance's draw, and each draw's arguments in every view.
@@ -435,6 +473,11 @@ impl GpuCull {
             }
         }
         queue.write_buffer(&self.spheres, 0, bytemuck::cast_slice(spheres));
+        if boxes.len() == n {
+            queue.write_buffer(&self.boxes, 0, bytemuck::cast_slice(boxes));
+        } else {
+            queue.write_buffer(&self.boxes, 0, &vec![0; n * 16]);
+        }
         queue.write_buffer(&self.draw_of, 0, bytemuck::cast_slice(&self.draw_ids));
         queue.write_buffer(&self.starts, 0, bytemuck::cast_slice(&starts));
         queue.write_buffer(&self.args, 0, bytemuck::cast_slice(&args));
@@ -493,7 +536,8 @@ impl GpuCull {
                 _pad: [0.0; 4],
             };
             let at = slot * VIEW_STRIDE as usize;
-            bytes[at..at + std::mem::size_of::<GpuView>()].copy_from_slice(bytemuck::bytes_of(&gpu));
+            bytes[at..at + std::mem::size_of::<GpuView>()]
+                .copy_from_slice(bytemuck::bytes_of(&gpu));
         }
         queue.write_buffer(&self.views, 0, &bytes);
         self.views_used = views as u32;
@@ -522,6 +566,7 @@ impl GpuCull {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: instances.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.spheres.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: self.boxes.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.draw_of.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.starts.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.args.as_entire_binding() },
@@ -551,7 +596,7 @@ impl GpuCull {
         let Some(group) = &self.group else { return };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("cull"),
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::compute("cull"),
         });
         pass.set_pipeline(&self.cull_pipeline);
         for &slot in slots {
@@ -576,6 +621,9 @@ impl GpuCull {
         if !self.active || self.hiz_run.is_none() {
             return;
         }
+        // Half the depth's size: a quarter of the work to build, and as good
+        // a test (an instance's texels are picked to cover a few at most).
+        let size = hiz_size(size);
         let rebuilt = self.hiz.as_ref().is_none_or(|h| h.size != size);
         if rebuilt {
             self.hiz = Some(self.make_hiz(device, size));
@@ -591,26 +639,33 @@ impl GpuCull {
         let seed = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hiz seed"),
             layout: if multisampled { &self.seed_ms_layout } else { &self.seed_layout },
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&hiz.mips[0]),
-                },
-            ],
+            entries: &std::iter::once(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth),
+            })
+            .chain((0..SEED_LEVELS).map(|level| wgpu::BindGroupEntry {
+                binding: level + 1,
+                resource: wgpu::BindingResource::TextureView(&hiz.mips[level as usize]),
+            }))
+            .collect::<Vec<_>>(),
         });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hiz"),
-                timestamp_writes: None,
+                timestamp_writes: crate::timing::compute("hiz"),
             });
-            pass.set_pipeline(if multisampled { &self.seed_ms_pipeline } else { &self.seed_pipeline });
+            pass.set_pipeline(if multisampled {
+                &self.seed_ms_pipeline
+            } else {
+                &self.seed_pipeline
+            });
             pass.set_bind_group(0, &seed, &[]);
-            pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            let (width, height) = hiz.texture_size;
+            pass.dispatch_workgroups(width / TILE, height / TILE, 1);
             pass.set_pipeline(&self.reduce_pipeline);
-            for (level, group) in hiz.reduce_groups.iter().enumerate() {
-                let w = (size.0 >> (level + 1)).max(1);
-                let h = (size.1 >> (level + 1)).max(1);
+            for (level, group) in (SEED_LEVELS..).zip(&hiz.reduce_groups) {
+                let w = (width >> level).max(1);
+                let h = (height >> level).max(1);
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
@@ -628,7 +683,7 @@ impl GpuCull {
         if !self.active {
             return;
         }
-        let mips = hiz_mips(size);
+        let mips = self.hiz.as_ref().map_or(0, |h| h.mips.len() as u32);
         let camera = 0;
         let gpu = GpuView {
             planes: planes(&vp),
@@ -642,10 +697,15 @@ impl GpuCull {
     }
 
     fn make_hiz(&self, device: &wgpu::Device, size: (u32, u32)) -> Hiz {
-        let levels = hiz_mips(size);
+        let texture_size = (size.0.next_multiple_of(TILE), size.1.next_multiple_of(TILE));
+        let levels = hiz_mips(texture_size);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hiz"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: texture_size.0,
+                height: texture_size.1,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -664,7 +724,7 @@ impl GpuCull {
                 })
             })
             .collect();
-        let reduce_groups = (1..levels as usize)
+        let reduce_groups = (SEED_LEVELS as usize..levels as usize)
             .map(|level| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("hiz reduce"),
@@ -682,9 +742,14 @@ impl GpuCull {
                 })
             })
             .collect();
-        Hiz { _texture: texture, all, mips, size, reduce_groups }
+        Hiz { _texture: texture, all, mips, size, texture_size, reduce_groups }
     }
+}
 
+/// The Hi-Z's size for a depth buffer `size` pixels: half, rounded up, so
+/// each of its texels is the farthest of two by two pixels.
+fn hiz_size(size: (u32, u32)) -> (u32, u32) {
+    (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1))
 }
 
 fn hiz_mips(size: (u32, u32)) -> u32 {
@@ -712,21 +777,32 @@ struct View {
 @group(0) @binding(6) var<storage, read_write> retest: array<u32>;
 @group(0) @binding(7) var<uniform> view: View;
 @group(0) @binding(8) var hiz: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> boxes: array<vec4<f32>>;
 
-// Whether a sphere is wholly behind the Hi-Z, seen through view.vp.
-fn occluded(s: vec4<f32>) -> bool {
+// Half the size of the tightest box known round an instance: its own,
+// within the cube round its sphere.
+fn half_size(s: vec4<f32>, b: vec4<f32>) -> vec3<f32> {
+    if b.x <= 0.0 && b.y <= 0.0 && b.z <= 0.0 {
+        return vec3(s.w);
+    }
+    return min(b.xyz, vec3(s.w));
+}
+
+// Whether a box (centre, half size) is wholly behind the Hi-Z, seen
+// through view.vp.
+fn occluded(centre: vec3<f32>, h: vec3<f32>) -> bool {
     let mips = view.counts.w;
-    if mips == 0u || s.w > 1e30 {
+    if mips == 0u {
         return false;
     }
     var lo = vec2(1e9);
     var hi = vec2(-1e9);
     var nearest = 1e9;
     for (var k = 0u; k < 8u; k++) {
-        let corner = s.xyz + vec3(
-            select(-s.w, s.w, (k & 1u) != 0u),
-            select(-s.w, s.w, (k & 2u) != 0u),
-            select(-s.w, s.w, (k & 4u) != 0u),
+        let corner = centre + vec3(
+            select(-h.x, h.x, (k & 1u) != 0u),
+            select(-h.y, h.y, (k & 2u) != 0u),
+            select(-h.z, h.z, (k & 4u) != 0u),
         );
         let clip = view.vp * vec4(corner, 1.0);
         // Crossing the camera's plane: can't tell, so it's in sight.
@@ -790,24 +866,29 @@ fn cull(@builtin(global_invocation_id) g: vec3<u32>) {
     if s.w < view.hiz.z {
         return;
     }
-    if s.w < 1e30 {
+    let known = s.w < 1e30;
+    let h = half_size(s, boxes[i]);
+    if known {
         for (var p = 0u; p < 6u; p++) {
             if p == 4u && view.flags.x == 0u {
                 continue;
             }
             let plane = view.planes[p];
-            if dot(plane.xyz, s.xyz) + plane.w < -s.w {
+            // Wholly outside: the box's reach towards the plane, or the
+            // sphere's, whichever is shorter, falls short of it.
+            let reach = min(s.w, dot(abs(plane.xyz), h));
+            if dot(plane.xyz, s.xyz) + plane.w < -reach {
                 return;
             }
         }
     }
     if mode == 1u {
-        if occluded(s) {
+        if known && occluded(s.xyz, h) {
             retest[i] = 1u;
             return;
         }
     } else if mode == 2u {
-        if retest[i] == 0u || occluded(s) {
+        if retest[i] == 0u || (known && occluded(s.xyz, h)) {
             return;
         }
     }
@@ -819,40 +900,76 @@ fn cull(@builtin(global_invocation_id) g: vec3<u32>) {
 
 "#;
 
+/// How many of the Hi-Z's mips its seed writes at once, from tiles of 16
+/// by 16 texels in workgroup memory (as many as a shader can write: four
+/// storage textures); the reduce passes make the rest.
+const SEED_LEVELS: u32 = 4;
+/// The seed's tile: the Hi-Z's texture is a multiple of this on each side
+/// (padded with the nearest depth, which a farthest-of never picks), so
+/// its tiles halve exactly.
+const TILE: u32 = 16;
+
+/// The seed: each texel the farthest depth of the two by two pixels under
+/// it, then each of the next three mips from the workgroup's tile.
+///
+/// Multisampled, it reads each pixel's first sample only: all four cost
+/// more than the culling saves. An object that only peeks out from behind
+/// an edge by less than a pixel can then be culled, which costs at most
+/// part of that edge pixel's smoothing.
+fn seed_shader(multisampled: bool) -> String {
+    let ty = if multisampled { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+    SEED.replace("DEPTH_TYPE", ty)
+}
+
 const SEED: &str = r#"
-@group(0) @binding(0) var depth: texture_depth_2d;
-@group(0) @binding(1) var level0: texture_storage_2d<r32float, write>;
+@group(0) @binding(0) var depth: DEPTH_TYPE;
+@group(0) @binding(1) var mip0: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var mip1: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var mip2: texture_storage_2d<r32float, write>;
+@group(0) @binding(4) var mip3: texture_storage_2d<r32float, write>;
 
-@compute @workgroup_size(8, 8)
-fn seed(@builtin(global_invocation_id) g: vec3<u32>) {
-    let dims = textureDimensions(level0);
-    if g.x >= dims.x || g.y >= dims.y {
-        return;
-    }
-    let d = textureLoad(depth, vec2<i32>(g.xy), 0);
-    textureStore(level0, g.xy, vec4(d, 0.0, 0.0, 0.0));
-}
+var<workgroup> tile: array<f32, 256>;
 
-"#;
-
-const SEED_MS: &str = r#"
-@group(0) @binding(0) var depth_ms: texture_depth_multisampled_2d;
-@group(0) @binding(1) var level0: texture_storage_2d<r32float, write>;
-
-
-@compute @workgroup_size(8, 8)
-fn seed_ms(@builtin(global_invocation_id) g: vec3<u32>) {
-    let dims = textureDimensions(level0);
-    if g.x >= dims.x || g.y >= dims.y {
-        return;
-    }
+@compute @workgroup_size(16, 16)
+fn seed(
+    @builtin(global_invocation_id) g: vec3<u32>,
+    @builtin(local_invocation_id) l: vec3<u32>,
+    @builtin(workgroup_id) w: vec3<u32>,
+) {
+    let last = vec2<i32>(textureDimensions(depth)) - 1;
+    let at = vec2<i32>(g.xy) * 2;
+    // Past the depth's edge (the texture's padding): nearest, never picked.
     var d = 0.0;
-    for (var s = 0u; s < textureNumSamples(depth_ms); s++) {
-        d = max(d, textureLoad(depth_ms, vec2<i32>(g.xy), i32(s)));
+    if all(at <= last) {
+        for (var k = 0; k < 4; k++) {
+            let p = min(at + vec2(k & 1, k >> 1u), last);
+            d = max(d, textureLoad(depth, p, 0));
+        }
     }
-    textureStore(level0, g.xy, vec4(d, 0.0, 0.0, 0.0));
+    textureStore(mip0, g.xy, vec4(d, 0.0, 0.0, 0.0));
+    tile[l.y * 16u + l.x] = d;
+    workgroupBarrier();
+    for (var level = 1u; level < 4u; level++) {
+        let n = 16u >> level;
+        let inside = l.x < n && l.y < n;
+        var v = 0.0;
+        if inside {
+            let i = l.y * 32u + l.x * 2u;
+            v = max(max(tile[i], tile[i + 1u]), max(tile[i + 16u], tile[i + 17u]));
+        }
+        workgroupBarrier();
+        if inside {
+            tile[l.y * 16u + l.x] = v;
+            let to = w.xy * n + l.xy;
+            switch level {
+                case 1u: { textureStore(mip1, to, vec4(v, 0.0, 0.0, 0.0)); }
+                case 2u: { textureStore(mip2, to, vec4(v, 0.0, 0.0, 0.0)); }
+                default: { textureStore(mip3, to, vec4(v, 0.0, 0.0, 0.0)); }
+            }
+        }
+        workgroupBarrier();
+    }
 }
-
 "#;
 
 const REDUCE: &str = r#"
@@ -886,3 +1003,39 @@ fn reduce(@builtin(global_invocation_id) g: vec3<u32>) {
     textureStore(level0, g.xy, vec4(d, 0.0, 0.0, 0.0));
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(source: &str) {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(source).expect("the shader parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("the shader is valid");
+    }
+
+    #[test]
+    fn the_shaders_are_valid() {
+        validate(SHADER);
+        validate(&seed_shader(false));
+        validate(&seed_shader(true));
+        validate(REDUCE);
+    }
+
+    #[test]
+    fn the_hiz_is_half_the_depth_and_padded_to_whole_tiles() {
+        assert_eq!(hiz_size((1920, 1080)), (960, 540));
+        assert_eq!(hiz_size((1281, 721)), (641, 361));
+        assert_eq!(hiz_size((1, 1)), (1, 1));
+        // Its seed's mips halve exactly; there are always enough for it.
+        for size in [(960_u32, 540_u32), (641, 361), (1, 1)] {
+            let padded = (size.0.next_multiple_of(TILE), size.1.next_multiple_of(TILE));
+            assert!(hiz_mips(padded) >= SEED_LEVELS, "{size:?}");
+        }
+    }
+}

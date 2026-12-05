@@ -54,6 +54,11 @@ fn create_menu_items_all_make_objects() {
     let parent = app.world.scene.spawn("Parent");
     for item in app.create_items() {
         let id = app.create(&item, None, (40, -12)).unwrap_or_else(|| panic!("{item}"));
+        // UI elements go on a canvas, placed by their RectTransform
+        // (`ui::tests` checks where).
+        if item.starts_with("UI/") {
+            continue;
+        }
         assert_eq!(app.world.scene.world_position(id), FxVec2::from_px(40, -12), "{item}");
     }
     let square = app.create("2D Object/Sprites/Square", Some(parent), (8, 8)).expect("square");
@@ -738,4 +743,58 @@ fn the_inspector_adds_tags_to_project_settings() {
     assert!(app.add_tag("boss").unwrap_err().contains("already a tag called Boss"));
     assert_eq!(crate::settings::Settings::load(&dir).unwrap(), saved);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The UI Menu template, as Scripts → New Component writes it, counts a
+/// button's clicks into a label, and replays exactly.
+mod ui_menu_template {
+    mod ui_menu {
+        include!("../../engine/reign_build/templates/ui_menu.rs");
+    }
+
+    use crate::prelude::*;
+    use crate::runtime::schedule;
+    use reign::behaviour::Behaviours;
+    use reign::core::{InputFrame, Pointer};
+    use std::hash::{Hash, Hasher};
+    use ui_menu::UiMenu;
+
+    #[test]
+    fn clicks_reach_the_menu_and_its_label_counts_them() {
+        let mut scene = Scene::new();
+        let canvas = scene.spawn("Canvas");
+        scene.insert(canvas, Canvas::default());
+        let label = scene.spawn_child(canvas, "Clicks");
+        scene.insert(label, UiText { text: "Clicks: 0".into(), ..UiText::default() });
+        scene.insert(label, RectTransform::sized(100, 10));
+        let button = scene.spawn_child(canvas, "Play");
+        scene.insert(button, RectTransform::sized(80, 20));
+        scene.insert(button, UiImage::default());
+        scene.insert(button, UiButton { target: Some(canvas), ..UiButton::default() });
+        scene.insert(canvas, UiMenu { clicks_label: Some(label), ..UiMenu::default() });
+
+        let mut behaviours = Behaviours::new();
+        behaviours.behaviour::<UiMenu>();
+        let schedule = schedule();
+        let run = || {
+            let mut world = World::new(scene.clone());
+            for tick in 0..60u32 {
+                let mut frame = InputFrame::default();
+                // Pressed for two ticks every twenty, over the button.
+                let down = tick % 20 < 2;
+                frame.set_pointer(Pointer::over(button.index, [5_000, 5_000], down));
+                world.step(frame, &behaviours, &schedule);
+            }
+            world
+        };
+        let world = run();
+        assert_eq!(world.scene.get::<UiMenu>(canvas).unwrap().clicks, 3);
+        assert_eq!(world.scene.get::<UiText>(label).unwrap().text, "Clicks: 3");
+        let hash = |w: &World| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            w.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&world), hash(&run()), "the same clicks replay the same");
+    }
 }

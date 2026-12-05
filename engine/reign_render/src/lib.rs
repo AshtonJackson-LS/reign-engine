@@ -10,6 +10,9 @@
 //! bloom, light shafts and grading are applied as it's copied to the window
 //! (see the `post` module).
 //!
+//! Game UI that should fill the whole window (not just the letterboxed
+//! view) goes on [`Layer::Screen`], in window pixels.
+//!
 //! Menus and HUD go on the [`Layer::Overlay`], drawn over the finished
 //! frame so lighting, bloom and grading leave them as drawn.
 //!
@@ -39,6 +42,7 @@ mod shaders;
 mod simplify;
 mod ssao;
 mod texture_cache;
+pub mod timing;
 mod volumetric;
 mod water;
 
@@ -48,12 +52,12 @@ pub use dof::{DepthOfField, DofMode, DofQuality, FILM_HEIGHT};
 pub use fog::{Fog, FogStyle, MAX_STIRS, Stir};
 pub use math3d::{Camera3D, Mat4, Projection, Vec3};
 pub use mesh::{
-    Bender, Celestial, Clouds, DistanceFog, Environment, FogMode, HeightFog, LIGHT_SHADOW_MAPS,
-    LIGHT_SHADOW_SIZE, LIGHTS_PER_OBJECT, MAX_BENDERS, MAX_CAMERAS_3D, MAX_CASCADES,
-    MAX_JOINT_MATRICES, MAX_LIGHTS_3D, MAX_PROBES, MAX_WIND_ZONES, MSAA_SAMPLES, MaterialId,
-    DrawStats, MeshData, MeshFlags, MeshId, MeshMaterial, MeshShader, MetallicChannels, PROBE_SIZE,
-    PointLight3D, ReflectionProbe, SHADOW_MAP_SIZE, Shadows, Spot, Sun, Vertex3D, Wind, WindSource,
-    gust, wind_seconds,
+    Bender, Celestial, Clouds, DistanceFog, DrawStats, Environment, FogMode, HeightFog,
+    LIGHT_SHADOW_MAPS, LIGHT_SHADOW_SIZE, LIGHTS_PER_OBJECT, MAX_BENDERS, MAX_CAMERAS_3D,
+    MAX_CASCADES, MAX_JOINT_MATRICES, MAX_LIGHTS_3D, MAX_PROBES, MAX_SWAYS, MAX_WIND_ZONES,
+    MSAA_SAMPLES, MaterialId, MeshData, MeshFlags, MeshId, MeshMaterial, MeshShader,
+    MetallicChannels, PROBE_SIZE, PointLight3D, ReflectionProbe, SHADOW_MAP_SIZE, Shadows, Spot,
+    Sun, Sway, SwayMask, Vertex3D, Wind, WindSource, gust, wind_seconds,
 };
 
 pub use ocean::{
@@ -91,8 +95,9 @@ const MATERIAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_RECT_CAPACITY: usize = 1024;
 const INITIAL_SPRITE_CAPACITY: usize = 64;
 /// A sprite instance's attributes, for the pipelines that draw sprites.
-const SPRITE_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-    0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2
+const SPRITE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+    0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2,
+    7 => Float32
 ];
 
 #[repr(C)]
@@ -119,6 +124,9 @@ struct SpriteInstance {
     uv_max: [f32; 2],
     color: [f32; 4],
     crimson: [f32; 2],
+    /// How far its top edge is pushed sideways, in pixels (swaying in the
+    /// wind); its bottom edge stays put.
+    sway: f32,
 }
 
 /// A texture loaded with [`Renderer::load_texture`].
@@ -161,6 +169,11 @@ pub enum Layer {
     /// Over the finished frame, exactly as drawn: menus and HUD. Same world
     /// pixel coordinates; fog is not drawn here.
     Overlay,
+    /// Over everything, across the whole window (letterbox bars included),
+    /// in window pixels from its top-left corner: see
+    /// [`Renderer::screen_size`]. The offset and draw scale don't apply;
+    /// fog and water are not drawn here. The game's Canvas UI.
+    Screen,
 }
 
 /// A run of consecutive draws of one kind, kept in submission order so
@@ -257,6 +270,8 @@ pub struct Renderer {
     mesh_stats: (usize, usize),
     frame_stats: mesh::DrawStats,
     overlay: Vec<Batch>,
+    /// [`Layer::Screen`]'s draws, over the whole window.
+    screen: Vec<Batch>,
     layer: Layer,
     offset: [f32; 2],
     draw_scale: f32,
@@ -320,7 +335,12 @@ impl Renderer {
                 label: Some("reign device"),
                 // Lets culling on the GPU start indirect draws anywhere in
                 // its buffer of instances; without it the CPU culls.
-                required_features: adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                // BC textures, where the GPU reads them, for compressed
+                // model textures. Timestamps, to time passes when asked.
+                required_features: adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TEXTURE_COMPRESSION_BC
+                        | wgpu::Features::TIMESTAMP_QUERY),
                 ..Default::default()
             })
             .await
@@ -361,7 +381,12 @@ impl Renderer {
                 label: Some("reign headless device"),
                 // Lets culling on the GPU start indirect draws anywhere in
                 // its buffer of instances; without it the CPU culls.
-                required_features: adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE,
+                // BC textures, where the GPU reads them, for compressed
+                // model textures. Timestamps, to time passes when asked.
+                required_features: adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TEXTURE_COMPRESSION_BC
+                        | wgpu::Features::TIMESTAMP_QUERY),
                 ..Default::default()
             })
             .await
@@ -492,6 +517,7 @@ impl Renderer {
             mesh_stats: (0, 0),
             frame_stats: Default::default(),
             overlay: Vec::new(),
+            screen: Vec::new(),
             layer: Layer::World,
             offset: [0.0, 0.0],
             draw_scale: 1.0,
@@ -524,6 +550,26 @@ impl Renderer {
             return offscreen.size;
         }
         (self.config.width, self.config.height)
+    }
+
+    /// The size of what [`Renderer::present`] draws into, in pixels: the
+    /// window, or the offscreen texture when one is set. [`Layer::Screen`]
+    /// draws in these pixels.
+    pub fn screen_size(&self) -> (u32, u32) {
+        self.output_size()
+    }
+
+    /// Where a point queued now lands in view pixels, and how much each axis
+    /// stretches: the offset and draw scale, or on [`Layer::Screen`] window
+    /// pixels mapped onto the view.
+    fn place(&self, (x, y): (f32, f32)) -> ([f32; 2], [f32; 2]) {
+        if self.layer == Layer::Screen {
+            let (w, h) = self.output_size();
+            let k = [VIEW_WIDTH as f32 / w.max(1) as f32, VIEW_HEIGHT as f32 / h.max(1) as f32];
+            return ([x * k[0], y * k[1]], k);
+        }
+        let s = self.draw_scale;
+        ([(x + self.offset[0]) * s, (y + self.offset[1]) * s], [s, s])
     }
 
     /// Resizes the HDR target to the output's whole-number view scale.
@@ -583,12 +629,11 @@ impl Renderer {
         edge_y: (f32, f32),
         color: Color,
     ) {
-        let s = self.draw_scale;
-        let pos = [(origin.0 + self.offset[0]) * s, (origin.1 + self.offset[1]) * s];
+        let (pos, k) = self.place(origin);
         self.rects.push(RectInstance {
             pos,
-            edge_x: [edge_x.0 * s, edge_x.1 * s],
-            edge_y: [edge_y.0 * s, edge_y.1 * s],
+            edge_x: [edge_x.0 * k[0], edge_x.1 * k[1]],
+            edge_y: [edge_y.0 * k[0], edge_y.1 * k[1]],
             color: color.to_linear(),
         });
         self.rect_depths.push(self.sprite_depth.unwrap_or(-1.0));
@@ -684,6 +729,130 @@ impl Renderer {
         }
     }
 
+    /// Whether the GPU reads BC7 textures ([`Renderer::load_bc7_texture`]).
+    /// Times every pass on the GPU from now on, if it can (see
+    /// [`timing`]); [`Renderer::gpu_timings`] reads the last frame's.
+    pub fn enable_gpu_timing(&self) -> bool {
+        timing::enable(&self.device, &self.queue)
+    }
+
+    /// The last frame's passes and when each ran on the GPU, in order,
+    /// once [`Renderer::enable_gpu_timing`] is on.
+    pub fn gpu_timings(&self) -> Vec<timing::PassTime> {
+        timing::read(&self.device)
+    }
+
+    pub fn supports_bc7(&self) -> bool {
+        self.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    }
+
+    /// Uploads a BC7 texture with its whole mip chain (`levels[0]` is
+    /// `width` x `height`, each next level half that, as 16-byte blocks row
+    /// by row), for mesh materials: a quarter of an RGBA8 texture's memory,
+    /// with no mipmapped copy beside it. `srgb` for colour, else data.
+    /// `None` if the GPU can't read BC7 or the levels don't fit the size.
+    pub fn load_bc7_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        levels: &[Vec<u8>],
+    ) -> Option<TextureId> {
+        let texture = self.upload_bc7(width, height, srgb, levels)?;
+        self.textures.push(texture);
+        Some(TextureId(self.textures.len() - 1))
+    }
+
+    /// [`Renderer::replace_texture`] for a BC7 texture: materials using
+    /// `id` show the new one. False (and `id` unchanged) if it can't load.
+    pub fn replace_bc7_texture(
+        &mut self,
+        id: TextureId,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        levels: &[Vec<u8>],
+    ) -> bool {
+        let Some(texture) = self.upload_bc7(width, height, srgb, levels) else { return false };
+        let Some(slot) = self.textures.get_mut(id.0) else { return false };
+        if slot.material.take().is_some() {
+            self.materials -= 1;
+        }
+        *slot = texture;
+        for material in self.meshes.materials_using(id) {
+            if let Some(m) = self.meshes.material(material).copied() {
+                self.update_material(material, &m);
+            }
+        }
+        true
+    }
+
+    fn upload_bc7(
+        &mut self,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        levels: &[Vec<u8>],
+    ) -> Option<Texture> {
+        let format = if srgb {
+            wgpu::TextureFormat::Bc7RgbaUnormSrgb
+        } else {
+            wgpu::TextureFormat::Bc7RgbaUnorm
+        };
+        let fits = !levels.is_empty()
+            && levels.len() <= mips::level_count((width, height)) as usize
+            && width.is_multiple_of(4)
+            && height.is_multiple_of(4)
+            && levels.iter().enumerate().all(|(i, l)| {
+                let (w, h) = ((width >> i).max(1), (height >> i).max(1));
+                l.len() == (w.div_ceil(4) * h.div_ceil(4) * 16) as usize
+            });
+        if !self.supports_bc7() || !fits {
+            return None;
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("BC7 texture"),
+            size,
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (i, level) in levels.iter().enumerate() {
+            let extent =
+                size.mip_level_size(i as u32, wgpu::TextureDimension::D2).physical_size(format);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: i as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(extent.width / 4 * 16),
+                    rows_per_image: Some(extent.height / 4),
+                },
+                extent,
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = bind_texture(&self.device, &self.tex_layout, &view, &self.sampler);
+        Some(Texture {
+            size: (width, height),
+            format,
+            texture,
+            mipped: Some(view),
+            prefiltered: None,
+            bind_group,
+            material: None,
+        })
+    }
+
     /// A loaded texture's size in texels.
     pub fn texture_size(&self, id: TextureId) -> Option<(u32, u32)> {
         self.textures.get(id.0).map(|t| t.size)
@@ -730,13 +899,15 @@ impl Renderer {
         let (u0, u1) = (src[0] / tw as f32, (src[0] + src[2]) / tw as f32);
         let (v0, v1) = (src[1] / th as f32, (src[1] + src[3]) / th as f32);
         let (u0, u1) = if flip { (u1, u0) } else { (u0, u1) };
+        let (pos, k) = self.place((x, y));
         self.sprites.push(SpriteInstance {
-            pos: [(x + self.offset[0]) * self.draw_scale, (y + self.offset[1]) * self.draw_scale],
-            size: [w * self.draw_scale, h * self.draw_scale],
+            pos,
+            size: [w * k[0], h * k[1]],
             uv_min: [u0, v0],
             uv_max: [u1, v1],
             color: tint.to_linear(),
             crimson: [0.0; 2],
+            sway: 0.0,
         });
         self.sprite_depths.push(self.sprite_depth.unwrap_or(-1.0));
         let end = self.sprites.len() as u32;
@@ -771,10 +942,20 @@ impl Renderer {
         self.sprites.last_mut().unwrap().crimson = [time, strength.clamp(0.0, 1.0)];
     }
 
+    /// Bends the sprite queued last: its top edge moves `top` world pixels
+    /// along x while its bottom edge stays, as grass and plants lean in
+    /// the wind. Nothing queued, nothing happens.
+    pub fn sway_sprite(&mut self, top: f32) {
+        let scale = self.draw_scale;
+        if let Some(s) = self.sprites.last_mut() {
+            s.sway = top * scale;
+        }
+    }
+
     /// Queues a fog volume, shifted by the current offset. It layers with
     /// everything else in the order queued. World layer only.
     pub fn fog(&mut self, fog: Fog) {
-        if self.layer == Layer::Overlay {
+        if self.layer != Layer::World {
             return;
         }
         let s = self.draw_scale;
@@ -815,7 +996,7 @@ impl Renderer {
     /// everything queued after. World layer only; up to
     /// [`MAX_WATER_BODIES`] a frame.
     pub fn water(&mut self, water: &WaterSurface) {
-        if self.layer == Layer::Overlay {
+        if self.layer != Layer::World {
             return;
         }
         let Some(end) = self.water.push(water, self.offset, self.draw_scale) else { return };
@@ -1217,6 +1398,7 @@ impl Renderer {
         match self.layer {
             Layer::World => &mut self.batches,
             Layer::Overlay => &mut self.overlay,
+            Layer::Screen => &mut self.screen,
         }
     }
 
@@ -1533,6 +1715,12 @@ impl Renderer {
             pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
             self.draw_batches(&mut pass, &self.overlay, true);
         }
+        if !self.screen.is_empty() {
+            let mut pass = begin_pass(&mut encoder, view, None, "screen pass");
+            pass.set_viewport(0.0, 0.0, size.0 as f32, size.1 as f32, 0.0, 1.0);
+            self.draw_batches(&mut pass, &self.screen, true);
+        }
+        timing::resolve(&mut encoder);
         self.queue.submit([encoder.finish()]);
         self.clear_queue();
     }
@@ -1703,6 +1891,7 @@ impl Renderer {
         self.blend = Blend::Alpha;
         self.layer = Layer::World;
         self.overlay.clear();
+        self.screen.clear();
         self.post.clear_lights();
         self.rects.clear();
         self.sprites.clear();
@@ -2043,7 +2232,7 @@ pub(crate) fn begin_pass_linear<'e>(
             ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: crate::timing::render(label),
         occlusion_query_set: None,
         multiview_mask: None,
     })
@@ -2558,6 +2747,7 @@ mod tests {
             uv_max: [1.0, 1.0],
             color: [1.0; 4],
             crimson: [0.0; 2],
+            sway: 0.0,
         };
         let instances = [sprite(10.0, 10.0), sprite(12.0, 10.0)];
         let buffer = create_instance_buffer::<SpriteInstance>(&device, 2);

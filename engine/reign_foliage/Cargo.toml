@@ -1,0 +1,10 @@
+[package]
+name = "reign_foliage"
+description = "2D foliage: grass and plants that sway in the wind, part around bodies and can be cut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reign_render.workspace = true

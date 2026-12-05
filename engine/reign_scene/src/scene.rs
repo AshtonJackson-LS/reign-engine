@@ -378,6 +378,24 @@ impl Scene {
         }
     }
 
+    /// Copies `from`'s component called `name` from another scene onto
+    /// `to`, replacing one of the same type. False if `from` has none.
+    pub fn copy_component_from(
+        &mut self,
+        to: ObjectId,
+        src: &Scene,
+        from: ObjectId,
+        name: &str,
+    ) -> bool {
+        let Ok(i) = src.storage_index(name) else { return false };
+        let storage = &src.components[i].1;
+        if !storage.contains(from) || !self.contains(to) {
+            return false;
+        }
+        storage.copy_to_scene(from, self, to);
+        true
+    }
+
     /// Copies object `from` of another scene, and everything under it,
     /// into new objects here under `parent` (or at the top level). Names,
     /// tags, active flags, transforms and components come along. Returns

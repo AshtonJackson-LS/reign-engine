@@ -684,7 +684,7 @@ fn depth_pass<'e>(
             ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: crate::timing::render(label),
         occlusion_query_set: None,
         multiview_mask: None,
     })

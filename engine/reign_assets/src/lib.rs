@@ -21,6 +21,7 @@
 //!   online peers to compare.
 
 pub mod animator;
+pub mod bc7;
 mod db;
 mod fbx_import;
 mod gltf_import;
@@ -49,7 +50,7 @@ pub use image::{
     ImageError, PngError, RgbaImage, decode_image_to_rgba, decode_png, decode_png_to_rgba,
     encode_png, is_image,
 };
-pub use material::{Material, MaterialShader, MetallicChannels, Surface};
+pub use material::{Material, MaterialShader, MaterialWind, MetallicChannels, Surface, WindMask};
 pub use mesh::{MaterialImages, Mesh, SubMesh};
 pub use meta::{AudioSettings, Importer, META_EXT, Meta, TextureSettings};
 pub use pack::{PackEntry, pack_dir, read_pack};

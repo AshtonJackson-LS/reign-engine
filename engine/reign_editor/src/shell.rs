@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Rect, Sense, Stroke, Vec2};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, TabViewer};
 use reign_app::winit::application::ApplicationHandler;
 use reign_app::winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use reign_app::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -21,9 +21,11 @@ use crate::anim_editor::AnimEditor;
 use crate::assets_ui::{self, AssetDrag, Open, ProjectState};
 use crate::console::{ConsoleBuffer, init_logger};
 use crate::create::{self, CreateRequest};
+use crate::game_view::{self, FrameRate};
 use crate::gizmo::{self, Drag, ViewMap};
 use crate::hierarchy::{HierarchyState, Rename};
 use crate::history::History;
+use crate::layout::{self, Tab};
 use crate::lighting_editor::LightingEditor;
 use crate::particle_editor::ParticleEditor;
 use crate::play::{PlayControl, PlayMode, TIME_SCALES};
@@ -35,6 +37,8 @@ use crate::{EditorApp, EditorConfig, Heard, SceneView, hierarchy, inspector};
 
 /// The tint the editor takes on during a run, like Unity's play-mode tint.
 const PLAY_TINT: Color32 = Color32::from_rgb(70, 110, 170);
+/// The Game tab's outline while paused.
+const PAUSE_TINT: Color32 = Color32::from_rgb(190, 130, 40);
 
 pub(crate) fn run<A, F>(config: EditorConfig, make: F)
 where
@@ -53,43 +57,21 @@ struct Editor<A: EditorApp, F> {
     session: Option<Session<A>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Tab {
-    Game,
-    Hierarchy,
-    Inspector,
-    Debug,
-    Console,
-    Project,
-    Tilemap,
-    Sprites,
-    Animation,
-    Particles,
-    Lighting,
-    Material,
-}
-
-impl Tab {
-    /// The asset tools, which keep their own undo history.
-    fn is_tool(self) -> bool {
-        matches!(
-            self,
-            Tab::Tilemap
-                | Tab::Sprites
-                | Tab::Animation
-                | Tab::Particles
-                | Tab::Lighting
-                | Tab::Material
-        )
-    }
-}
+/// Seconds the Scene view takes to glide to a framed object or a view.
+const VIEW_GLIDE: f32 = 0.3;
 
 /// Editor state the panels read and write, apart from the app.
 struct Panels {
     selected: Option<ObjectId>,
-    /// A Game-view move in progress.
+    /// A Scene-view move in progress.
     drag: Option<Drag>,
-    /// How the last frame mapped onto the Game view.
+    /// A UI element's move, resize or anchor drag in the Scene view.
+    ui_drag: Option<crate::rect_tool::RectDrag>,
+    /// The Canvas tab's state.
+    canvas: crate::canvas_tab::CanvasTab,
+    /// Open the Canvas tab after this frame's UI.
+    open_canvas_tab: bool,
+    /// How the last frame mapped onto the Scene view.
     view_map: Option<ViewMap>,
     scene_camera: Option<SceneView>,
     drawn_scene: Option<SceneView>,
@@ -111,6 +93,23 @@ struct Panels {
     create: Option<CreateRequest>,
     /// The Hierarchy's rename box and search.
     hierarchy: HierarchyState,
+    /// The Scene view gliding from one camera to another (framing an
+    /// object, the axis gizmo), and when it began.
+    view_anim: Option<(SceneView, SceneView, Instant)>,
+    /// The right mouse button is held on the 3D Scene view: the mouse
+    /// looks and WASD/QE fly, with the cursor locked.
+    flying: bool,
+    /// Mouse motion while flying, not yet turned into looking.
+    fly_look: (f32, f32),
+    /// Flying speed in units per second (scroll while flying), how long
+    /// a fly key has been held (it speeds up), and when the speed last
+    /// changed, for its label.
+    fly_speed: f32,
+    fly_held: f32,
+    fly_speed_shown: Option<Instant>,
+    /// Objects copied with Ctrl/Cmd+C: a snapshot of their scene (cheap,
+    /// its storages are shared) and the one copied, with its children.
+    clipboard: Option<(reign_scene::Scene, ObjectId)>,
     /// The New Scene box, while open.
     new_scene: Option<NewScene>,
     /// A scene to open or make once "Save changes?" is answered, and the
@@ -133,12 +132,34 @@ struct Panels {
     /// The Game view fills its space even where no whole-number scale fits
     /// (the toolbar's Fill), at the cost of slightly uneven pixels.
     fill_view: bool,
-    /// The space the Game tab had last frame, in points; sizes the frame.
+    /// The space the Scene and Game tabs had when last shown, in points;
+    /// sizes their frames.
+    scene_space: Option<Rect>,
     game_space: Option<Rect>,
-    /// Where the frame was shown last frame, in points.
+    /// Where each tab's frame was shown last frame, in points (`None` when
+    /// the tab wasn't shown), and inside the Game tab's, where the game's
+    /// own view lies (its letterboxing aside).
+    scene_image: Option<Rect>,
     game_image: Option<Rect>,
-    /// The game has the keyboard: the Game view was clicked last.
+    game_view: Option<Rect>,
+    /// Which of the two was clicked last. The game has the keyboard while
+    /// its tab has the focus.
+    scene_focused: bool,
     game_focused: bool,
+    /// The Scene and Game tabs were shown last frame (only shown views are
+    /// drawn), and this frame, being found.
+    scene_shown: bool,
+    game_shown: bool,
+    scene_shown_now: bool,
+    game_shown_now: bool,
+    /// The Game tab's strip: aspect, scale, Maximize on Play, stats.
+    game_options: game_view::Options,
+    /// The Game tab fills the editor below the toolbar (Maximize on Play)
+    /// until Stop.
+    maximized: bool,
+    /// For the Game tab's stats: frames a second, and ticks this run.
+    frame_rate: FrameRate,
+    run_ticks: u64,
     /// The cursor, in physical window pixels.
     cursor: Option<(f32, f32)>,
     console: ConsoleBuffer,
@@ -159,9 +180,15 @@ struct Panels {
     tool_hover_now: Option<Tab>,
     /// What the Inspector's prefab buttons asked for this frame.
     prefab_action: Option<inspector::PrefabAction>,
-    /// The Prefab Mode breadcrumb's buttons: back to the scene, save.
+    /// The Prefab Mode bar's buttons: back to the scene, save.
     prefab_back: bool,
     prefab_save: bool,
+    /// Prefab Mode saves the prefab after each change (the bar's Auto
+    /// Save). For the whole session, like Unity's.
+    prefab_auto_save: bool,
+    /// The app couldn't draw the prefab through the editor camera
+    /// (`EditorApp::draw_scene` returned false), so the Scene tab says so.
+    prefab_undrawn: bool,
 }
 
 impl Panels {
@@ -171,16 +198,48 @@ impl Panels {
         self.fullscreen_since = self.game_fullscreen.then(Instant::now);
     }
 
-    /// The Game view in physical window pixels: x, y, width, height.
+    /// The game's view inside the Game tab in physical window pixels: x,
+    /// y, width, height. The game reads its mouse by it.
     fn game_rect_px(&self, ppp: f32) -> Option<[f32; 4]> {
-        self.game_image.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp])
+        self.game_view.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp])
+    }
+
+    fn cursor_over(&self, rect: Option<Rect>, ppp: f32) -> bool {
+        let (Some((x, y)), Some(r)) = (self.cursor, rect) else { return false };
+        r.contains(egui::pos2(x / ppp, y / ppp))
     }
 
     fn cursor_over_game(&self, ppp: f32) -> bool {
-        let (Some((x, y)), Some([gx, gy, gw, gh])) = (self.cursor, self.game_rect_px(ppp)) else {
-            return false;
-        };
-        (gx..gx + gw).contains(&x) && (gy..gy + gh).contains(&y)
+        self.cursor_over(self.game_image, ppp)
+    }
+
+    fn cursor_over_scene(&self, ppp: f32) -> bool {
+        self.cursor_over(self.scene_image, ppp)
+    }
+
+    /// Whether the game gets input now (see [`game_view::game_gets_input`]).
+    fn game_input(&self, playing: bool, ppp: f32) -> bool {
+        game_view::game_gets_input(
+            playing,
+            self.game_focused,
+            self.cursor_over_game(ppp),
+            self.cursor_over_scene(ppp),
+        )
+    }
+}
+
+/// A frame the renderer draws one of the views into, and egui's texture
+/// for it.
+struct ViewTarget {
+    id: egui::TextureId,
+    offscreen: reign_render::Offscreen,
+    /// Sampled smoothly: it's shown at another size.
+    smooth: bool,
+}
+
+impl ViewTarget {
+    fn texture(&self) -> (egui::TextureId, (u32, u32)) {
+        (self.id, self.offscreen.size)
     }
 }
 
@@ -195,19 +254,30 @@ struct Session<A: EditorApp> {
     egui: egui::Context,
     egui_winit: egui_winit::State,
     egui_wgpu: egui_wgpu::Renderer,
-    /// The Game view's texture in egui and its size in pixels.
-    game_texture: Option<(egui::TextureId, (u32, u32))>,
-    /// The texture is sampled smoothly: it's being shrunk to fill.
-    game_texture_smooth: bool,
+    /// The frames the Scene and Game tabs show.
+    scene_target: Option<ViewTarget>,
+    game_target: Option<ViewTarget>,
+    /// The play mode last frame, to notice Play and Stop, and what Play
+    /// put behind the Game tab, for Stop to bring back.
+    last_mode: PlayMode,
+    front: Option<layout::Front>,
     /// The Material tab's preview: a renderer of its own on the same GPU
     /// and its frame's texture in egui. `None` until first wanted, and for
     /// good once the app says it can't draw one.
     material_preview: Option<(Renderer, egui::TextureId)>,
     material_preview_unsupported: bool,
+    /// The Canvas tab's design: its own renderer on the same GPU (so its
+    /// size never resizes the views' frames), its texture and size.
+    canvas_design: Option<(Renderer, egui::TextureId, (u32, u32))>,
     /// The fullscreen state last given to the window, and when.
     fullscreen_applied: bool,
     fullscreen_applied_at: Instant,
     dock: DockState<Tab>,
+    /// Where the dock's layout is saved, the text last saved (or loaded),
+    /// and when it was last compared.
+    layout_file: Option<PathBuf>,
+    layout_text: String,
+    layout_checked: Instant,
     panels: Panels,
     history: History,
     /// The edit-mode history, kept aside during a run.
@@ -263,6 +333,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         app.set_play_mode(play.mode());
 
         let egui = egui::Context::default();
+        crate::theme::apply(&egui);
         let egui_winit = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,
@@ -277,19 +348,13 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             egui_wgpu::RendererOptions::default(),
         );
 
-        let mut dock = DockState::new(vec![
-            Tab::Game,
-            Tab::Tilemap,
-            Tab::Sprites,
-            Tab::Animation,
-            Tab::Particles,
-            Tab::Lighting,
-            Tab::Material,
-        ]);
-        let surface = dock.main_surface_mut();
-        let [game, _] = surface.split_left(NodeIndex::root(), 0.18, vec![Tab::Hierarchy]);
-        let [game, _] = surface.split_right(game, 0.76, vec![Tab::Inspector, Tab::Debug]);
-        surface.split_below(game, 0.70, vec![Tab::Project, Tab::Console]);
+        // Saved per project, next to its assets folder.
+        let layout_file = app
+            .assets()
+            .and_then(|db| db.root())
+            .and_then(|assets| assets.parent())
+            .map(layout::layout_file);
+        let dock = layout::load(layout_file.as_deref());
 
         let now = Instant::now();
         let registry_for_prefabs = app.registry().cloned().map(reign_assets::Prefabs::new);
@@ -305,16 +370,27 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             egui,
             egui_winit,
             egui_wgpu,
-            game_texture: None,
-            game_texture_smooth: false,
+            scene_target: None,
+            game_target: None,
+            last_mode: PlayMode::Edit,
+            front: None,
             material_preview: None,
             material_preview_unsupported: false,
+            canvas_design: None,
             fullscreen_applied: false,
             fullscreen_applied_at: Instant::now(),
             dock,
+            layout_file,
+            // Written out at the first check, so a file the load cleaned
+            // up (unknown tabs dropped) is replaced.
+            layout_text: String::new(),
+            layout_checked: now,
             panels: Panels {
                 selected: None,
                 drag: None,
+                ui_drag: None,
+                canvas: Default::default(),
+                open_canvas_tab: false,
                 view_map: None,
                 scene_camera: None,
                 drawn_scene: None,
@@ -326,6 +402,13 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 create_items: Vec::new(),
                 create: None,
                 hierarchy: HierarchyState::default(),
+                view_anim: None,
+                flying: false,
+                fly_look: (0.0, 0.0),
+                fly_speed: 8.0,
+                fly_held: 0.0,
+                fly_speed_shown: None,
+                clipboard: None,
                 new_scene: None,
                 pending_switch: None,
                 switch_answer: None,
@@ -336,9 +419,22 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 game_fullscreen: false,
                 fullscreen_since: None,
                 fill_view: false,
+                scene_space: None,
                 game_space: None,
+                scene_image: None,
                 game_image: None,
+                game_view: None,
+                scene_focused: false,
                 game_focused: false,
+                // Until the first frame says, both are drawn.
+                scene_shown: true,
+                game_shown: true,
+                scene_shown_now: false,
+                game_shown_now: false,
+                game_options: game_view::Options::default(),
+                maximized: false,
+                frame_rate: FrameRate::default(),
+                run_ticks: 0,
                 cursor: None,
                 console,
                 levels: [true, true, true, false, false],
@@ -355,6 +451,8 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 prefab_action: None,
                 prefab_back: false,
                 prefab_save: false,
+                prefab_auto_save: true,
+                prefab_undrawn: false,
             },
             prefabs: registry_for_prefabs,
             prefab_mode: None,
@@ -401,6 +499,15 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         let Some(s) = self.session.as_mut() else { return };
+        // Flying round the Scene view looks with the raw motion, since the
+        // cursor is locked in place.
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && s.panels.flying
+        {
+            s.panels.fly_look.0 += dx as f32;
+            s.panels.fly_look.1 += dy as f32;
+            return;
+        }
         // Mouse look belongs to the game only while it plays and has the
         // Game view's focus (a click there gives it).
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
@@ -413,14 +520,23 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(s) = self.session.as_mut() {
+            s.save_layout(true);
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(s) = &self.session else { return };
         if self.config.app.exit_after.is_some_and(|limit| s.started.elapsed() >= limit) {
             event_loop.exit();
             return;
         }
-        // A game can lock the cursor only while it plays with the focus.
-        if s.play.mode() != PlayMode::Playing || !s.panels.game_focused {
+        // A game can lock the cursor only while it plays with the focus;
+        // the Scene view locks it while flying.
+        if s.panels.flying {
+            reign_app::set_cursor_locked(&s.window, true);
+        } else if s.play.mode() != PlayMode::Playing || !s.panels.game_focused {
             reign_app::set_cursor_locked(&s.window, false);
         }
         event_loop.set_control_flow(ControlFlow::Poll);
@@ -452,8 +568,9 @@ impl<A: EditorApp> Session<A> {
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
                 let over = self.panels.cursor_over_game(ppp);
                 self.panels.game_focused = over;
-                // While not playing, clicks in the Game view are the
-                // editor's: select and move.
+                self.panels.scene_focused = self.panels.cursor_over_scene(ppp);
+                // Clicks in the Game tab are the game's while it plays;
+                // clicks in the Scene tab are always the editor's.
                 (true, over && self.play.mode() == PlayMode::Playing)
             }
             WindowEvent::MouseInput { state: ElementState::Released, .. } => (true, true),
@@ -465,12 +582,22 @@ impl<A: EditorApp> Session<A> {
                 )
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // Escape hands the cursor back: the Game view loses focus
+                // (which unlocks it) until it's clicked again.
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                    && self.play.mode() == PlayMode::Playing
+                    && self.panels.game_focused
+                {
+                    self.panels.game_focused = false;
+                }
                 let state = KeyState {
                     pressed: event.state == ElementState::Pressed,
                     repeat: event.repeat,
                     command: self.panels.command,
-                    game_has_keyboard: self.play.mode() == PlayMode::Playing
-                        && (self.panels.game_focused || self.panels.cursor_over_game(ppp))
+                    game_has_keyboard: self
+                        .panels
+                        .game_input(self.play.mode() == PlayMode::Playing, ppp)
                         && !self.egui.egui_wants_keyboard_input(),
                 };
                 match route_key(event.physical_key, state) {
@@ -513,14 +640,13 @@ impl<A: EditorApp> Session<A> {
             }
             FullscreenSync::Nothing => {}
         }
-        self.fit_game_texture();
         self.reload_assets(event_loop);
         self.app.set_play_mode(self.play.mode());
 
         let ppp = self.egui.pixels_per_point();
-        let game_input = self.play.mode() == PlayMode::Playing
-            && (self.panels.game_focused || self.panels.cursor_over_game(ppp));
+        let game_input = self.panels.game_input(self.play.mode() == PlayMode::Playing, ppp);
         self.pads.set_enabled(game_input);
+        self.panels.frame_rate.add(elapsed.as_secs_f32());
         let pads = self.pads.poll(dt);
         let mut heard = std::mem::take(&mut self.heard_keys);
         heard.extend(pads.heard.iter().copied().map(Heard::Pad));
@@ -533,6 +659,8 @@ impl<A: EditorApp> Session<A> {
             self.panels.status = Some("Leave Prefab Mode to play".into());
         }
         let ticks = self.play.advance(elapsed);
+        self.panels.run_ticks =
+            if self.play.in_run() { self.panels.run_ticks + u64::from(ticks) } else { 0 };
         if self.play.mode() == PlayMode::Playing || ticks > 0 {
             // A step is one tick's worth of time for the game's real-time
             // parts too (menus, fades).
@@ -553,32 +681,12 @@ impl<A: EditorApp> Session<A> {
                 Ctx::hosted(&self.window, &mut self.renderer, &self.pads, event_loop, view);
             self.app.late_update(&mut ctx, &frame);
         }
-        // The game presents into the Game view's texture. In Prefab Mode
-        // the scene holds a prefab, not the game's content: the game
-        // neither draws nor syncs until the scene is back.
+        // In Prefab Mode the scene holds a prefab, not the game's content:
+        // only the Scene tab draws it, through the editor camera. Outside
+        // state isn't synced in: it's the game's, and would land in the
+        // prefab.
+        self.draw_views();
         if self.prefab_mode.is_none() {
-            self.panels.drawn_scene = None;
-            let camera = self.panels.scene_camera;
-            // Fullscreen shows the game as it plays, not the scene tools' view.
-            if self.play.mode() != PlayMode::Playing
-                && !self.panels.game_fullscreen
-                && let Some(camera) = camera
-                && self.app.draw_scene(
-                    &mut self.renderer,
-                    SceneView {
-                        selected: self.panels.selected,
-                        three_d: self.panels.scene_3d,
-                        ..camera
-                    },
-                )
-            {
-                self.panels.drawn_scene = Some(camera);
-            } else {
-                self.app.draw(&mut self.renderer, self.play.alpha());
-                if self.panels.scene_camera.is_none() {
-                    self.panels.scene_camera = self.app.view_origin().map(SceneView::new);
-                }
-            }
             // Bring outside state into the scene, and note it before the UI.
             self.app.sync_scene();
         }
@@ -600,9 +708,13 @@ impl<A: EditorApp> Session<A> {
         // The editor UI, over the whole window.
         self.panels.tool_hover = self.panels.tool_hover_now.take();
         self.panels.tilemap_was_visible = std::mem::take(&mut self.panels.tilemap_visible);
-        // Set again if the Game tab is shown; a hidden Game view takes no
-        // input.
+        // Set again if the Scene and Game tabs are shown; a hidden view
+        // takes no input and isn't drawn.
+        self.panels.scene_image = None;
         self.panels.game_image = None;
+        self.panels.game_view = None;
+        self.panels.scene_shown_now = false;
+        self.panels.game_shown_now = false;
         let selected_before = (self.panels.selected, self.panels.project.selected);
         let assets = self.app.assets();
         let mut input = self.egui_winit.take_egui_input(&self.window);
@@ -623,7 +735,8 @@ impl<A: EditorApp> Session<A> {
             egui,
             dock,
             panels,
-            game_texture,
+            scene_target,
+            game_target,
             history,
             stashed_history,
             dirty_at_play,
@@ -635,21 +748,31 @@ impl<A: EditorApp> Session<A> {
         let output = egui.run_ui(input, |ui| {
             shortcuts(ui, app, panels, &mut requests);
             let fullscreen = panels.game_fullscreen;
+            let panels_maximized = panels.maximized;
             if !fullscreen {
-                let state = ToolbarState { history, stashed_history, dirty, dirty_at_play };
+                let state = ToolbarState {
+                    history,
+                    stashed_history,
+                    dirty,
+                    dirty_at_play,
+                    dock: &mut *dock,
+                };
                 toolbar(ui, app, play, panels, state, &mut requests);
             }
-            let mut style = Style::from_egui(ui.style());
-            style.tab_bar.fill_tab_bar = true;
+            let style = crate::theme::dock_style(ui.style());
             let layer_names = app.layer_names();
             let tag_names = app.tag_names();
+            let game_window = app.game_window_size();
             let mut viewer = Viewer {
                 layer_names: &layer_names,
                 tag_names: &tag_names,
                 app: &mut *app,
                 play: &*play,
                 panels: &mut *panels,
-                game_texture: *game_texture,
+                scene_texture: scene_target.as_ref().map(ViewTarget::texture),
+                game_texture: game_target.as_ref().map(ViewTarget::texture),
+                scene_smooth: scene_target.as_ref().is_some_and(|t| t.smooth),
+                game_window,
                 window,
                 renderer: &mut *renderer,
                 pads,
@@ -689,10 +812,13 @@ impl<A: EditorApp> Session<A> {
                         ui.ctx().request_repaint();
                     }
                 });
+            } else if panels_maximized {
+                // Maximize on Play: the Game tab alone under the toolbar.
+                egui::CentralPanel::default().show(ui, |ui| viewer.ui(ui, &mut Tab::Game));
             } else {
                 DockArea::new(dock)
                     .style(style)
-                    .show_close_buttons(false)
+                    .show_close_buttons(true)
                     .show_leaf_close_all_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_inside(ui, &mut viewer);
@@ -700,6 +826,16 @@ impl<A: EditorApp> Session<A> {
             scene_dialogs(ui.ctx(), app, panels, &mut requests);
         });
         self.app.set_play_mode(self.play.mode());
+        self.panels.scene_shown = self.panels.scene_shown_now;
+        self.panels.game_shown = self.panels.game_shown_now;
+        // A hidden view keeps no focus: the game can't take keys from
+        // behind another tab.
+        self.panels.game_focused &= self.panels.game_shown;
+        self.panels.scene_focused &= self.panels.scene_shown;
+        self.follow_play_mode();
+        if std::mem::take(&mut self.panels.open_canvas_tab) {
+            layout::open_tab(&mut self.dock, Tab::Canvas);
+        }
         // An icon the app just changed (a project setting): show it now.
         if let Some(icon) = self.app.take_window_icon() {
             match Icon::from_rgba(icon.rgba, icon.width, icon.height) {
@@ -713,11 +849,14 @@ impl<A: EditorApp> Session<A> {
             self.base_title = title;
         }
         self.apply_create();
+        self.save_layout(false);
         self.after_panels(selected_before);
         self.prefab_requests();
         self.draw_material_preview();
+        self.draw_canvas_design();
         let quit = requests.quit;
         self.track_edits(base, base_hash, requests);
+        self.auto_save_prefab();
         self.answer_switch();
         self.import_dropped(dropped);
         if quit {
@@ -797,38 +936,188 @@ impl<A: EditorApp> Session<A> {
         }
     }
 
-    /// Sizes the offscreen frame for the Game tab (see [`game_view_scale`])
-    /// and keeps egui's texture pointing at it.
-    fn fit_game_texture(&mut self) {
-        let ppp = self.egui.pixels_per_point();
-        let (scale, smooth) = self.panels.game_space.map_or((1, false), |space| {
-            let size = ((space.width() * ppp) as u32, (space.height() * ppp) as u32);
-            game_view_scale(size, self.panels.fill_view)
-        });
-        let size = (VIEW_WIDTH * scale, VIEW_HEIGHT * scale);
-        if self.game_texture.is_some_and(|(_, current)| current == size)
-            && self.game_texture_smooth == smooth
-        {
+    /// Draws the Canvas tab's design view when the tab showed it last
+    /// frame: the chosen canvas laid out on a frame the chosen resolution
+    /// big, by a renderer of its own, for the tab to show next frame.
+    fn draw_canvas_design(&mut self) {
+        let Some(wanted) = self.panels.canvas.wanted.take() else { return };
+        if self.panels.canvas.unsupported {
             return;
         }
-        let offscreen = self.renderer.create_offscreen(size.0, size.1);
-        let device = self.renderer.device();
-        let filter = if smooth { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
-        let id = match self.game_texture {
-            Some((id, _)) => {
-                self.egui_wgpu.update_egui_texture_from_wgpu_texture(
-                    device,
-                    &offscreen.raw_view,
-                    filter,
-                    id,
-                );
-                id
+        let (canvas, showing, size) = wanted;
+        if self.canvas_design.as_ref().is_some_and(|(_, _, s)| *s != size)
+            && let Some((_, id, _)) = self.canvas_design.take()
+        {
+            self.egui_wgpu.free_texture(&id);
+        }
+        if self.canvas_design.is_none() {
+            let renderer = self.renderer.sibling(size);
+            let Some(offscreen) = renderer.offscreen() else { return };
+            let id = self.egui_wgpu.register_native_texture(
+                self.renderer.device(),
+                &offscreen.raw_view,
+                wgpu::FilterMode::Linear,
+            );
+            self.canvas_design = Some((renderer, id, size));
+        }
+        let Some((renderer, id, _)) = &mut self.canvas_design else { return };
+        if self.app.draw_ui_design(renderer, canvas, showing) {
+            self.panels.canvas.drawn = Some((wanted, *id));
+        } else {
+            self.panels.canvas.unsupported = true;
+            self.panels.canvas.drawn = None;
+        }
+    }
+
+    /// Draws the Scene and Game tabs' frames, each only while its tab is
+    /// shown: Scene through the editor camera ([`EditorApp::draw_scene`]),
+    /// Game through the game's camera ([`App::draw`]). The game ticked
+    /// once already; drawing twice doesn't run it again.
+    ///
+    /// Both are drawn by the one renderer, which keeps its GPU resources
+    /// (textures, meshes, materials) for both, by pointing its offscreen
+    /// frame at each tab's target in turn. Its internal frame is sized by
+    /// the offscreen's whole-number scale, so while both show, Scene is
+    /// drawn at Game's scale and shown resized, rather than the renderer
+    /// remaking its targets twice a frame.
+    ///
+    /// In Prefab Mode only the Scene tab draws, always through the editor
+    /// camera (framed on the prefab if there's none): the game's own frame
+    /// would show a prefab as if it were the game.
+    fn draw_views(&mut self) {
+        let prefab = self.prefab_mode.is_some();
+        let fullscreen = self.panels.game_fullscreen;
+        let solo_game = fullscreen || self.panels.maximized;
+        let show_game = !prefab && (solo_game || self.panels.game_shown);
+        let show_scene = !solo_game && self.panels.scene_shown;
+        // Until there's an editor camera, it starts where the game's is.
+        let need_camera = self.panels.scene_camera.is_none();
+        self.fit_view_targets(show_scene, show_game);
+        self.panels.drawn_scene = None;
+        if prefab {
+            if self.panels.scene_camera.is_none() {
+                // Entering, or Reset view: framed on the prefab.
+                self.panels.scene_camera = Some(self.frame_prefab().0);
             }
-            None => self.egui_wgpu.register_native_texture(device, &offscreen.raw_view, filter),
+            if show_scene {
+                if let Some(target) = &self.scene_target {
+                    self.renderer.set_offscreen(Some(target.offscreen.clone()));
+                }
+                let camera = self.panels.scene_camera.expect("framed above");
+                let view = SceneView {
+                    selected: self.panels.selected,
+                    three_d: self.panels.scene_3d,
+                    ..camera
+                };
+                let drawn = self.app.draw_scene(&mut self.renderer, view);
+                self.panels.prefab_undrawn = !drawn;
+                if drawn {
+                    self.panels.drawn_scene = Some(camera);
+                }
+            }
+            return;
+        }
+        if show_scene || need_camera {
+            if let Some(target) = &self.scene_target {
+                self.renderer.set_offscreen(Some(target.offscreen.clone()));
+            }
+            if let Some(camera) = self.panels.scene_camera
+                && self.app.draw_scene(
+                    &mut self.renderer,
+                    SceneView {
+                        selected: self.panels.selected,
+                        three_d: self.panels.scene_3d,
+                        ..camera
+                    },
+                )
+            {
+                self.panels.drawn_scene = Some(camera);
+            } else {
+                // No editor camera yet, or an app without one: the Scene
+                // tab shows the game's frame.
+                self.app.draw(&mut self.renderer, self.play.alpha());
+                if self.panels.scene_camera.is_none() {
+                    self.panels.scene_camera = self.app.view_origin().map(SceneView::new);
+                }
+            }
+        }
+        if show_game {
+            if let Some(target) = &self.game_target {
+                self.renderer.set_offscreen(Some(target.offscreen.clone()));
+            }
+            self.app.draw(&mut self.renderer, self.play.alpha());
+        }
+    }
+
+    /// Sizes the Scene and Game tabs' frames for the space they had last
+    /// frame and keeps egui's textures pointing at them.
+    fn fit_view_targets(&mut self, show_scene: bool, show_game: bool) {
+        let ppp = self.egui.pixels_per_point();
+        let px = |r: Rect| ((r.width() * ppp) as u32, (r.height() * ppp) as u32);
+        let fill = self.panels.fill_view;
+        let whole = |space| game_view_scale(space, fill);
+        // F11 shows the game as a fullscreen window would.
+        let aspect = if self.panels.game_fullscreen {
+            game_view::Aspect::Free
+        } else {
+            self.panels.game_options.aspect
         };
-        self.game_texture = Some((id, size));
-        self.game_texture_smooth = smooth;
-        self.renderer.set_offscreen(Some(offscreen));
+        let window = self.app.game_window_size();
+        let (game_size, game_smooth) = match self.panels.game_space {
+            Some(space) => game_view::frame_size(aspect, px(space), window, whole),
+            None => ((VIEW_WIDTH, VIEW_HEIGHT), false),
+        };
+        let (own_scale, scene_smooth) =
+            self.panels.scene_space.map_or((1, false), |s| whole(px(s)));
+        let scene_scale =
+            if show_scene && show_game { view_scale(game_size.0, game_size.1) } else { own_scale };
+        let scene_size = (VIEW_WIDTH * scene_scale, VIEW_HEIGHT * scene_scale);
+        let scene_smooth = scene_smooth || scene_scale != own_scale;
+        let mut fit = |target: &mut Option<ViewTarget>, size: (u32, u32), smooth: bool| {
+            if target.as_ref().is_some_and(|t| t.offscreen.size == size && t.smooth == smooth) {
+                return;
+            }
+            let offscreen = self.renderer.create_offscreen(size.0, size.1);
+            let device = self.renderer.device();
+            let filter = if smooth { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
+            let id = match target {
+                Some(t) => {
+                    self.egui_wgpu.update_egui_texture_from_wgpu_texture(
+                        device,
+                        &offscreen.raw_view,
+                        filter,
+                        t.id,
+                    );
+                    t.id
+                }
+                None => self.egui_wgpu.register_native_texture(device, &offscreen.raw_view, filter),
+            };
+            *target = Some(ViewTarget { id, offscreen, smooth });
+        };
+        fit(&mut self.scene_target, scene_size, scene_smooth);
+        fit(&mut self.game_target, game_size, game_smooth);
+    }
+
+    /// Play brings the Game tab to the front (and maximizes it, if asked);
+    /// Stop puts back the tabs that were in front before.
+    fn follow_play_mode(&mut self) {
+        let mode = self.play.mode();
+        let was = std::mem::replace(&mut self.last_mode, mode);
+        match (was == PlayMode::Edit, mode == PlayMode::Edit) {
+            (true, false) => {
+                self.front = Some(layout::show_game(&mut self.dock));
+                self.panels.maximized = self.panels.game_options.maximize_on_play;
+                self.panels.game_focused = true;
+            }
+            (false, true) => {
+                if let Some(front) = self.front.take() {
+                    layout::restore_front(&mut self.dock, front);
+                }
+                self.panels.maximized = false;
+                self.panels.game_focused = false;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -910,7 +1199,7 @@ fn route_key(key: PhysicalKey, state: KeyState) -> KeyRoute {
 /// number that fits, drawn with crisp pixels. With `fill`, where no whole
 /// number fits exactly, the next scale up, shrunk smoothly onto the view so
 /// it fills it (the view keeps 16:9; only a different aspect leaves bars).
-fn game_view_scale(space: (u32, u32), fill: bool) -> (u32, bool) {
+pub(crate) fn game_view_scale(space: (u32, u32), fill: bool) -> (u32, bool) {
     let whole = view_scale(space.0, space.1);
     let fits_exactly = (VIEW_WIDTH * whole == space.0 && VIEW_HEIGHT * whole <= space.1)
         || (VIEW_HEIGHT * whole == space.1 && VIEW_WIDTH * whole <= space.0);
@@ -996,6 +1285,12 @@ impl<A: EditorApp> Session<A> {
         };
         match id {
             Some(id) => {
+                // A prefab saves one root: new objects go under it.
+                if self.prefab_mode.is_some()
+                    && let Some(scene) = self.app.scene_mut()
+                {
+                    prefab_ui::adopt(scene, id);
+                }
                 self.panels.selected = Some(id);
                 self.panels.status = Some(label.clone());
                 self.panels.edit_label = Some(label);
@@ -1066,9 +1361,7 @@ impl<A: EditorApp> Session<A> {
                 return;
             }
         };
-        if let Some(found) = self.dock.find_tab(&tab) {
-            let _ = self.dock.set_active_tab(found);
-        }
+        layout::open_tab(&mut self.dock, tab);
     }
 
     /// Notices scene edits made through the UI and records them for undo,
@@ -1270,9 +1563,26 @@ impl<A: EditorApp> Session<A> {
         }
         log::info!("{status}");
         self.panels.status = Some(status);
-        if let Some(found) = self.dock.find_tab(&Tab::Project) {
-            let _ = self.dock.set_active_tab(found);
+        layout::open_tab(&mut self.dock, Tab::Project);
+    }
+
+    /// Writes the dock's layout to the project when it changed: checked
+    /// once a second, or now when `now`.
+    fn save_layout(&mut self, now: bool) {
+        let Some(file) = &self.layout_file else { return };
+        if !now && self.layout_checked.elapsed() < Duration::from_secs(1) {
+            return;
         }
+        self.layout_checked = Instant::now();
+        let text = layout::to_text(&self.dock);
+        if text == self.layout_text {
+            return;
+        }
+        if let Err(e) = layout::save(file, &text) {
+            log::warn!("can't save the editor layout to {}: {e}", file.display());
+        }
+        // Not retried every second when the folder can't be written.
+        self.layout_text = text;
     }
 
     /// Sets the scene aside and edits the prefab `guid` on its own.
@@ -1305,17 +1615,70 @@ impl<A: EditorApp> Session<A> {
             history: std::mem::take(&mut self.history),
             saved: self.saved.take(),
             selected: self.panels.selected.take(),
+            view: prefab_ui::SavedView { camera: None, three_d: false },
         });
+        // Its own camera, framed on the prefab, in 3D if it has 3D objects;
+        // the scene's is kept for Back.
+        let (camera, three_d) = self.frame_prefab();
+        let kept = self.swap_scene_view(prefab_ui::SavedView { camera: Some(camera), three_d });
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.view = kept;
+        }
+        // Shown where the prefab is drawn.
+        layout::open_tab(&mut self.dock, Tab::Scene);
         self.panels.selected = self.app.scene().and_then(|s| s.roots().first().copied());
+        // A UI prefab opens in the Canvas tab too.
+        if let Some(canvas) = self.panels.selected.and_then(|r| self.app.ui_canvas_of(r)) {
+            self.panels.canvas.show(canvas, None);
+            layout::open_tab(&mut self.dock, Tab::Canvas);
+        }
         self.dirty_cache = None;
         self.swapped = true;
         self.panels.status = Some(format!("Prefab Mode: {name}"));
         log::info!("prefab mode: {name}");
     }
 
+    /// A Scene-view camera framed on the open scene's objects (the prefab,
+    /// in Prefab Mode), and whether it has 3D objects to look at in 3D.
+    fn frame_prefab(&self) -> (SceneView, bool) {
+        let Some(scene) = self.app.scene() else { return prefab_ui::framed(&[], &[]) };
+        let ids = scene.walk();
+        let boxes: Vec<_> = ids.iter().map(|id| gizmo::world_box(scene, *id)).collect();
+        let spheres: Vec<_> = ids.iter().filter_map(|id| self.app.object_3d(*id)).collect();
+        prefab_ui::framed(&boxes, &spheres)
+    }
+
+    /// Puts the Scene view's camera back to what [`prefab_ui::SavedView`]
+    /// kept, and forgets any move or glide in progress on the other one.
+    fn swap_scene_view(&mut self, to: prefab_ui::SavedView) -> prefab_ui::SavedView {
+        let was = to.swap_into(&mut self.panels.scene_camera, &mut self.panels.scene_3d);
+        self.panels.view_anim = None;
+        self.panels.drag = None;
+        self.panels.handle_drag = None;
+        self.panels.flying = false;
+        was
+    }
+
+    /// In Prefab Mode with Auto Save on: saves the prefab once an edit is
+    /// done (see [`prefab_ui::auto_save_due`]).
+    fn auto_save_prefab(&mut self) {
+        if self.prefab_mode.is_none() || !self.panels.prefab_auto_save {
+            return;
+        }
+        let pointer_down = self.egui.input(|i| i.pointer.any_down());
+        let typing = self.egui.egui_wants_keyboard_input();
+        let scene = self.app.scene().cloned();
+        let hash = scene.as_ref().map(checksum);
+        let dirty = self.dirty(&scene, hash);
+        if prefab_ui::auto_save_due(true, dirty, pointer_down, typing) {
+            self.save_prefab();
+        }
+    }
+
     /// Brings the scene back, with its instances updated from the prefab.
     fn exit_prefab_mode(&mut self) {
         let Some(mode) = self.prefab_mode.take() else { return };
+        self.swap_scene_view(mode.view);
         self.commit_edit();
         if let Some(scene) = self.app.scene_mut() {
             *scene = mode.scene;
@@ -1618,6 +1981,29 @@ fn shortcuts<A: EditorApp>(
     } else if new_child && let Some(parent) = panels.selected {
         panels.create = Some(CreateRequest { item: None, parent: Some(parent) });
     }
+    let (copy, cut, paste) = ui.input_mut(|i| {
+        if typing {
+            return (false, false, false);
+        }
+        // egui turns the platform's copy, cut and paste keys into events.
+        let mut found = (false, false, false);
+        i.events.retain(|e| match e {
+            egui::Event::Copy => {
+                found.0 = true;
+                false
+            }
+            egui::Event::Cut => {
+                found.1 = true;
+                false
+            }
+            egui::Event::Paste(_) => {
+                found.2 = true;
+                false
+            }
+            _ => true,
+        });
+        found
+    });
     let (redo, undo, save, duplicate, delete) = ui.input_mut(|i| {
         let redo = i.consume_shortcut(&KeyboardShortcut::new(
             Modifiers::COMMAND | Modifiers::SHIFT,
@@ -1626,7 +2012,11 @@ fn shortcuts<A: EditorApp>(
         let undo = i.consume_shortcut(&command(Key::Z));
         let save = i.consume_shortcut(&command(Key::S));
         let duplicate = i.consume_shortcut(&command(Key::D));
-        let delete = !typing && i.key_pressed(Key::Delete);
+        // Delete, or Backspace (Cmd+Backspace on a Mac).
+        let delete = !typing
+            && (i.key_pressed(Key::Delete)
+                || i.consume_key(Modifiers::NONE, Key::Backspace)
+                || i.consume_key(Modifiers::COMMAND, Key::Backspace));
         (redo, undo, save, duplicate, delete)
     });
     // Text fields keep their own undo while typing; an asset tool under
@@ -1657,7 +2047,37 @@ fn shortcuts<A: EditorApp>(
     }
     requests.save |= save;
     let Some(scene) = app.scene_mut() else { return };
-    if let Some(id) = panels.selected.filter(|id| scene.contains(*id)) {
+    let selected = panels.selected.filter(|id| scene.contains(*id));
+    if (copy || cut)
+        && !over_tool
+        && let Some(id) = selected
+    {
+        panels.clipboard = Some((scene.clone(), id));
+        let name = scene.object(id).map(|o| o.name.clone()).unwrap_or_default();
+        // The paste key only reaches the editor while the system clipboard
+        // holds some text, so leave the name there.
+        ui.ctx().copy_text(name.clone());
+        panels.status = Some(format!("Copied {name}"));
+        if cut {
+            scene.despawn(id);
+            panels.selected = None;
+            panels.edit_label = Some("Cut".into());
+        }
+        return;
+    }
+    if paste
+        && !over_tool
+        && let Some((src, from)) = &panels.clipboard
+    {
+        // Beside the selection, or at the top level.
+        let parent = selected.and_then(|id| scene.parent(id));
+        if let Some(&(_, copy)) = scene.copy_tree_from(src, *from, parent).first() {
+            panels.selected = Some(copy);
+            panels.edit_label = Some("Paste".into());
+        }
+        return;
+    }
+    if let Some(id) = selected {
         if duplicate {
             panels.selected = scene.duplicate(id);
             panels.edit_label = Some("Duplicate".into());
@@ -1713,10 +2133,31 @@ struct ToolbarState<'a> {
     stashed_history: &'a mut Option<History>,
     dirty: bool,
     dirty_at_play: &'a mut bool,
+    dock: &'a mut DockState<Tab>,
 }
 
-/// Play, Pause, Step, Stop, the time scale, undo and redo, and the Scene
-/// menu.
+/// Every tab, ticked when open: choosing one opens or focuses it. Reset
+/// Layout goes back to the default.
+fn window_menu(ui: &mut egui::Ui, dock: &mut DockState<Tab>) {
+    ui.menu_button("Window", |ui| {
+        for row in layout::TABS {
+            let open = dock.find_tab(&row.tab).is_some();
+            let label = format!("{}  {}", if open { "✔" } else { "   " }, row.title);
+            if ui.button(label).clicked() {
+                layout::open_tab(dock, row.tab);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Reset Layout").clicked() {
+            *dock = layout::default_layout();
+            ui.close();
+        }
+    });
+}
+
+/// Play, Pause, Step, Stop, the time scale, undo and redo, and the Scene,
+/// GameObject and Window menus.
 fn toolbar<A: EditorApp>(
     ui: &mut egui::Ui,
     app: &mut A,
@@ -1764,6 +2205,7 @@ fn toolbar<A: EditorApp>(
                 }
                 panels.create_items = items;
             });
+            window_menu(ui, state.dock);
             let asked = app.toolbar_ui(ui);
             requests.save |= asked.save_scene;
             requests.quit |= asked.quit;
@@ -1795,26 +2237,58 @@ fn toolbar<A: EditorApp>(
                 }
                 if step { play.step(|| app.snapshot()) } else { play.play(|| app.snapshot()) }
             };
-            if ui.add_enabled(!playing, egui::Button::new("▶ Play")).clicked() {
-                enter_run(play, app, false);
-                log::info!("play");
-            }
-            if ui.add_enabled(playing, egui::Button::new("⏸ Pause")).clicked() {
-                play.pause();
-            }
-            if ui.button("⏭ Step").on_hover_text("Run exactly one fixed tick").clicked() {
-                enter_run(play, app, true);
-            }
-            if ui.add_enabled(play.in_run(), egui::Button::new("⏹ Stop")).clicked()
-                && let Some(snapshot) = play.stop()
+            // The play controls, as one group of toggles.
+            let control = |icon: &str, on: bool| {
+                let text = egui::RichText::new(icon).size(14.0);
+                let text = if on { text.color(Color32::WHITE) } else { text };
+                egui::Button::new(text)
+                    .selected(on)
+                    .min_size(egui::vec2(30.0, 22.0))
+                    .corner_radius(4)
+            };
+            // Close together, lit in the accent when on (put back after).
+            let spacing = ui.spacing().item_spacing.x;
+            let fill = ui.visuals().selection.bg_fill;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.visuals_mut().selection.bg_fill = crate::theme::ACCENT;
             {
-                app.restore(snapshot);
-                if let Some(stashed) = state.stashed_history.take() {
-                    *state.history = stashed;
+                if ui
+                    .add_enabled(!playing, control("▶", playing))
+                    .on_hover_text(if mode == PlayMode::Paused { "Resume" } else { "Play" })
+                    .on_disabled_hover_text("Playing")
+                    .clicked()
+                {
+                    enter_run(play, app, false);
+                    log::info!("play");
                 }
-                requests.run_changed = true;
-                log::info!("stop: restored the state from before Play");
+                if ui
+                    .add_enabled(play.in_run(), control("⏸", mode == PlayMode::Paused))
+                    .on_hover_text("Pause")
+                    .clicked()
+                    && playing
+                {
+                    play.pause();
+                }
+                if ui.add(control("⏭", false)).on_hover_text("Step one fixed tick").clicked() {
+                    enter_run(play, app, true);
+                }
+                let stop = ui
+                    .add_enabled(play.in_run(), control("⏹", false))
+                    .on_hover_text("Stop, and go back to the scene as it was before Play")
+                    .clicked();
+                if (stop || asked.stop_play)
+                    && let Some(snapshot) = play.stop()
+                {
+                    app.restore(snapshot);
+                    if let Some(stashed) = state.stashed_history.take() {
+                        *state.history = stashed;
+                    }
+                    requests.run_changed = true;
+                    log::info!("stop: restored the state from before Play");
+                }
             }
+            ui.spacing_mut().item_spacing.x = spacing;
+            ui.visuals_mut().selection.bg_fill = fill;
             ui.separator();
             if ui
                 .selectable_label(panels.game_fullscreen, "⛶ Fullscreen")
@@ -1824,36 +2298,51 @@ fn toolbar<A: EditorApp>(
                 panels.toggle_fullscreen();
             }
             ui.checkbox(&mut panels.fill_view, "Fill").on_hover_text(
-                "Scale the Game view to fill its space even when no whole-number                  scale fits (pixels may be slightly uneven). Off: crisp pixels,                  with borders where the space isn't a multiple of the view.",
+                "Scale the Scene view (and the Game view's Free Aspect) to fill its \
+                 space even when no whole-number scale fits (pixels may be slightly uneven). Off: crisp pixels, \
+                 with borders where the space isn't a multiple of the view.",
             );
-            ui.separator();
-            ui.label("Time scale");
             let mut scale = play.scale();
-            egui::ComboBox::from_id_salt("time scale").selected_text(format!("{scale}x")).show_ui(
-                ui,
-                |ui| {
+            egui::ComboBox::from_id_salt("time scale")
+                .selected_text(format!("{scale}x"))
+                .width(52.0)
+                .show_ui(ui, |ui| {
                     for s in TIME_SCALES {
                         ui.selectable_value(&mut scale, s, format!("{s}x"));
                     }
-                },
-            );
+                })
+                .response
+                .on_hover_text("Time scale");
             play.set_scale(scale);
-            ui.separator();
-            let (text, color) = match mode {
-                PlayMode::Edit => ("EDIT", ui.visuals().weak_text_color()),
-                PlayMode::Playing => ("PLAYING", Color32::from_rgb(140, 200, 255)),
-                PlayMode::Paused => ("PAUSED", Color32::from_rgb(255, 200, 110)),
-            };
-            ui.label(egui::RichText::new(text).strong().color(color));
-            if let Some(path) = app.scene_path() {
-                let dirty = if play.in_run() { *state.dirty_at_play } else { state.dirty };
-                let name = format!("{}{}", file_name(&path), if dirty { "*" } else { "" });
-                ui.label(egui::RichText::new(name).monospace())
-                    .on_hover_text(path.display().to_string());
-            }
-            if let Some(status) = &panels.status {
-                ui.label(egui::RichText::new(status).weak());
-            }
+            // Mode, scene and status, from the right edge.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (text, fill) = match mode {
+                    PlayMode::Edit => ("EDIT", Color32::from_gray(70)),
+                    PlayMode::Playing => ("PLAYING", crate::theme::ACCENT),
+                    PlayMode::Paused => ("PAUSED", Color32::from_rgb(190, 130, 40)),
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(text).strong().size(11.0).color(Color32::WHITE),
+                        );
+                    });
+                if let Some(path) = app.scene_path() {
+                    let dirty = if play.in_run() { *state.dirty_at_play } else { state.dirty };
+                    let name = format!("{}{}", file_name(&path), if dirty { " •" } else { "" });
+                    ui.label(egui::RichText::new(name).strong()).on_hover_text(if dirty {
+                        format!("{}\nUnsaved changes", path.display())
+                    } else {
+                        path.display().to_string()
+                    });
+                }
+                if let Some(status) = &panels.status {
+                    ui.add(egui::Label::new(egui::RichText::new(status).weak()).truncate());
+                }
+            });
         });
     });
 }
@@ -1862,7 +2351,13 @@ struct Viewer<'a, A: EditorApp> {
     app: &'a mut A,
     play: &'a PlayControl<A::Snapshot>,
     panels: &'a mut Panels,
+    /// The Scene and Game tabs' frames in egui and their sizes in pixels.
+    scene_texture: Option<(egui::TextureId, (u32, u32))>,
     game_texture: Option<(egui::TextureId, (u32, u32))>,
+    /// The Scene frame is sampled smoothly, so it's resized to fill.
+    scene_smooth: bool,
+    /// The game's window size, for the Game tab's aspect menu.
+    game_window: Option<(u32, u32)>,
     window: &'a Window,
     renderer: &'a mut Renderer,
     pads: &'a Pads,
@@ -1903,23 +2398,20 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
             Tab::Material => self.panels.material.editing().is_some_and(|(_, d)| d),
             _ => false,
         };
-        if *tab == Tab::Game && self.play.mode() != PlayMode::Playing {
-            return "Scene".into();
-        }
-        format!("{tab:?}{}", if dirty { "*" } else { "" }).into()
+        format!("{}{}", tab.info().title, if dirty { "*" } else { "" }).into()
     }
 
     fn id(&mut self, tab: &mut Tab) -> egui::Id {
         egui::Id::new(*tab)
     }
 
-    fn is_closeable(&self, _tab: &Tab) -> bool {
-        false
+    fn is_closeable(&self, tab: &Tab) -> bool {
+        tab.info().closable
     }
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Game | Tab::Console | Tab::Project => [false, false],
+            Tab::Scene | Tab::Game | Tab::Console | Tab::Project | Tab::Canvas => [false, false],
             Tab::Tilemap
             | Tab::Sprites
             | Tab::Animation
@@ -1932,19 +2424,19 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         match tab {
+            Tab::Scene => self.scene_view(ui),
             Tab::Game if self.prefab_mode.is_some() => {
-                if let Some(scene) = self.app.scene() {
-                    let name = self.prefab_mode.unwrap_or("");
-                    prefab_ui::canvas(ui, scene, name, &mut self.panels.selected);
-                }
+                ui.centered_and_justified(|ui| {
+                    ui.weak("Leave Prefab Mode to play");
+                });
             }
-            Tab::Game => self.game(ui),
+            Tab::Game => self.game_view(ui),
             Tab::Hierarchy => match self.app.scene_mut() {
                 Some(scene) => {
                     if let Some(name) = self.prefab_mode {
-                        let (back, save) = prefab_ui::breadcrumb(ui, name, self.dirty);
-                        self.panels.prefab_back |= back;
-                        self.panels.prefab_save |= save;
+                        // Back and Save are on the Scene tab's bar.
+                        ui.label(egui::RichText::new(format!("Prefab: {name}")).strong());
+                        ui.separator();
                     }
                     if let Some(label) = hierarchy::hierarchy(
                         ui,
@@ -1956,6 +2448,14 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
                         &mut self.panels.hierarchy,
                     ) {
                         self.panels.edit_label = Some(label);
+                    }
+                    // Double-clicked UI opens in the Canvas tab.
+                    if std::mem::take(&mut self.panels.hierarchy.open)
+                        && let Some(id) = self.panels.selected
+                        && let Some(canvas) = self.app.ui_canvas_of(id)
+                    {
+                        self.panels.canvas.show(canvas, None);
+                        self.panels.open_canvas_tab = true;
                     }
                 }
                 None => {
@@ -2003,12 +2503,34 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
                             Some(inspector::Action::NewComponent(name)) => {
                                 self.app.create_component(&name)
                             }
-                            None => {}
+                            Some(inspector::Action::Anchors(id, min, max))
+                                if self.app.set_ui_anchors(id, min, max) =>
+                            {
+                                self.panels.edit_label = Some("Anchor preset".into());
+                            }
+                            Some(inspector::Action::Anchors(..)) | None => {}
                         }
                     }
                     _ => {
-                        ui.weak("Select an object in the Hierarchy or the Game view.");
+                        ui.weak("Select an object in the Hierarchy or the Scene view.");
                     }
+                }
+            }
+            Tab::Canvas => {
+                if self.play.in_run() {
+                    ui.weak("Playing: changes here are discarded on Stop.");
+                }
+                let window = self.app.game_window_size();
+                let assets = self.assets;
+                if let Some(label) = crate::canvas_tab::ui(
+                    ui,
+                    &mut *self.app,
+                    &mut self.panels.canvas,
+                    &mut self.panels.selected,
+                    window,
+                    assets,
+                ) {
+                    self.panels.edit_label = Some(label);
                 }
             }
             Tab::Debug => {
@@ -2056,12 +2578,21 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
 }
 
 impl<A: EditorApp> Viewer<'_, A> {
-    /// The frame, centred and letterboxed, at whole-number scale where it
-    /// fits and scaled down to fit where it doesn't. While not playing, the
-    /// scene tools work on it: click to select, drag to move.
-    fn game(&mut self, ui: &mut egui::Ui) {
-        let playing = self.play.mode() == PlayMode::Playing;
-        if !playing && self.panels.drawn_scene.is_some() {
+    /// The Scene tab: the scene through the editor's camera, centred, at
+    /// whole-number scale where it fits and scaled down to fit where it
+    /// doesn't. The scene tools work on it in every mode: click to select,
+    /// drag to move, the camera controls.
+    ///
+    /// In Prefab Mode a bar over it names the prefab, with Back, Save and
+    /// Auto Save, and it shows the prefab through Prefab Mode's camera.
+    fn scene_view(&mut self, ui: &mut egui::Ui) {
+        self.panels.scene_shown_now = true;
+        if let Some(name) = self.prefab_mode {
+            let clicks = prefab_ui::header(ui, name, self.dirty, &mut self.panels.prefab_auto_save);
+            self.panels.prefab_back |= clicks.back;
+            self.panels.prefab_save |= clicks.save;
+        }
+        if self.panels.drawn_scene.is_some() {
             let mut focus = false;
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.panels.scene_3d, false, "2D")
@@ -2097,17 +2628,25 @@ impl<A: EditorApp> Viewer<'_, A> {
                     {
                         self.panels.handle_space = space.toggled();
                     }
-                    ui.weak(
-                        "Right-drag / Alt-drag: orbit · Middle-drag / Space-drag: pan · \
-                         Scroll: zoom · Click: select · Ctrl/Cmd-drag a handle: snap",
+                    ui.weak("Hold right mouse to look, WASD/QE to fly").on_hover_text(
+                        "Right mouse + move: look round · + WASD / Q E: fly \
+                             (Shift: faster, scroll: speed)\n\
+                             Alt + left drag: orbit · Middle or Space + drag: pan · \
+                             Scroll: zoom\n\
+                             Click: select · F or double-click in the Hierarchy: frame · \
+                             Ctrl/Cmd + drag a handle: snap\n\
+                             The corner gizmo: click an axis to look along it, the \
+                             middle for perspective or isometric",
                     );
                 } else {
-                    ui.weak("Middle-drag / Space-drag: pan · Scroll: zoom · Drag object: move");
+                    ui.weak("Right/Middle/Space-drag: pan · Scroll: zoom · Drag object: move");
                 }
             });
-            let keys = (self.panels.game_focused || ui.ui_contains_pointer())
+            let keys = (self.panels.scene_focused || ui.ui_contains_pointer())
                 && !ui.ctx().egui_wants_keyboard_input();
+            let keys = keys && !self.panels.flying;
             focus |= keys && ui.input(|i| i.key_pressed(egui::Key::F));
+            focus |= std::mem::take(&mut self.panels.hierarchy.frame);
             if keys && self.panels.scene_3d {
                 if ui.input(|i| i.key_pressed(egui::Key::W)) {
                     self.panels.tool_3d = crate::Tool3D::Move;
@@ -2124,38 +2663,54 @@ impl<A: EditorApp> Viewer<'_, A> {
             }
             if focus
                 && let (Some(camera), Some(scene), Some(id)) =
-                    (&mut self.panels.scene_camera, self.app.scene(), self.panels.selected)
+                    (self.panels.scene_camera, self.app.scene(), self.panels.selected)
                 && scene.contains(id)
             {
+                let mut to = camera;
                 if !self.panels.scene_3d {
-                    camera.focus(gizmo::world_box(scene, id));
+                    to.focus(gizmo::world_box(scene, id));
                 } else if let Some((centre, radius)) = self.app.object_3d(id) {
-                    camera.orbit.focus(centre, radius);
+                    to.orbit.focus(centre, radius);
+                }
+                self.panels.view_anim = Some((camera, to, Instant::now()));
+            }
+            // Glide, easing out, rather than jump.
+            if let Some((from, to, began)) = self.panels.view_anim {
+                let t = (began.elapsed().as_secs_f32() / VIEW_GLIDE).min(1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.panels.scene_camera = Some(from.lerp(&to, eased));
+                if t >= 1.0 {
+                    self.panels.view_anim = None;
                 }
             }
+        } else {
+            self.panels.view_anim = None;
+            self.panels.flying = false;
         }
         let space = ui.available_rect_before_wrap();
         ui.painter().rect_filled(space, 0.0, Color32::BLACK);
-        self.panels.game_space = Some(space);
-        let Some((id, (w, h))) = self.game_texture else { return };
-        let ppp = ui.ctx().pixels_per_point();
-        let mut size = Vec2::new(w as f32, h as f32) / ppp;
-        if size.x > space.width() || size.y > space.height() {
-            size *= (space.width() / size.x).min(space.height() / size.y);
+        self.panels.scene_space = Some(space);
+        if self.prefab_mode.is_some() && self.panels.drawn_scene.is_none() {
+            // Never the scene's last frame under the prefab's name.
+            if self.panels.prefab_undrawn {
+                ui.painter().text(
+                    space.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "This app can't draw Prefab Mode",
+                    egui::FontId::proportional(14.0),
+                    Color32::GRAY,
+                );
+            }
+            return;
         }
-        // Land on whole physical pixels so 1:1 stays crisp.
-        let min = ((space.center() - size / 2.0) * ppp).round() / ppp;
-        let rect = Rect::from_min_size(min, size);
+        let Some((id, (w, h))) = self.scene_texture else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        // Drawn at the Game tab's scale while both show: then it's resized
+        // to fill its own space.
+        let rect = image_rect(space, Vec2::new(w as f32, h as f32) / ppp, self.scene_smooth, ppp);
         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter().image(id, rect, uv, Color32::WHITE);
-        if self.play.in_run() {
-            ui.painter().rect_stroke(
-                rect.expand(1.0),
-                0.0,
-                Stroke::new(2.0, PLAY_TINT),
-                egui::StrokeKind::Outside,
-            );
-        } else if self.panels.game_focused {
+        if self.panels.scene_focused {
             ui.painter().rect_stroke(
                 rect.expand(1.0),
                 0.0,
@@ -2163,27 +2718,47 @@ impl<A: EditorApp> Viewer<'_, A> {
                 egui::StrokeKind::Outside,
             );
         }
-        self.panels.game_image = Some(rect);
+        self.panels.scene_image = Some(rect);
         let playing = self.play.mode() == PlayMode::Playing;
-        let sense = if playing { Sense::hover() } else { Sense::click_and_drag() };
-        let response = ui.interact(rect, ui.id().with("game view"), sense);
+        // The scene tools work in every mode: while the game runs they
+        // select and move its live objects (Stop puts them back).
+        let response = ui.interact(rect, ui.id().with("scene view"), Sense::click_and_drag());
         ui.allocate_rect(space, Sense::hover());
-        let map = self.app.view_origin().map(|origin| ViewMap {
-            image: rect,
-            origin,
-            zoom: self.panels.drawn_scene.map_or_else(|| self.app.view_zoom(), |v| v.zoom),
-        });
+        let map = match self.panels.drawn_scene {
+            Some(view) => Some(ViewMap { image: rect, origin: view.origin, zoom: view.zoom }),
+            // An app without an editor camera: the game's frame.
+            None => self.app.view_origin().map(|origin| ViewMap {
+                image: rect,
+                origin,
+                zoom: self.app.view_zoom(),
+            }),
+        };
         let space_held = ui.input(|i| i.key_down(egui::Key::Space));
         let alt_held = ui.input(|i| i.modifiers.alt);
         let three_d = self.panels.scene_3d;
-        let scene_tools = !playing && self.panels.drawn_scene.is_some();
+        let scene_tools = self.panels.drawn_scene.is_some();
+        // Right mouse held on the 3D view flies (from the press, so a key
+        // pressed before the mouse moves already flies); in 2D it pans.
+        let secondary_down = ui.input(|i| i.pointer.secondary_down());
+        let flying = scene_tools
+            && three_d
+            && secondary_down
+            && (self.panels.flying || response.is_pointer_button_down_on());
+        if !flying {
+            self.panels.fly_held = 0.0;
+            self.panels.fly_look = (0.0, 0.0);
+        }
+        self.panels.flying = flying;
         let panning = scene_tools
             && (response.dragged_by(egui::PointerButton::Middle)
+                || (!three_d && response.dragged_by(egui::PointerButton::Secondary))
                 || (space_held && response.dragged_by(egui::PointerButton::Primary)));
-        let orbiting = scene_tools
+        let orbiting =
+            scene_tools && three_d && alt_held && response.dragged_by(egui::PointerButton::Primary);
+        let pointer = response.hover_pos().or(response.interact_pointer_pos());
+        let over_gizmo = scene_tools
             && three_d
-            && (response.dragged_by(egui::PointerButton::Secondary)
-                || (alt_held && response.dragged_by(egui::PointerButton::Primary)));
+            && pointer.is_some_and(|p| crate::scene_view::over_axis_gizmo(rect, p));
         let mut picked = false;
         // The selection's 3D handles, which win over picking and 2D moves.
         let tool = self.panels.tool_3d;
@@ -2202,16 +2777,29 @@ impl<A: EditorApp> Viewer<'_, A> {
             }),
             _ => None,
         };
-        let pointer = response.hover_pos().or(response.interact_pointer_pos());
         let snapping = ui.input(|i| i.modifiers.command);
         let hot = match (&handles, self.panels.handle_drag) {
             (_, Some(drag)) => Some(drag.axis),
-            (Some((_, h)), None) if !alt_held && !space_held => {
+            (Some((_, h)), None) if !alt_held && !space_held && !flying && !over_gizmo => {
                 pointer.and_then(|p| h.hit(tool, p))
             }
             _ => None,
         };
-        let mut handling = false;
+        // The selection's bounds, under its handles.
+        if three_d
+            && scene_tools
+            && let (Some(id), Some(camera)) = (self.panels.selected, self.panels.scene_camera)
+            && let Some(corners) = self.app.box_3d(id)
+        {
+            crate::scene_view::outline_box(
+                ui.painter(),
+                rect,
+                &camera.orbit,
+                &corners,
+                Color32::from_rgb(255, 150, 40),
+            );
+        }
+        let mut handling = over_gizmo;
         if let Some((id, h)) = &handles {
             let id = *id;
             if response.drag_started_by(egui::PointerButton::Primary)
@@ -2276,6 +2864,38 @@ impl<A: EditorApp> Viewer<'_, A> {
         handling |= hot.is_some();
         if scene_tools && let Some(camera) = &mut self.panels.scene_camera {
             let delta = ui.input(|i| i.pointer.delta());
+            if panning || orbiting || flying {
+                self.panels.view_anim = None;
+            }
+            if flying {
+                let (dx, dy) = std::mem::take(&mut self.panels.fly_look);
+                camera.orbit.look(Vec2::new(dx, dy) * 0.6);
+                let (dt, fly) = ui.input(|i| {
+                    let key = |k| i.key_down(k) as i32 as f32;
+                    use egui::Key::{A, D, E, Q, S, W};
+                    let fly =
+                        (key(D) - key(A), key(E) - key(Q), key(W) - key(S), i.modifiers.shift);
+                    (i.stable_dt.min(0.1), fly)
+                });
+                let (right, up, forward, fast) = fly;
+                if right != 0.0 || up != 0.0 || forward != 0.0 {
+                    // Up to four times faster after two seconds held.
+                    self.panels.fly_held += dt;
+                    let ramp = 1.0 + 1.5 * self.panels.fly_held.min(2.0);
+                    let step = self.panels.fly_speed * ramp * if fast { 3.0 } else { 1.0 } * dt;
+                    let length = (right * right + up * up + forward * forward).sqrt();
+                    let k = step / length;
+                    camera.orbit.fly(right * k, up * k, forward * k);
+                } else {
+                    self.panels.fly_held = 0.0;
+                }
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    self.panels.fly_speed =
+                        (self.panels.fly_speed * (scroll * 0.004).exp()).clamp(0.1, 1000.0);
+                    self.panels.fly_speed_shown = Some(Instant::now());
+                }
+            }
             if panning || orbiting {
                 match (three_d, orbiting) {
                     (true, true) => camera.orbit.orbit(delta),
@@ -2285,11 +2905,12 @@ impl<A: EditorApp> Viewer<'_, A> {
                 self.panels.drag = None;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            if response.hovered() {
+            if response.hovered() && !flying {
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0
                     && let Some(p) = response.hover_pos()
                 {
+                    self.panels.view_anim = None;
                     let factor = (scroll * 0.003).exp();
                     if three_d {
                         camera.orbit.dolly(factor);
@@ -2303,6 +2924,7 @@ impl<A: EditorApp> Viewer<'_, A> {
                 && !alt_held
                 && !space_held
                 && !handling
+                && !flying
                 && response.clicked()
                 && let Some(p) = response.interact_pointer_pos()
             {
@@ -2326,12 +2948,43 @@ impl<A: EditorApp> Viewer<'_, A> {
                 }
             }
         }
-        self.panels.view_map = map;
-        // Fullscreen is for looking at the game: no gizmos, no drops.
-        if self.panels.game_fullscreen {
-            self.panels.view_map = None;
-            return;
+        if scene_tools
+            && three_d
+            && let Some(camera) = self.panels.scene_camera
+        {
+            let hover = if flying { None } else { pointer };
+            let part = crate::scene_view::axis_gizmo(ui.painter(), rect, &camera.orbit, hover);
+            if response.clicked()
+                && let Some(part) = part
+            {
+                let mut to = camera;
+                match part {
+                    crate::scene_view::GizmoPart::Axis(axis) => to.orbit.align(axis),
+                    crate::scene_view::GizmoPart::Middle => to.orbit.ortho = !to.orbit.ortho,
+                }
+                self.panels.view_anim = Some((camera, to, Instant::now()));
+            }
+            if flying {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
+            if let Some(shown) = self.panels.fly_speed_shown {
+                if shown.elapsed() < Duration::from_millis(1200) {
+                    let text = format!("Fly speed {:.1}", self.panels.fly_speed);
+                    let at = rect.center_bottom() - Vec2::new(0.0, 24.0);
+                    let galley = ui.painter().layout_no_wrap(
+                        text,
+                        egui::FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    let bg = Rect::from_center_size(at, galley.size() + Vec2::new(16.0, 8.0));
+                    ui.painter().rect_filled(bg, 4.0, Color32::from_black_alpha(160));
+                    ui.painter().galley(bg.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+                } else {
+                    self.panels.fly_speed_shown = None;
+                }
+            }
         }
+        self.panels.view_map = map;
         if !playing
             && let (Some(map), Some(drag)) = (map, response.dnd_release_payload::<AssetDrag>())
             && let Some(p) = response.interact_pointer_pos().or(response.hover_pos())
@@ -2340,6 +2993,11 @@ impl<A: EditorApp> Viewer<'_, A> {
             let at = (x.round() as i32, y.round() as i32);
             match self.app.create_from_asset(drag.guid, drag.sprite.as_deref(), at) {
                 Some(id) => {
+                    if self.prefab_mode.is_some()
+                        && let Some(scene) = self.app.scene_mut()
+                    {
+                        prefab_ui::adopt(scene, id);
+                    }
                     self.panels.selected = Some(id);
                     self.panels.edit_label = Some("Create from asset".into());
                 }
@@ -2356,15 +3014,36 @@ impl<A: EditorApp> Viewer<'_, A> {
                 egui::StrokeKind::Inside,
             );
         }
-        let (Some(map), Some(scene)) = (map, self.app.scene_mut()) else { return };
-        if !playing
-            && !panning
+        let free = !panning
             && !orbiting
             && !picked
             && !handling
+            && !flying
             && !space_held
-            && !(three_d && alt_held)
-        {
+            && !(three_d && alt_held);
+        // UI elements' rect tool first: it takes the pointer over UI.
+        let ui_handled = match map.filter(|_| free && !three_d) {
+            Some(map) => crate::rect_tool::interact(
+                &response,
+                &map,
+                &mut crate::rect_tool::SceneHost(&mut *self.app),
+                &mut self.panels.selected,
+                &mut self.panels.ui_drag,
+            ),
+            None => None,
+        };
+        if ui_handled == Some(true) {
+            self.panels.edit_label = Some("Move UI".into());
+        }
+        let ui_selected = self.panels.selected.and_then(|id| self.app.ui_rect(id)).is_some();
+        if let Some(map) = map.filter(|_| !three_d) {
+            let hover = response.hover_pos();
+            let host = crate::rect_tool::SceneHost(&mut *self.app);
+            let drag = self.panels.ui_drag.as_ref();
+            crate::rect_tool::draw(ui.painter(), &map, &host, self.panels.selected, hover, drag);
+        }
+        let (Some(map), Some(scene)) = (map, self.app.scene_mut()) else { return };
+        if free && ui_handled.is_none() {
             let snap = ui.input(|i| i.modifiers.command);
             let moved = gizmo::interact(
                 &response,
@@ -2378,9 +3057,128 @@ impl<A: EditorApp> Viewer<'_, A> {
                 self.panels.edit_label = Some("Move".into());
             }
         }
-        let hover = if playing { None } else { response.hover_pos() };
-        gizmo::draw(ui.painter(), &map, scene, self.panels.selected, hover);
+        let selected = self.panels.selected.filter(|_| !ui_selected);
+        gizmo::draw(ui.painter(), &map, scene, selected, response.hover_pos());
     }
+}
+
+impl<A: EditorApp> Viewer<'_, A> {
+    /// The Game tab: the game's camera in every mode. Stopped, it shows
+    /// the scene as it would start; playing, the game as it runs. Shown in
+    /// the window shape its strip picks, with a tinted outline while the
+    /// game runs (another while paused). Its clicks, keys and wheel are the
+    /// game's while it plays (see `Session::route`).
+    fn game_view(&mut self, ui: &mut egui::Ui) {
+        self.panels.game_shown_now = true;
+        let fullscreen = self.panels.game_fullscreen;
+        if !fullscreen {
+            self.game_strip(ui);
+        }
+        let space = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(space, 0.0, Color32::BLACK);
+        self.panels.game_space = Some(space);
+        let Some((id, (w, h))) = self.game_texture else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        let rect = image_rect(space, Vec2::new(w as f32, h as f32) / ppp, false, ppp);
+        // Scale magnifies about the middle; what spills over is cut off.
+        let zoom = if fullscreen { 1.0 } else { self.panels.game_options.zoom };
+        let rect = if zoom > 1.0 {
+            let size = rect.size() * zoom;
+            let min = ((rect.center() - size / 2.0) * ppp).round() / ppp;
+            Rect::from_min_size(min, size)
+        } else {
+            rect
+        };
+        let shown = rect.intersect(space);
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().with_clip_rect(space).image(id, rect, uv, Color32::WHITE);
+        let outline = match self.play.mode() {
+            _ if fullscreen => None,
+            PlayMode::Playing => Some(Stroke::new(2.0, PLAY_TINT)),
+            PlayMode::Paused => Some(Stroke::new(2.0, PAUSE_TINT)),
+            PlayMode::Edit if self.panels.game_focused => {
+                Some(Stroke::new(1.0, ui.visuals().selection.stroke.color))
+            }
+            PlayMode::Edit => None,
+        };
+        if let Some(stroke) = outline {
+            ui.painter().rect_stroke(shown, 0.0, stroke, egui::StrokeKind::Inside);
+        }
+        self.panels.game_image = Some(shown);
+        let [x, y, vw, vh] = game_view::view_in_frame((w, h));
+        self.panels.game_view = Some(Rect::from_min_size(
+            rect.min + Vec2::new(x, y) * rect.size(),
+            Vec2::new(vw, vh) * rect.size(),
+        ));
+        ui.interact(shown, ui.id().with("game view"), Sense::hover());
+        ui.allocate_rect(space, Sense::hover());
+        if self.panels.game_options.stats && !fullscreen {
+            let objects = self.app.scene().map_or(0, |scene| scene.ids().count());
+            let text = format!(
+                "{:.0} fps · tick {} · {objects} objects",
+                self.panels.frame_rate.fps(),
+                self.panels.run_ticks
+            );
+            let painter = ui.painter().with_clip_rect(shown);
+            let galley =
+                painter.layout_no_wrap(text, egui::FontId::monospace(12.0), Color32::WHITE);
+            let at = shown.min + Vec2::new(8.0, 8.0);
+            let plate = Rect::from_min_size(at, galley.size() + Vec2::new(12.0, 6.0));
+            painter.rect_filled(plate, 4.0, Color32::from_black_alpha(170));
+            painter.galley(at + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+        }
+    }
+
+    /// The Game tab's strip: aspect, scale, Maximize on Play and stats.
+    fn game_strip(&mut self, ui: &mut egui::Ui) {
+        let window = self.game_window;
+        let options = &mut self.panels.game_options;
+        let maximized = &mut self.panels.maximized;
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("game aspect")
+                .selected_text(options.aspect.label(window))
+                .show_ui(ui, |ui| {
+                    for aspect in game_view::ASPECTS {
+                        if aspect == game_view::Aspect::Window && window.is_none() {
+                            continue;
+                        }
+                        ui.selectable_value(&mut options.aspect, aspect, aspect.label(window));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The window shape to show the game in. Free fills the tab; the \
+                     others letterbox the game as the exported game would in a window \
+                     that shape",
+                );
+            ui.label("Scale");
+            ui.add(
+                egui::Slider::new(&mut options.zoom, 1.0..=game_view::MAX_ZOOM)
+                    .fixed_decimals(1)
+                    .suffix("x"),
+            )
+            .on_hover_text("Magnify the middle of the Game view");
+            let maximize = ui
+                .toggle_value(&mut options.maximize_on_play, "Maximize on Play")
+                .on_hover_text("Play fills the editor with the Game view until Stop");
+            if maximize.changed() && !options.maximize_on_play {
+                *maximized = false;
+            }
+            ui.toggle_value(&mut options.stats, "Stats")
+                .on_hover_text("Frames a second, the tick of this run and the object count");
+        });
+    }
+}
+
+/// Where a frame of `size` points goes in `space`: centred, shrunk to fit
+/// where it's bigger and, with `resize`, grown to fit where it's smaller;
+/// on whole physical pixels so 1:1 stays crisp.
+fn image_rect(space: Rect, mut size: Vec2, resize: bool, ppp: f32) -> Rect {
+    if resize || size.x > space.width() || size.y > space.height() {
+        size *= (space.width() / size.x).min(space.height() / size.y);
+    }
+    let min = ((space.center() - size / 2.0) * ppp).round() / ppp;
+    Rect::from_min_size(min, size)
 }
 
 fn console(ui: &mut egui::Ui, panels: &mut Panels) {

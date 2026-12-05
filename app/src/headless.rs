@@ -592,6 +592,96 @@ pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
     Ok(holds)
 }
 
+/// Where a `--click` points.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClickTarget {
+    /// The middle of the UI element with this name, or `percent` of the
+    /// way across it (a slider).
+    Element { name: String, percent: Option<u16> },
+    /// A point on the screen, in pixels from its top-left.
+    Point(f32, f32),
+}
+
+/// The pointer's main button held on `target` from tick `from` to `to`, and
+/// let go there the tick after: a click, or a drag along a slider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Click {
+    pub target: ClickTarget,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Reads `--click`: clicks separated by commas, each `TARGET@TICK` (pressed
+/// that tick, let go the next) or `TARGET@FROM-TO` (held, then let go).
+/// `TARGET` is a UI element's name (`Play@60`), a name and how far across
+/// it (`Volume:80%@100-110`), or a point on the screen in pixels
+/// (`320:180@60`).
+pub fn parse_clicks(spec: &str) -> Result<Vec<Click>, String> {
+    let mut clicks = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || {
+            format!(
+                "{part:?}: a click is TARGET@TICK or TARGET@FROM-TO, such as Play@60 or 320:180@60"
+            )
+        };
+        let (target, when) = part.split_once('@').ok_or_else(bad)?;
+        let tick = |s: &str| s.trim().parse::<u64>().map_err(|_| bad());
+        let (from, to) = match when.split_once('-') {
+            Some((a, b)) => (tick(a)?, tick(b)?),
+            None => (tick(when)?, tick(when)?),
+        };
+        if to < from {
+            return Err(format!("{part:?}: ends before it starts"));
+        }
+        let target = match target.trim().split_once(':') {
+            Some((a, b)) => match (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                (Ok(x), Ok(y)) => ClickTarget::Point(x, y),
+                _ => {
+                    let percent =
+                        b.trim().trim_end_matches('%').parse::<u16>().map_err(|_| bad())?;
+                    ClickTarget::Element {
+                        name: a.trim().to_owned(),
+                        percent: Some(percent.min(100)),
+                    }
+                }
+            },
+            None => ClickTarget::Element { name: target.trim().to_owned(), percent: None },
+        };
+        clicks.push(Click { target, from, to });
+    }
+    Ok(clicks)
+}
+
+/// Where a click's target is on a screen `screen` big, if it's there.
+fn click_point(scene: &Scene, screen: (u32, u32), target: &ClickTarget) -> Option<(f32, f32)> {
+    let (name, percent) = match target {
+        ClickTarget::Point(x, y) => return Some((*x, *y)),
+        ClickTarget::Element { name, percent } => (name, percent),
+    };
+    let id = scene
+        .walk()
+        .into_iter()
+        .find(|&id| scene.name(id) == Some(name.as_str()) && scene.is_active(id))?;
+    let layout = crate::ui::layout::layout(
+        scene,
+        crate::ui::host::screen_fx(screen),
+        &crate::ui::layout::font_cells,
+    );
+    let e = layout.get(id)?;
+    let [x, y, w, h] = e.rect.to_f32();
+    let across = percent.map_or(0.5, |p| f32::from(p) / 100.0);
+    let (px, py) = (x + w * across, y + h * 0.5);
+    if e.world {
+        // A world canvas: back through the camera to the screen.
+        let (vx, vy, vw, vh) = reign::render::integer_viewport(screen.0.max(1), screen.1.max(1));
+        let ((ox, oy), zoom) = crate::view::camera_view(scene);
+        let u = (px - ox) * zoom / reign::render::VIEW_WIDTH as f32;
+        let v = (py - oy) * zoom / reign::render::VIEW_HEIGHT as f32;
+        return Some((vx as f32 + u * vw as f32, vy as f32 + v * vh as f32));
+    }
+    Some((px, py))
+}
+
 /// What `--simulate` plays.
 #[derive(Clone, Debug, Default)]
 pub struct Simulation {
@@ -603,6 +693,10 @@ pub struct Simulation {
     pub every: Option<u64>,
     /// Only these objects, by name. Empty records all of them.
     pub watch: Vec<String>,
+    /// Pointer clicks on the UI.
+    pub clicks: Vec<Click>,
+    /// The screen the UI is laid out on for the clicks, in pixels.
+    pub screen: (u32, u32),
 }
 
 /// Every object (or just the watched ones) as JSON: where it is in the
@@ -677,8 +771,26 @@ fn simulate_world(
     // A sound's path in assets/, or its GUID without the project's assets.
     let name =
         |guid: reign::assets::Guid| Json::str(db.path(guid).unwrap_or_else(|| guid.to_string()));
+    let mut pointer = crate::ui::host::PointerHost::default();
+    let mut ui_events = Vec::new();
+    let mut scenes = Vec::new();
+    let screen = if sim.screen.0 == 0 {
+        (reign::render::VIEW_WIDTH, reign::render::VIEW_HEIGHT)
+    } else {
+        sim.screen
+    };
     for tick in 0..sim.ticks {
         let mut frame = InputFrame::default();
+        // The pointer: on a click's target from its first tick to the one
+        // after its last, held down until then.
+        let cells = &crate::ui::layout::font_cells;
+        if let Some(click) = sim.clicks.iter().find(|c| c.from <= tick && tick <= c.to + 1) {
+            let at = click_point(&world.scene, screen, &click.target);
+            let down = tick <= click.to;
+            frame.set_pointer(pointer.pointer(&world.scene, screen, at, down, cells));
+        } else if !sim.clicks.is_empty() {
+            frame.set_pointer(pointer.pointer(&world.scene, screen, None, false, cells));
+        }
         let (mut dx, mut dy) = (0, 0);
         for hold in sim.input.iter().filter(|h| h.from <= tick && tick <= h.to) {
             match hold.look {
@@ -707,8 +819,35 @@ fn simulate_world(
                     "volumes",
                     Json::List([master, music, effects].map(|v| Json::Int(v.into())).to_vec()),
                 )),
+                Event::Quit => {
+                    entry.push(("quit", Json::Bool(true)));
+                    scenes.push(Json::Map(entry));
+                    continue;
+                }
+                Event::SceneEntered { path, ui } => {
+                    for (element, message, value) in ui {
+                        ui_events.push(Json::Map(vec![
+                            ("tick", Json::Int(tick.into())),
+                            ("element", Json::str(element)),
+                            ("message", Json::str(message)),
+                            ("value", Json::Int(value.into())),
+                        ]));
+                    }
+                    entry.push(("entered", Json::str(path)));
+                    scenes.push(Json::Map(entry));
+                    continue;
+                }
             }
             sounds.push(Json::Map(entry));
+        }
+        for (from, message, value) in &world.ui().events {
+            let element = world.scene.name(*from).unwrap_or("?");
+            ui_events.push(Json::Map(vec![
+                ("tick", Json::Int(tick.into())),
+                ("element", Json::str(element)),
+                ("message", Json::str(message)),
+                ("value", Json::Int((*value).into())),
+            ]));
         }
         if let Some(every) = sim.every.filter(|e| *e > 0)
             && (tick + 1) % every == 0
@@ -727,6 +866,28 @@ fn simulate_world(
     ];
     if !sounds.is_empty() {
         out.push(("sounds", Json::List(sounds)));
+    }
+    if !ui_events.is_empty() {
+        out.push(("ui", Json::List(ui_events)));
+    }
+    if !scenes.is_empty() {
+        out.push(("flow", Json::List(scenes)));
+    }
+    let showing: Vec<Json> = world
+        .ui()
+        .screens
+        .iter()
+        .filter_map(|(canvas, stack)| {
+            let name = |id: &ObjectId| Json::str(world.scene.name(*id).unwrap_or("?"));
+            Some(Json::Map(vec![
+                ("canvas", name(canvas)),
+                ("screen", name(stack.last()?)),
+                ("back", Json::List(stack.iter().rev().skip(1).map(name).collect())),
+            ]))
+        })
+        .collect();
+    if !showing.is_empty() {
+        out.push(("screens", Json::List(showing)));
     }
     if !steps.is_empty() {
         out.push(("steps", Json::List(steps)));
@@ -815,6 +976,46 @@ pub fn run_bench(
         }
     }
     let moving_stats = renderer.frame_stats();
+    // GPU time by pass, over the still frame (timing slows the frame a
+    // little, so it's measured after the rest): how much each pass added
+    // to the frame, summed over passes of the same name.
+    let mut passes: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut gpu_frame = Vec::new();
+    if renderer.enable_gpu_timing() {
+        for _ in 0..frames.min(30) {
+            sprites.draw_game(&mut renderer, scene, Some(db), clear);
+            let timings = renderer.gpu_timings();
+            if let Some(end) = timings.iter().map(|t| t.end).reduce(f64::max) {
+                gpu_frame.push(end);
+            }
+            let mut frame: Vec<(String, f64)> = Vec::new();
+            for t in timings {
+                match frame.iter_mut().find(|(l, _)| *l == t.label) {
+                    Some((_, total)) => *total += t.added,
+                    None => frame.push((t.label, t.added)),
+                }
+            }
+            for (label, ms) in frame {
+                match passes.iter_mut().find(|(l, _)| *l == label) {
+                    Some((_, all)) => all.push(ms),
+                    None => passes.push((label, vec![ms])),
+                }
+            }
+        }
+    }
+    let gpu_passes = Json::List(
+        passes
+            .iter_mut()
+            .map(|(label, all)| {
+                all.sort_by(f64::total_cmp);
+                let median = all[all.len() / 2];
+                Json::Map(vec![
+                    ("pass", Json::Str(label.clone())),
+                    ("median_ms", Json::Number(format!("{median:.3}"))),
+                ])
+            })
+            .collect(),
+    );
     // The last moving frame, for comparing culling modes.
     if let Ok(path) = std::env::var("REIGN_BENCH_SHOT")
         && let Some(mut pixels) = renderer.read_offscreen()
@@ -855,6 +1056,8 @@ pub fn run_bench(
         ("shadow_instances_drawn", Json::Int(s.shadow_instances_drawn as i128)),
         ("gpu_culled_draws", Json::Int(s.gpu_draws as i128)),
         ("shadow_maps_cached", Json::Int(s.shadow_maps_cached as i128)),
+        ("gpu_frame", stat(&mut gpu_frame)),
+        ("gpu_ms_by_pass", gpu_passes),
         (
             "gpu_instances_by_view",
             Json::List(culled.iter().map(|&c| Json::Int(c as i128)).collect()),
@@ -928,6 +1131,10 @@ pub enum Command {
         ticks: u64,
         scene: Option<String>,
         input: Option<String>,
+        /// `--click`: pointer clicks on the UI.
+        click: Option<String>,
+        /// `--size`: the screen's size for clicks and screenshots.
+        size: Option<(u32, u32)>,
         every: Option<u64>,
         watch: Vec<String>,
         screenshot: Option<Screenshot>,
@@ -1141,7 +1348,7 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 1
             }
         },
-        Command::Simulate { ticks, scene, input, every, watch, screenshot, bench } => {
+        Command::Simulate { ticks, scene, input, click, size, every, watch, screenshot, bench } => {
             let fail = |message: String| {
                 let error =
                     Json::Map(vec![("ok", Json::Bool(false)), ("error", Json::Str(message))]);
@@ -1166,7 +1373,21 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 Ok(s) => s,
                 Err(e) => return fail(format!("{path}: {e}")),
             };
-            let sim = Simulation { scene: Some(path.clone()), ticks, input: holds, every, watch };
+            let clicks = match parse_clicks(click.as_deref().unwrap_or("")) {
+                Ok(c) => c,
+                Err(e) => return fail(format!("--click: {e}")),
+            };
+            let settings = Settings::read(root);
+            let screen = size.unwrap_or((settings.window.width, settings.window.height));
+            let sim = Simulation {
+                scene: Some(path.clone()),
+                ticks,
+                input: holds,
+                every,
+                watch,
+                clicks,
+                screen,
+            };
             let (mut report, world) = simulate_world(db, loaded, &path, scripts, &sim);
             if let Some(shot) = screenshot {
                 let settings = Settings::read(root);
@@ -1196,10 +1417,11 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
             if let Some(bench) = bench {
                 let settings = Settings::read(root);
                 let size = bench.size.unwrap_or((settings.window.width, settings.window.height));
-                let measured = match run_bench(db, &world.scene, settings.background, size, bench.frames) {
-                    Ok(m) => m,
-                    Err(e) => return fail(format!("--bench: {e}")),
-                };
+                let measured =
+                    match run_bench(db, &world.scene, settings.background, size, bench.frames) {
+                        Ok(m) => m,
+                        Err(e) => return fail(format!("--bench: {e}")),
+                    };
                 if let Json::Map(fields) = &mut report {
                     fields.insert(4, ("bench", measured));
                 }
@@ -1497,6 +1719,8 @@ mod tests {
             ticks: 0,
             scene: None,
             input: None,
+            click: None,
+            size: None,
             every: None,
             watch: Vec::new(),
             screenshot: Some(Screenshot { path: path.clone(), size: Some((64, 36)) }),

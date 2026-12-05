@@ -63,6 +63,12 @@ compile, which your own editor can't.
   time, `Name@30` presses it on tick 30, `Name@30-45` holds it from 30 to 45.
 - `Look:DX:DY` in `--input` moves the mouse that much each tick
   (`Look:10:-5@0-59`), for testing mouse look.
+- `--click "Play@60,Volume:80%@100-110,320:180@200"`: click UI. `Name@T`
+  presses the element named Name on tick T and releases it on the next;
+  `Name:80%@100-110` holds it 80% of the way across (a slider drag);
+  `X:Y@T` clicks a window pixel. The output's `ui` lists each `Click`,
+  `Toggled` and `ValueChanged` with its tick, `screens` the screen showing
+  on each canvas, and `flow` the scenes entered.
 - `--every 60`: also print the objects every 60 ticks.
 - The output's `sounds` lists each sound with the tick it played on, so you
   can check a jump made its noise without hearing it.
@@ -175,6 +181,60 @@ A scene is RON. Objects are listed parents before children.
   top-left corner. `align` is `Left`, `Center` or `Right`. `effect: Shadow`
   or `effect: Outline` (in `effect_color`, black by default) keeps it
   readable over busy backgrounds.
+- UI: a `Canvas` object (`render_mode: ScreenOverlay` covers the window)
+  holds elements, each with a `RectTransform` (`anchor_min`, `anchor_max`,
+  `pivot`: fractions; `position`, `size`: canvas pixels from the anchors)
+  and any of `UiImage` (`sheet`, `sprite`, `color`, 9-slice `slice: (8, 8,
+  8, 8)`), `UiText` (`text`, `scale`, `align: Center`, `wrap`), `UiButton`,
+  `UiToggle` (`on`, `check`), `UiSlider` (`min`, `max`, `value`, `fill`,
+  `handle`), `HorizontalLayout`, `VerticalLayout`, `GridLayout` and
+  `ContentSizeFitter`. A button's `target` gets `"Click"` in `on_message`
+  (a toggle `"Toggled"` 1/0, a slider `"ValueChanged"` and the value).
+  Anchor to corners and edges so the UI fits any window size, and check
+  with `--screenshot` at two `--size`s.
+- UI screens: children of the canvas with `"UiScreen": ()` and a stretched
+  `RectTransform` are its screens; one shows at a time (the canvas's
+  `start_screen`, else the first). A button's `action` is `OpenScreen`
+  (with `screen: Some(<id>)`), `Back`, `LoadScene` (with `scene: "<scene
+  GUID>"`) or `Quit`; no script needed. For example, a title screen with
+  a Start button that loads a level and a Settings button, and a settings
+  screen with Back:
+
+  ```ron
+  (id: (1, 0), name: "Canvas", components: {"Canvas": (navigation: true)}),
+  (id: (2, 0), name: "Title", parent: Some((1, 0)), components: {
+      "RectTransform": (anchor_min: (x: "0", y: "0"), anchor_max: (x: "1", y: "1"), size: (x: "0", y: "0")),
+      "UiScreen": (),
+  }),
+  (id: (3, 0), name: "Start", parent: Some((2, 0)), components: {
+      "RectTransform": (position: (x: "0", y: "-30"), size: (x: "160", y: "32")),
+      "UiImage": (color: (r: 60, g: 120, b: 200, a: 255)),
+      "UiButton": (action: LoadScene, scene: "<level2 scene GUID>"),
+  }),
+  (id: (4, 0), name: "Start Label", parent: Some((3, 0)), components: {"UiText": (text: "START", align: Center)}),
+  (id: (5, 0), name: "Options", parent: Some((2, 0)), components: {
+      "RectTransform": (position: (x: "0", y: "30"), size: (x: "160", y: "32")),
+      "UiImage": (color: (r: 90, g: 90, b: 110, a: 255)),
+      "UiButton": (action: OpenScreen, screen: Some((6, 0))),
+  }),
+  (id: (6, 0), name: "Settings", parent: Some((1, 0)), active: false, components: {
+      "RectTransform": (anchor_min: (x: "0", y: "0"), anchor_max: (x: "1", y: "1"), size: (x: "0", y: "0")),
+      "UiScreen": (),
+  }),
+  (id: (7, 0), name: "Back", parent: Some((6, 0)), components: {
+      "RectTransform": (position: (x: "0", y: "40"), size: (x: "160", y: "32")),
+      "UiImage": (color: (r: 160, g: 70, b: 70, a: 255)),
+      "UiButton": (action: Back),
+  }),
+  ```
+
+  Give each button a child with `UiText` for its label (Options and Back
+  need one too). Easier than writing ids: `--spawn Start --set
+  Start.parent=Title --set Start.UiButton.action=LoadScene --set
+  Start.UiButton.scene=scenes/level2.scene.ron` (a path or GUID; screens
+  and targets by object name). Then `--simulate 100 --click
+  "Options@10,Back@40,Start@70"` shows each `ScreenShown`, `screens` and
+  the scene `flow` entered.
 - Animation: `"Animator": (clip: "<anim GUID>", clips: [(name: "run", clip:
   "<anim GUID>")])` beside a `SpriteRenderer`. Clips are `*.anim.ron`:
   `(sheet: "<sheet GUID>", row: 0, mode: Loop, frames: [(cell: 0, ms: 100),
@@ -242,6 +302,20 @@ A scene is RON. Objects are listed parents before children.
   object hears `msg.body.is("Sunset")`.
   `"WindZone": (main: "1.5", pulse_magnitude: "1")` blows foliage and 3D particles about;
   grass parts round moving bodies, or anything with `"FoliageBender": (radius: "1")`.
+  `"WindSway": (preset: Tree)` on a tree's root object sways its `MeshRenderer` and every one
+  under it about that object's origin, as one plant (`Grass`, `Bush`, `Tree`, `Palm`, or
+  `Custom` with `bend`, `flutter`, `stiffness` in percent; `interactive: true` lets characters
+  push it; `mask: Red` reads a painted vertex colour). Or give a material
+  `wind: Some((bend: 2.5, flutter: 0.3, interactive: true))` to sway every model drawn with it.
+  On a `SpriteRenderer`, `WindSway` leans the sprite's top. It's only drawn: check it by
+  comparing `--screenshot`s at two `--simulate` tick counts.
+  2D grass: `"Foliage2D": (width: 256, count: 120)` grows blades along the object, rooted at its
+  y. They sway, part around moving bodies (a non-static `Rigidbody` with a solid collider, or a
+  `FoliageBender`), and some draw in front of the characters at `front_z` (10). Also `color`,
+  `sheet` and `sprite` (your own blades: sprites whose names start with it), `blade_size`,
+  `min_scale`/`max_scale`, `front_share`, `wind`, `stiffness`, and `cut_on_trigger: true` with
+  `regrow: "4"` (moving trigger colliders cut it). A screenshot draws one frame: it shows grass
+  parted where bodies are, not the trail behind them.
   `"PostProcess": (depth_of_field: Bokeh, focus_on: "Player", aperture: "2")` adds camera effects
   to the whole frame, 2D too: depth of field (`Gaussian` ranges, or 2D by layer with
   `layer_blur`, `focus_layer`), `tonemapping: Aces`, `temperature`, `chromatic_aberration`,
@@ -286,6 +360,7 @@ What a script can call (`ctx` is the `&mut Ctx`):
 | `ctx.action_buffered("Jump", 12)`, `ctx.consume_action("Jump")` | Pressed in the last 12 ticks; use it up |
 | `ctx.mouse_delta()` | Mouse motion this tick (`FxVec2`, device counts, y down), recorded with the input so replays match |
 | `ctx.lock_cursor(true)` | Hide the cursor and hold it in place for mouse look (released when Play stops) |
+| `ctx.hitstop(5)` | Freeze the whole game for that many ticks (a kill's weight); input during it arrives after, and the longer of two freezes wins |
 | `ctx.touching(id)` | Objects it's in contact with |
 | `ctx.drop_through(id)` | Fall through one-way platforms for a quarter second (Down + Jump) |
 | `ctx.is_touching(a, b)`, `ctx.touches_anything(id)` | The same as yes or no, without making a list |
@@ -297,13 +372,18 @@ What a script can call (`ctx` is the `&mut Ctx`):
 | `ctx.spawn("prefabs/bullet.prefab.ron", at)` | A copy of a prefab at `at`, there now: set it up, then it `start`s before its first update |
 | `ctx.commands.spawn("Name")`, `.insert(id, component)`, `.despawn(id)` | Changes applied at the end of the tick |
 | `ctx.play_animation(id, "run")`, `ctx.animation_finished(id)` | Switch an `Animator` to a named clip (safe every tick) |
-| `ctx.set_text(id, format!("Score: {n}"))` | Change what a `Text` says |
+| `ctx.set_text(id, format!("Score: {n}"))` | Change what a `Text` (or `UiText`) says |
+| `ctx.clicked(id)`, `ctx.pointer_over_ui()` | A `UiButton` clicked this tick; whether the mouse is over UI |
+| `ctx.slider_value(id)`, `ctx.set_slider_value(id, v)`, `ctx.toggle_on(id)`, `ctx.set_toggle(id, on)` | Read or set a `UiSlider` or `UiToggle` without sending its message |
+| `ctx.set_interactable(id, on)`, `ctx.set_ui_color(id, c)`, `ctx.set_ui_sprite(id, "name")` | Grey out a UI control; recolour or swap an element's image |
+| `ctx.select_ui(Some(id))`, `ctx.selected_ui()`, `ctx.set_active(id, on)` | Navigation's selection; show or hide a panel and its children |
+| `ctx.show_screen(screen)`, `ctx.screen_back(canvas)`, `ctx.current_screen(canvas)` | Switch a canvas's `UiScreen`s (Back returns to the one before) |
 | `ctx.play_sound("sounds/jump.wav")`, `ctx.play(id)` | A sound by path in `assets/`; an object's `AudioSource` |
 | `ctx.play_sound_at("sounds/boom.wav", at)` | A sound panned by where `at` is in the view |
 | `ctx.set_volumes(master, music, effects)` | The player's volumes in percent (an options menu) |
 | `ctx.play_music("music/theme.wav")`, `ctx.stop_music()` | Looping music |
 | `ctx.play_particles(id)`, `ctx.stop_particles(id)` | Start an object's `ParticleSystem` again; stop it emitting |
-| `fn gizmos(scene: &Scene, me: ObjectId, g: &mut Gizmos)` in `impl Behaviour<World>` | Lines drawn in the editor's Scene view while stopped: `g.set_color(..)`, `g.line`, `g.rect`, `g.circle`, `g.arrow`, `g.cross`, `g.polyline`. Never drawn in Play |
+| `fn gizmos(scene: &Scene, me: ObjectId, g: &mut Gizmos)` in `impl Behaviour<World>` | Lines drawn in the editor's Scene view (stopped or playing): `g.set_color(..)`, `g.line`, `g.rect`, `g.circle`, `g.arrow`, `g.cross`, `g.polyline`. Never drawn in the Game view or an exported game |
 | `ctx.clear_trail(id)` | Empty an object's `TrailRenderer` (after a teleport) |
 | `ctx.load_scene("scenes/level2.scene.ron")` | Go to another scene when this tick ends |
 | `ctx.keep_across_scenes(id)` | Bring an object (and its children) into every scene loaded after; it gets a new id, so `ctx.find` it again |
@@ -359,7 +439,7 @@ setting a moving body's velocity as well causes a second move in the physics sta
 
 ## Input
 
-`assets/input.ron` holds up to 10 named actions with `keys`, `mouse`
+`assets/input.ron` holds up to 12 named actions with `keys`, `mouse`
 buttons (`"Left"`, `"Right"`, `"Middle"`, `"Back"`, `"Forward"`) and `pad`
 buttons. Without the file, the defaults are Left, Right, Up, Down, Jump,
 Attack, Dash, Parry, Interact and Pause. `--describe` prints the ones in use.

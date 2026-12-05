@@ -101,6 +101,9 @@ const TERRAIN: u64 = u64::MAX - 2;
 const OCEAN: u64 = u64::MAX - 3;
 /// ... and as an object's decal.
 const DECAL: u64 = u64::MAX - 4;
+/// The batch key that marks a 2D item as the blades of an object's
+/// [`crate::Foliage2D`] that stand in front.
+const GRASS_FRONT: u64 = 1;
 
 /// What a [`SpriteRenderer`] draws: the sheet, the rectangle of its texture
 /// (x, y, w, h in texels) and the pivot in that rectangle.
@@ -249,6 +252,10 @@ pub struct Sprites {
     materials3d: HashMap<Guid, (MaterialKey3D, MaterialId)>,
     /// Textures read as data (normal maps), with the version uploaded.
     data_textures: HashMap<Guid, (u32, TextureId)>,
+    /// Material textures uploaded BC7-compressed, by texture and whether
+    /// it's colour, with the version uploaded; `None` where it couldn't be
+    /// compressed and drew uncompressed instead.
+    bc7_textures: HashMap<crate::texture_cache::Key, (u32, Option<TextureId>)>,
     /// A model's own materials, by the model and the material's number.
     model_materials: HashMap<(Guid, usize), (MaterialKey3D, MaterialId)>,
     /// Images inside a model, by the model, the image's number and whether
@@ -273,9 +280,16 @@ pub struct Sprites {
     lods: HashMap<crate::lod::LodKey, (u32, Option<MeshId>)>,
     /// The threads making them, started with the first.
     lod_builder: Option<crate::lod::LodBuilder>,
+    /// The mesh renderers' stamp and the asset database's generation the
+    /// last preload looked at.
+    preloaded: Option<(u64, u64)>,
     /// Where foliage benders have been lately, for the flattened grass
     /// they leave behind.
     trails: crate::wind::Trails,
+    /// The sway of each material asset with a `wind`, by its renderer id.
+    material_winds: HashMap<MaterialId, crate::wind::SwaySettings>,
+    /// 2D grass blades and the springs of interactive 2D plants.
+    foliage2d: crate::foliage2d::Foliage2DState,
     /// The wind's clock in seconds, when it isn't real time (a frame drawn
     /// without a window, `seconds` into the game).
     pub wind_time: Option<f32>,
@@ -311,6 +325,57 @@ struct ResidentEntry {
     flags: reign::render::MeshFlags,
     /// Its [`scene3d::LodGroup`]'s levels, resolved, when it has one.
     lod: Option<Box<EntryLod>>,
+    /// How it sways in the wind, when it has a [`crate::WindSway`] or a
+    /// material with `wind`.
+    plant: Option<Box<Plant>>,
+}
+
+/// Where and how far a resident renderer sways: everything the GPU needs
+/// but the wind, worked out once.
+struct Plant {
+    /// Its [`crate::WindSway`]'s object and settings, and where that
+    /// object is in the entry's `chain` (`None`: it has no transform).
+    owner: Option<(ObjectId, Option<usize>, crate::wind::SwaySettings)>,
+    /// What it bends about, in the world: the `WindSway`'s object's origin,
+    /// or its own.
+    pivot: Vec3,
+    /// How far up its mesh reaches above `pivot` (with an owner, as far as
+    /// any of the owner's renderers reach), in world units.
+    reach: f32,
+    /// World units per unit of a set `height`: the owner's (or its own)
+    /// scale along its up.
+    scale: f32,
+}
+
+impl Plant {
+    /// The sway of a part drawn with `material`, which may have a wind of
+    /// its own (the owner's comes first), and whether benders push it.
+    fn sway(
+        &self,
+        material: Option<&crate::wind::SwaySettings>,
+    ) -> Option<(reign::render::Sway, bool)> {
+        let s = self.owner.as_ref().map(|o| o.2).or(material.copied())?;
+        if !s.moves() {
+            return None;
+        }
+        let height = if s.height > 0.0 { s.height * self.scale } else { self.reach };
+        Some((s.at(self.pivot, height), s.interactive))
+    }
+
+    /// Where it bends about now that `model` (its own world matrix) moved.
+    fn place(
+        &mut self,
+        locals: &[(ObjectId, scene3d::Transform3D)],
+        chain: &[u32],
+        model: &reign::render::Mat4,
+    ) {
+        let owner_model = match &self.owner {
+            Some((_, Some(k), _)) => Resident::world(locals, &chain[*k..]),
+            _ => *model,
+        };
+        self.pivot = owner_model.transform_point(Vec3::ZERO);
+        self.scale = owner_model.transform_vector(Vec3::Y).length();
+    }
 }
 
 /// Levels of detail are chosen unless `REIGN_LOD=0` (to compare).
@@ -380,12 +445,14 @@ impl EntryLod {
 #[derive(Default)]
 struct Resident {
     /// Scene revision, then the renderers', levels of detail's and
-    /// transforms' content stamps, and the asset generation.
-    key: Option<(u64, u64, u64, u64)>,
+    /// wind sways' content stamps, and the asset generation.
+    key: Option<(u64, u64, u64, u64, u64)>,
     transforms: u64,
     /// Every active object's transform, in id order.
     locals: Vec<(ObjectId, scene3d::Transform3D)>,
     entries: Vec<ResidentEntry>,
+    /// Some entry sways and is pushed aside by benders.
+    interactive: bool,
 }
 
 impl Resident {
@@ -399,6 +466,33 @@ impl Resident {
     }
 }
 
+/// How a renderer drawn the slow way (posed, or not resident) sways: by
+/// its [`crate::WindSway`] (or one above it), else by its part's
+/// `material` wind, about the sway's object's origin.
+fn plant_sway(
+    r: &Renderer,
+    scene: &Scene,
+    id: ObjectId,
+    mesh: MeshId,
+    model: &reign::render::Mat4,
+    material: Option<&crate::wind::SwaySettings>,
+) -> Option<(reign::render::Sway, bool)> {
+    let owner = crate::wind::sway_owner(scene, id);
+    let s = owner.map(|(_, w)| crate::wind::SwaySettings::of(w)).or(material.copied())?;
+    if !s.moves() {
+        return None;
+    }
+    let at = owner.map_or(*model, |(o, _)| scene3d::world_matrix(scene, o));
+    let pivot = at.transform_point(Vec3::ZERO);
+    let height = if s.height > 0.0 {
+        s.height * at.transform_vector(Vec3::Y).length()
+    } else {
+        let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
+        crate::wind::reach_above(model, bounds, pivot)
+    };
+    Some((s.at(pivot, height), s.interactive))
+}
+
 impl Sprites {
     /// Brings [`Sprites::resident`] up to date with `scene`.
     fn refresh_resident(&mut self, r: &mut Renderer, scene: &Scene, db: &AssetDb) {
@@ -406,6 +500,7 @@ impl Sprites {
             scene.revision(),
             scene.content_stamp::<MeshRenderer>(),
             scene.content_stamp::<scene3d::LodGroup>(),
+            scene.content_stamp::<crate::WindSway>(),
             db.generation(),
         );
         let stamp = scene.content_stamp::<scene3d::Transform3D>();
@@ -445,6 +540,9 @@ impl Sprites {
                             if let Some(lod) = &mut e.lod {
                                 lod.world = EntryLod::place(lod.local, &e.model);
                             }
+                            if let Some(plant) = &mut e.plant {
+                                plant.place(locals, &e.chain, &e.model);
+                            }
                         }
                     }
                 }
@@ -463,9 +561,14 @@ impl Sprites {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (m.mesh.guid, m.shape, m.material.guid, &m.materials).hash(&mut h);
             let mut chain = Vec::new();
+            let owner = crate::wind::sway_owner(scene, id);
+            let mut owner_at = None;
             let mut at = Some(id);
             while let Some(o) = at {
                 if let Some(i) = index(o) {
+                    if owner.is_some_and(|(w, _)| w == o) {
+                        owner_at = Some(chain.len());
+                    }
                     chain.push(i as u32);
                 }
                 at = scene.parent(o);
@@ -501,7 +604,12 @@ impl Sprites {
                             let lparts = (0..r.submesh_count(lm))
                                 .map(|sub| (sub, self.part_material(r, db, &own_m, &lown, sub)))
                                 .collect();
-                            levels.push(LodPick { min_share, mesh: lm, parts: lparts, waiting: None });
+                            levels.push(LodPick {
+                                min_share,
+                                mesh: lm,
+                                parts: lparts,
+                                waiting: None,
+                            });
                             continue;
                         }
                         let (lm, waiting) = self.lod_mesh(r, db, &m, mesh, level);
@@ -513,7 +621,21 @@ impl Sprites {
                 }
                 _ => None,
             };
+            // A plant if it has a WindSway, or any part's material sways.
+            let material_wind = parts
+                .iter()
+                .chain(lod.iter().flat_map(|l| l.levels.iter().flat_map(|level| &level.parts)))
+                .any(|(_, mat)| self.material_winds.contains_key(mat));
+            let plant = (owner.is_some() || material_wind).then(|| {
+                let owner = owner.map(|(o, w)| (o, owner_at, crate::wind::SwaySettings::of(w)));
+                let mut plant = Plant { owner, pivot: Vec3::ZERO, reach: 0.0, scale: 1.0 };
+                plant.place(&locals, &chain, &model);
+                let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
+                plant.reach = crate::wind::reach_above(&model, bounds, plant.pivot).max(1e-3);
+                Box::new(plant)
+            });
             entries.push(ResidentEntry {
+                plant,
                 id,
                 z: scene.transform(id).map_or(0, |t| t.z),
                 batch: h.finish(),
@@ -530,7 +652,29 @@ impl Sprites {
                 },
             });
         }
-        self.resident = Resident { key: Some(key), transforms: stamp, locals, entries };
+        // A WindSway's renderers bend as one plant, as tall as the tallest.
+        let mut tallest: HashMap<ObjectId, f32> = HashMap::new();
+        for e in &entries {
+            if let Some(Plant { owner: Some((o, ..)), reach, .. }) = e.plant.as_deref() {
+                let top = tallest.entry(*o).or_insert(0.0);
+                *top = top.max(*reach);
+            }
+        }
+        let mut interactive = false;
+        for e in &mut entries {
+            if let Some(plant) = &mut e.plant {
+                if let Some((o, _, s)) = &plant.owner {
+                    plant.reach = tallest.get(o).copied().unwrap_or(plant.reach);
+                    interactive |= s.interactive && s.moves();
+                } else {
+                    let winds = &self.material_winds;
+                    interactive |=
+                        e.parts.iter().any(|(_, m)| winds.get(m).is_some_and(|w| w.interactive));
+                }
+            }
+        }
+        self.resident =
+            Resident { key: Some(key), transforms: stamp, locals, entries, interactive };
     }
 
     /// The material a renderer's `submesh` is drawn with: its own for that
@@ -548,9 +692,9 @@ impl Sprites {
         match (chosen, own.get(submesh).copied().flatten()) {
             (Some(h), _) => self.material_of(r, db, h),
             (None, _) if !m.material.is_none() => self.material_of(r, db, m.material),
-            (None, Some(index)) => self
-                .model_material(r, db, m.mesh, index)
-                .unwrap_or_else(|| r.default_material()),
+            (None, Some(index)) => {
+                self.model_material(r, db, m.mesh, index).unwrap_or_else(|| r.default_material())
+            }
             (None, None) => r.default_material(),
         }
     }
@@ -612,7 +756,7 @@ impl Sprites {
     /// Queues the scene's lights, and sets how bright it is where none reach:
     /// from its [`AmbientLight`], or fully lit without one.
     fn draw_lights(&self, r: &mut Renderer, scene: &Scene) {
-        let lighting = match scene.iter::<AmbientLight>().next() {
+        let mut lighting = match scene.iter::<AmbientLight>().next() {
             Some((_, a)) => Lighting {
                 ambient: Color::rgba8(a.color.r, a.color.g, a.color.b, 255),
                 ambient_intensity: a.intensity.to_f32(),
@@ -620,6 +764,9 @@ impl Sprites {
             },
             None => Lighting::default(),
         };
+        if let Some((_, post)) = scene.iter::<scene3d::PostProcess>().next() {
+            post.grade(&mut lighting);
+        }
         r.set_lighting(lighting);
         // Every frame, so taking the PostProcess away turns its effects off.
         r.set_camera_effects(scene3d::camera_effects(scene).unwrap_or_default());
@@ -970,12 +1117,21 @@ impl Sprites {
         let renderer = MeshRenderer { mesh: f.mesh, shape: f.shape, ..MeshRenderer::default() };
         let mesh = self.mesh_of(r, db, &renderer);
         let material = self.material_of(r, db, f.material);
+        // Copies sway like plants about their roots with a WindSway on the
+        // object or a material with wind; else they bend like grass.
+        let plant = scene
+            .get::<crate::WindSway>(id)
+            .map(crate::wind::SwaySettings::of)
+            .or(self.material_winds.get(&material).copied())
+            .filter(crate::wind::SwaySettings::moves);
+        let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
         let flags = reign::render::MeshFlags {
             cast_shadows: f.cast_shadows,
             receive_shadows: f.receive_shadows,
-            wind: f.wind.min(100),
-            bends: f.interactive,
+            wind: if plant.is_some() { 0 } else { f.wind.min(100) },
+            bends: f.interactive || plant.is_some_and(|p| p.interactive),
             shadow_only: false,
+            sway: None,
         };
         let far = f.draw_distance.to_f32();
         let far = if far > 0.0 { far * far } else { f32::INFINITY };
@@ -988,6 +1144,15 @@ impl Sprites {
             }
             let tint =
                 Color { r: base.r * c.shade, g: base.g * c.shade, b: base.b * c.shade, a: base.a };
+            let mut flags = flags;
+            if let Some(p) = &plant {
+                let height = if p.height > 0.0 {
+                    p.height * c.model.transform_vector(Vec3::Y).length()
+                } else {
+                    crate::wind::reach_above(&c.model, bounds, c.at)
+                };
+                flags.sway = Some(p.at(c.at, height));
+            }
             r.draw_submesh_skinned(mesh, 0, material, &c.model, tint, flags, &[]);
         }
     }
@@ -998,6 +1163,7 @@ impl Sprites {
         let time = self.wind_time.unwrap_or_else(reign::render::wind_seconds);
         // Interactive grass and reactive fog part round them.
         let parts = scene.iter::<crate::foliage::Foliage>().any(|(_, f)| f.interactive)
+            || self.resident.interactive
             || crate::fog3d::stirred(scene);
         let benders = if parts {
             self.trails.update(&crate::wind::benders(scene), time, eye)
@@ -1214,16 +1380,59 @@ impl Sprites {
         db: &AssetDb,
         m: &reign::assets::Material,
     ) -> scene3d::MaterialMaps {
-        let mut colour = |handle: Handle<Texture>| {
-            if handle.is_none() { None } else { self.texture(r, db, handle).map(|(t, _)| t) }
-        };
-        let (base, emission) = (colour(m.base_map), colour(m.emission_map));
         scene3d::MaterialMaps {
-            base,
-            normal: self.data_texture(r, db, m.normal_map),
-            metallic: self.data_texture(r, db, m.metallic_map),
-            occlusion: self.data_texture(r, db, m.occlusion_map),
-            emission,
+            base: self.material_texture(r, db, m.base_map, true),
+            normal: self.material_texture(r, db, m.normal_map, false),
+            metallic: self.material_texture(r, db, m.metallic_map, false),
+            occlusion: self.material_texture(r, db, m.occlusion_map, false),
+            emission: self.material_texture(r, db, m.emission_map, true),
+        }
+    }
+
+    /// A material's texture in the renderer: BC7-compressed where the GPU
+    /// reads that and the texture allows it, else as it is. `srgb` for
+    /// colour (base, emission), else data.
+    fn material_texture(
+        &mut self,
+        r: &mut Renderer,
+        db: &AssetDb,
+        handle: Handle<Texture>,
+        srgb: bool,
+    ) -> Option<TextureId> {
+        if handle.is_none() {
+            return None;
+        }
+        let plain = |view: &mut Self, r: &mut Renderer| {
+            if srgb {
+                view.texture(r, db, handle).map(|(t, _)| t)
+            } else {
+                view.data_texture(r, db, handle)
+            }
+        };
+        if !r.supports_bc7() || !crate::texture_cache::wants_compression(db, handle.guid) {
+            return plain(self, r);
+        }
+        let key = (handle.guid, srgb);
+        let version = db.version(handle.guid);
+        let had = match self.bc7_textures.get(&key) {
+            Some(&(v, Some(id))) if v == version => return Some(id),
+            Some(&(v, None)) if v == version => return plain(self, r),
+            Some(&(_, id)) => id,
+            None => None,
+        };
+        let Some(image) = crate::texture_cache::get(db, handle, srgb) else {
+            self.bc7_textures.insert(key, (version, None));
+            return plain(self, r);
+        };
+        let (w, h, levels) = (image.width, image.height, &image.levels);
+        let id = match had {
+            Some(id) if r.replace_bc7_texture(id, w, h, srgb, levels) => Some(id),
+            _ => r.load_bc7_texture(w, h, srgb, levels),
+        };
+        self.bc7_textures.insert(key, (version, id));
+        match id {
+            Some(id) => Some(id),
+            None => plain(self, r),
         }
     }
 
@@ -1305,6 +1514,66 @@ impl Sprites {
 
     /// A material asset for the renderer, made (again when it or its
     /// textures change), or the renderer's default for none.
+    /// Loads every model, material and texture the scene's mesh
+    /// renderers use, in parallel, before they're first drawn: a big scene
+    /// otherwise decodes its textures one by one on the first frame. Only
+    /// when the renderers or the assets have changed.
+    fn preload(&mut self, r: &Renderer, scene: &Scene, db: &AssetDb) {
+        let key = (scene.content_stamp::<MeshRenderer>(), db.generation());
+        if self.preloaded == Some(key) {
+            return;
+        }
+        self.preloaded = Some(key);
+        let mut meshes = Vec::new();
+        let mut materials = Vec::new();
+        for (_, m) in scene.iter::<MeshRenderer>() {
+            meshes.push(m.mesh);
+            materials.push(m.material);
+            materials.extend(m.materials.iter().copied());
+        }
+        let started = std::time::Instant::now();
+        db.preload(meshes.iter().copied());
+        db.preload(materials.iter().copied());
+        // Each map, and whether it's colour.
+        let mut textures: Vec<(Handle<Texture>, bool)> = Vec::new();
+        let mut maps = |m: &reign::assets::Material| {
+            textures.extend([(m.base_map, true), (m.emission_map, true)]);
+            textures.extend([(m.normal_map, false), (m.metallic_map, false)]);
+            textures.push((m.occlusion_map, false));
+        };
+        for h in materials.iter().filter(|h| !h.is_none()) {
+            if let Ok(m) = db.load(*h) {
+                maps(&m);
+            }
+        }
+        meshes.sort_by_key(|h| h.guid);
+        meshes.dedup_by_key(|h| h.guid);
+        for h in meshes.iter().filter(|h| !h.is_none()) {
+            if let Ok(mesh) = db.load(*h) {
+                mesh.materials.iter().for_each(&mut maps);
+            }
+        }
+        textures.retain(|(h, _)| !h.is_none());
+        textures.sort_by_key(|(h, srgb)| (h.guid, *srgb));
+        textures.dedup_by_key(|(h, srgb)| (h.guid, *srgb));
+        // Compressed ones come from the cache (or are made); the rest load.
+        let (compressed, plain): (Vec<_>, Vec<_>) = textures.into_iter().partition(|(h, _)| {
+            r.supports_bc7() && crate::texture_cache::wants_compression(db, h.guid)
+        });
+        let compressed: Vec<_> = compressed
+            .into_iter()
+            .filter(|key| !self.bc7_textures.contains_key(&(key.0.guid, key.1)))
+            .collect();
+        let plain: Vec<Handle<Texture>> =
+            plain.into_iter().map(|(h, _)| h).filter(|h| !db.is_cached(h.guid)).collect();
+        let count = compressed.len() + plain.len();
+        crate::texture_cache::prepare(db, &compressed);
+        db.preload(plain);
+        if count > 0 {
+            log::info!("loaded {count} textures in {:.1?}", started.elapsed());
+        }
+    }
+
     fn material_of(
         &mut self,
         r: &mut Renderer,
@@ -1324,10 +1593,28 @@ impl Sprites {
         };
         let maps = self.maps(r, db, &material);
         let key = (db.version(guid), maps);
+        let id = self.material_asset(r, guid, &material, key);
+        match material.wind {
+            Some(w) => self.material_winds.insert(id, crate::wind::SwaySettings::of_material(&w)),
+            None => self.material_winds.remove(&id),
+        };
+        id
+    }
+
+    /// The renderer's material for a material asset, made or brought up to
+    /// date when `key` (its version and maps) changed.
+    fn material_asset(
+        &mut self,
+        r: &mut Renderer,
+        guid: Guid,
+        material: &reign::assets::Material,
+        key: MaterialKey3D,
+    ) -> MaterialId {
+        let maps = key.1;
         match self.materials3d.get(&guid) {
             Some(&(k, id)) if k == key => id,
             found => {
-                let made = scene3d::mesh_material(&material, maps);
+                let made = scene3d::mesh_material(material, maps);
                 let id = match found {
                     Some(&(_, id)) => {
                         r.update_material(id, &made);
@@ -1411,6 +1698,33 @@ impl Sprites {
         r.present(Color::BLACK);
     }
 
+    /// Moves every [`crate::Foliage2D`] strip on a frame: the bodies near
+    /// it push it, triggers cut it, the wind sways it.
+    fn step_foliage2d(&mut self, r: &mut Renderer, scene: &Scene, db: &AssetDb) {
+        use crate::foliage2d::{Foliage2DState, blade_rects, wind_along};
+        if !Foliage2DState::wanted(scene) {
+            return;
+        }
+        let time = self.wind_time.unwrap_or_else(reign::render::wind_seconds);
+        self.foliage2d.begin(scene, time);
+        self.foliage2d.retain(scene);
+        let wind = reign::render::Wind { zones: crate::wind::sources(scene), ..Default::default() };
+        for (id, f) in scene.iter::<crate::Foliage2D>() {
+            let blades = if f.sheet.is_none() {
+                None
+            } else {
+                db.load(f.sheet).ok().and_then(|sheet| {
+                    let (tex, _) = self.texture(r, db, sheet.texture)?;
+                    Some((tex, blade_rects(&sheet, &f.sprite)))
+                })
+            };
+            let p = scene.world_position(id);
+            let at = (p.x.to_f32(), p.y.to_f32());
+            let middle = wind_along(&wind, at.0, time);
+            self.foliage2d.step(id, f, at, blades, middle);
+        }
+    }
+
     /// Queues every sprite, image, tilemap, text and mesh, back to front, then
     /// the particle effects over them. Meshes go with their object's `z`,
     /// before the 2D at the same `z`, so meshes at one `z` share a depth
@@ -1432,6 +1746,7 @@ impl Sprites {
         // copies of one queue together and draw as one instanced call.
         let mut items: Vec<(i32, bool, u64, ObjectId)> = Vec::new();
         let z = |id| scene.transform(id).map_or(0, |t| t.z);
+        self.preload(r, scene, db);
         self.refresh_resident(r, scene, db);
         self.take_lods(r, false);
         items.extend(self.resident.entries.iter().map(|e| (e.z, false, e.batch, e.id)));
@@ -1479,6 +1794,28 @@ impl Sprites {
         for (id, _) in scene.iter::<TrailRenderer>() {
             items.push((z(id), true, 0, id));
         }
+        // World canvases draw at their object's z, overlay ones after
+        // everything (see `draw_ui`).
+        for (id, c) in scene.iter::<crate::ui::Canvas>() {
+            if c.render_mode == crate::ui::RenderMode::World {
+                items.push((z(id), true, 0, id));
+            }
+        }
+        let world_ui = scene
+            .iter::<crate::ui::Canvas>()
+            .any(|(_, c)| c.render_mode == crate::ui::RenderMode::World)
+            .then(|| {
+                crate::ui::layout::layout(
+                    scene,
+                    (reign::core::Fx::ONE, reign::core::Fx::ONE),
+                    &crate::ui::layout::font_cells,
+                )
+            });
+        for (id, f) in scene.iter::<crate::Foliage2D>() {
+            items.push((z(id), true, 0, id));
+            items.push((f.front_z, true, GRASS_FRONT, id));
+        }
+        self.step_foliage2d(r, scene, db);
         items.sort();
         items.dedup();
         let mut environment = scene3d::scene_environment(scene);
@@ -1567,6 +1904,8 @@ impl Sprites {
         let mut mesh_z = None;
         // 2D depth of field by layer: each sprite's depth from its `z`.
         let layers = scene3d::layer_depths(scene);
+        // The wind 2D sprites with a WindSway lean in, gathered once.
+        let mut wind_2d: Option<(reign::render::Wind, f32)> = None;
         for (z, flat, batch, id) in items {
             r.set_sprite_depth(if flat { layers.map(|l| l.depth(z)) } else { None });
             if !flat {
@@ -1662,7 +2001,23 @@ impl Sprites {
                         None => (e.mesh, &e.parts),
                     };
                     for &(submesh, material) in parts {
-                        r.draw_submesh_skinned(mesh, submesh, material, &e.model, e.tint, flags, &[]);
+                        let mut flags = flags;
+                        if let Some(plant) = &e.plant
+                            && let Some((sway, pushed)) =
+                                plant.sway(self.material_winds.get(&material))
+                        {
+                            flags.sway = Some(sway);
+                            flags.bends = pushed;
+                        }
+                        r.draw_submesh_skinned(
+                            mesh,
+                            submesh,
+                            material,
+                            &e.model,
+                            e.tint,
+                            flags,
+                            &[],
+                        );
                     }
                     continue;
                 }
@@ -1717,12 +2072,36 @@ impl Sprites {
                                 .unwrap_or_else(|| r.default_material()),
                             (None, None) => r.default_material(),
                         };
+                        let mut flags = flags;
+                        let winds = &self.material_winds;
+                        if let Some((sway, pushed)) =
+                            plant_sway(r, scene, id, mesh, &model, winds.get(&material))
+                        {
+                            flags.sway = Some(sway);
+                            flags.bends = pushed;
+                        }
                         r.draw_submesh_skinned(
                             mesh, submesh, material, &model, tint, flags, &joints,
                         );
                     }
                 }
                 continue;
+            }
+            if batch == GRASS_FRONT {
+                self.foliage2d.draw(r, id, true, view);
+                continue;
+            }
+            if scene.get::<crate::Foliage2D>(id).is_some() {
+                self.foliage2d.draw(r, id, false, view);
+            }
+            if let Some(ui) = &world_ui
+                && scene
+                    .get::<crate::ui::Canvas>(id)
+                    .is_some_and(|c| c.render_mode == crate::ui::RenderMode::World)
+            {
+                let mut tex =
+                    |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
+                crate::ui::draw::draw_world_canvas(r, db, scene, ui, id, &mut tex);
             }
             let pos = scene.world_position(id);
             // Behind its own object.
@@ -1761,6 +2140,21 @@ impl Sprites {
                 let c = sr.color;
                 let tint = Color::rgba8(c.r, c.g, c.b, c.a);
                 r.sprite(tex, [sx, sy, sw, sh], left, y - py, w, h, t.flip_x, tint);
+                if let Some(sway) = scene.get::<crate::WindSway>(id) {
+                    let (wind, time) = wind_2d.get_or_insert_with(|| {
+                        let zones = crate::wind::sources(scene);
+                        let time = self.wind_time.unwrap_or_else(reign::render::wind_seconds);
+                        (reign::render::Wind { zones, ..Default::default() }, time)
+                    });
+                    let s = crate::wind::SwaySettings::of(sway);
+                    let tall = if s.height > 0.0 { s.height } else { h };
+                    let mut lean = crate::wind::sprite_lean(&s, wind, x, tall, *time);
+                    if s.interactive {
+                        let base = y - py + h;
+                        lean = self.foliage2d.lean(id, x, base, tall, lean, s.stiffness);
+                    }
+                    r.sway_sprite(lean);
+                }
             }
             if let Some(text) = scene.get::<Text>(id) {
                 // Screen text counts from the view's corner, wherever the
@@ -1781,6 +2175,51 @@ impl Sprites {
         self.particles.draw(r, scene, db);
     }
 
+    /// The overlay canvases in the 2D Scene view: laid out for a `screen`
+    /// the game window's size, over the game camera's view, with a faint
+    /// outline of that screen.
+    pub fn draw_ui_in_scene(
+        &mut self,
+        r: &mut Renderer,
+        scene: &Scene,
+        db: &AssetDb,
+        screen: (u32, u32),
+    ) {
+        let Some([x, y, w, h]) = crate::ui::edit::screen_outline(scene, screen) else { return };
+        let mut tex = |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
+        crate::ui::edit::draw_in_scene(r, db, scene, screen, &mut tex);
+        let c = Color::rgba8(255, 255, 255, 60);
+        let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+        for i in 0..4 {
+            r.line(corners[i], corners[(i + 1) % 4], 1.0, c);
+        }
+    }
+
+    /// The Canvas tab's design view of `canvas` with `showing` shown,
+    /// over the whole of `r`'s frame (a sibling renderer of its own size).
+    pub fn draw_ui_design(
+        &mut self,
+        r: &mut Renderer,
+        scene: &Scene,
+        db: &AssetDb,
+        canvas: ObjectId,
+        showing: Option<ObjectId>,
+    ) {
+        let mut tex = |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
+        crate::ui::edit::draw_design(r, db, scene, canvas, showing, &mut tex);
+    }
+
+    /// The overlay canvases, over the whole window at its own size.
+    pub fn draw_ui(&mut self, r: &mut Renderer, scene: &Scene, db: &AssetDb) {
+        if scene.iter::<crate::ui::Canvas>().next().is_none() {
+            return;
+        }
+        let screen = crate::ui::host::screen_fx(r.screen_size());
+        let layout = crate::ui::layout::layout(scene, screen, &crate::ui::layout::font_cells);
+        let mut tex = |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
+        crate::ui::draw::draw_overlay(r, db, scene, &layout, &mut tex);
+    }
+
     /// The game's frame, as Play shows it: everything from the first
     /// camera, over its `background` or else `clear`, presented. Returns the view's origin in world
     /// pixels.
@@ -1799,6 +2238,7 @@ impl Sprites {
             self.screen_zoom = Some(zoom);
             self.draw_objects(r, scene, db, view, None);
             self.screen_zoom = None;
+            self.draw_ui(r, scene, db);
         }
         // The showing camera's own background, if it has one.
         let clear = scene

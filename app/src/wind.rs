@@ -2,8 +2,9 @@
 //! of vegetation packs.
 //!
 //! A [`WindZone`] makes [`crate::Foliage`] lean, flutter and ripple with
-//! gusts that roll across a field, and pushes [`crate::ParticleSystem3D`]
-//! particles. A [`FoliageBender`] (and every moving [`Rigidbody3D`] with a
+//! gusts that roll across a field, sways the models a [`WindSway`] (or a
+//! material's `wind`) marks as plants, and pushes
+//! [`crate::ParticleSystem3D`] particles. A [`FoliageBender`] (and every moving [`Rigidbody3D`] with a
 //! collider) pushes interactive foliage aside, leaving a short flattened
 //! trail that springs back.
 //!
@@ -98,6 +99,242 @@ impl Default for FoliageBender {
     fn default() -> Self {
         FoliageBender { radius: Fx::ONE, strength: 100 }
     }
+}
+
+/// A ready-made set of [`WindSway`] settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+pub enum SwayPreset {
+    /// The `bend`, `flutter` and `stiffness` below.
+    #[default]
+    Custom,
+    /// Bends far and quickly, hardly flutters.
+    Grass,
+    /// Rocks a little, flutters a lot.
+    Bush,
+    /// A trunk that bends slowly, leaves that shiver.
+    Tree,
+    /// A slender trunk that rocks, fronds that flutter.
+    Palm,
+}
+
+impl SwayPreset {
+    /// Bend, flutter (percent) and stiffness (percent), or `None` for Custom.
+    pub fn values(self) -> Option<(u16, u16, u8)> {
+        match self {
+            SwayPreset::Custom => None,
+            SwayPreset::Grass => Some((250, 30, 10)),
+            SwayPreset::Bush => Some((120, 140, 35)),
+            SwayPreset::Tree => Some((100, 100, 60)),
+            SwayPreset::Palm => Some((150, 170, 40)),
+        }
+    }
+}
+
+/// Which of a swaying model's corners move how much.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+pub enum SwayMask {
+    /// From the shape: corners bend more the higher they are above the
+    /// pivot and flutter more the farther they are from the trunk.
+    #[default]
+    Auto,
+    /// A vertex colour channel the artist painted (0 still to 1 free)
+    /// scales the flutter, as many model packs do; the bend still grows
+    /// with height.
+    Red,
+    Green,
+    Blue,
+    Alpha,
+    /// The whole model leans as one, without flutter.
+    Rigid,
+}
+
+impl SwayMask {
+    pub fn render(self) -> reign::render::SwayMask {
+        use reign::render::SwayMask as M;
+        match self {
+            SwayMask::Auto => M::Auto,
+            SwayMask::Red => M::VertexColor(0),
+            SwayMask::Green => M::VertexColor(1),
+            SwayMask::Blue => M::VertexColor(2),
+            SwayMask::Alpha => M::VertexColor(3),
+            SwayMask::Rigid => M::Rigid,
+        }
+    }
+
+    fn from_material(mask: reign::assets::WindMask) -> Self {
+        use reign::assets::WindMask as M;
+        match mask {
+            M::Auto => SwayMask::Auto,
+            M::Red => SwayMask::Red,
+            M::Green => SwayMask::Green,
+            M::Blue => SwayMask::Blue,
+            M::Alpha => SwayMask::Alpha,
+            M::Rigid => SwayMask::Rigid,
+        }
+    }
+}
+
+/// Sways the object's [`crate::MeshRenderer`] and every one below it in
+/// the scene's wind ([`WindZone`]s, or a breeze without any), bending about
+/// this object's origin like one plant: trunks lean and rock more the
+/// higher they go, leaves flutter, and each plant keeps its own rhythm.
+/// Put it on a tree's root and its trunk, canopy and levels of detail
+/// sway together. On a `SpriteRenderer` the sprite's top leans. It
+/// overrides a material's `wind`; `bend` and `flutter` at 0 hold a model
+/// still that its material would sway. Done on the GPU and only drawn:
+/// the game never feels it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+#[serde(default)]
+pub struct WindSway {
+    /// Ready-made settings; Custom uses `bend`, `flutter` and `stiffness`.
+    pub preset: SwayPreset,
+    /// How far the trunk bends, in percent: 100 is a tree in a breeze.
+    #[reflect(range(0, 400))]
+    pub bend: u16,
+    /// How much leaves and tips flutter, in percent.
+    #[reflect(range(0, 400))]
+    pub flutter: u16,
+    /// Stiffer plants rock more slowly and less far, in percent.
+    #[reflect(range(0, 100))]
+    pub stiffness: u8,
+    /// How tall the plant is above its origin, in units (pixels for a
+    /// sprite); 0 measures its models.
+    #[reflect(range(0, 1000))]
+    pub height: Fx,
+    /// Shifts its rhythm, in percent of a sway; neighbours already differ
+    /// by where they stand.
+    #[reflect(range(0, 100))]
+    pub phase: u8,
+    /// Which corners move: `Auto` from the shape, a vertex colour channel
+    /// the model pack painted, or `Rigid` for the whole model.
+    pub mask: SwayMask,
+    /// Pushed aside by what moves through it ([`FoliageBender`]s and moving
+    /// bodies), like interactive grass.
+    pub interactive: bool,
+}
+
+impl Default for WindSway {
+    fn default() -> Self {
+        WindSway {
+            preset: SwayPreset::Custom,
+            bend: 100,
+            flutter: 100,
+            stiffness: 50,
+            height: Fx::ZERO,
+            phase: 0,
+            mask: SwayMask::Auto,
+            interactive: false,
+        }
+    }
+}
+
+/// How one plant sways, from a [`WindSway`] or a material's `wind`, before
+/// its pivot is known. Drawing only, so in floats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwaySettings {
+    pub bend: f32,
+    pub flutter: f32,
+    pub stiffness: f32,
+    /// Above the pivot, before the object's scale; 0 measures the models.
+    pub height: f32,
+    pub phase: f32,
+    pub mask: SwayMask,
+    pub interactive: bool,
+}
+
+impl SwaySettings {
+    pub fn of(w: &WindSway) -> Self {
+        let (bend, flutter, stiffness) =
+            w.preset.values().unwrap_or((w.bend, w.flutter, w.stiffness));
+        SwaySettings {
+            bend: f32::from(bend) / 100.0,
+            flutter: f32::from(flutter) / 100.0,
+            stiffness: f32::from(stiffness.min(100)) / 100.0,
+            height: w.height.to_f32().max(0.0),
+            phase: f32::from(w.phase.min(100)) / 100.0,
+            mask: w.mask,
+            interactive: w.interactive,
+        }
+    }
+
+    pub fn of_material(w: &reign::assets::MaterialWind) -> Self {
+        SwaySettings {
+            bend: w.bend.max(0.0),
+            flutter: w.flutter.max(0.0),
+            stiffness: w.stiffness.clamp(0.0, 1.0),
+            height: w.height.max(0.0),
+            phase: 0.0,
+            mask: SwayMask::from_material(w.mask),
+            interactive: w.interactive,
+        }
+    }
+
+    /// Whether it moves at all.
+    pub fn moves(&self) -> bool {
+        self.bend > 0.0 || self.flutter > 0.0 || self.interactive
+    }
+
+    /// The renderer's sway about `pivot` for a plant `height` units tall in
+    /// the world.
+    pub fn at(&self, pivot: Vec3, height: f32) -> reign::render::Sway {
+        reign::render::Sway {
+            pivot,
+            height: height.max(1e-3),
+            bend: self.bend,
+            flutter: self.flutter,
+            stiffness: self.stiffness,
+            phase: self.phase,
+            mask: self.mask.render(),
+        }
+    }
+}
+
+/// The nearest [`WindSway`] at or above `id`, with its object.
+pub fn sway_owner(scene: &Scene, id: ObjectId) -> Option<(ObjectId, &WindSway)> {
+    let mut at = Some(id);
+    while let Some(o) = at {
+        if let Some(w) = scene.get::<WindSway>(o) {
+            return Some((o, w));
+        }
+        at = scene.parent(o);
+    }
+    None
+}
+
+/// How far up a mesh whose bounding sphere is `bounds` (centre, radius in
+/// its own space) reaches above `pivot` along its up, placed by `model`.
+pub fn reach_above(model: &reign::render::Mat4, bounds: (Vec3, f32), pivot: Vec3) -> f32 {
+    let up = model.transform_vector(Vec3::Y);
+    let stretch = [Vec3::X, Vec3::Y, Vec3::Z]
+        .map(|a| model.transform_vector(a).length())
+        .into_iter()
+        .fold(0.0, f32::max);
+    let up = if up.length() > 1e-6 { up.normalize() } else { Vec3::Y };
+    (model.transform_point(bounds.0) - pivot).dot(up) + bounds.1 * stretch
+}
+
+/// The 2D wind at `x` pixels across, `time` seconds on: its strength
+/// along x, signed (negative blows left), as [`reign::foliage`] takes it. A
+/// scene without wind zones has a breeze, about 0.65.
+pub fn wind_2d(wind: &Wind, x: f32, time: f32) -> f32 {
+    // 2D scenes are measured in pixels; the wind's world in units of 16.
+    let at = Vec3::new(x / 16.0, 0.0, 0.0);
+    let w = if wind.zones.is_empty() { Vec3::new(0.6, 0.0, 0.25) } else { wind.at(at, time) };
+    let strength = Vec3::new(w.x, 0.0, w.z).length().min(4.0);
+    if w.x < 0.0 { -strength } else { strength }
+}
+
+/// How far a sprite's top edge leans, in pixels, for a 2D [`WindSway`]
+/// `height` pixels tall at `x` pixels across, `time` seconds on, in
+/// `wind`: [`reign::foliage::wind_lean`], the same sway as 2D grass.
+pub fn sprite_lean(s: &SwaySettings, wind: &Wind, x: f32, height: f32, time: f32) -> f32 {
+    let plant = reign::foliage::Plant {
+        bend: s.bend,
+        flutter: s.flutter,
+        stiffness: s.stiffness,
+        phase: s.phase,
+    };
+    height * reign::foliage::wind_lean(wind_2d(wind, x, time), x, time, &plant)
 }
 
 /// How much farther than its collider a body bends grass: flat beneath
@@ -503,6 +740,172 @@ mod tests {
         sprites.wind_time = Some(1.5);
         sprites.draw_game(&mut renderer, &scene, Some(&db), Color::BLACK);
         renderer.read_offscreen()
+    }
+
+    #[test]
+    fn presets_and_materials_give_a_plants_settings() {
+        let custom = WindSway { bend: 200, flutter: 0, stiffness: 80, ..WindSway::default() };
+        let s = SwaySettings::of(&custom);
+        assert_eq!((s.bend, s.flutter, s.stiffness), (2.0, 0.0, 0.8));
+        // A preset takes the place of the three numbers, not the rest.
+        let palm = WindSway { preset: SwayPreset::Palm, interactive: true, ..custom };
+        let s = SwaySettings::of(&palm);
+        assert_eq!((s.bend, s.flutter, s.stiffness, s.interactive), (1.5, 1.7, 0.4, true));
+        let still = WindSway { bend: 0, flutter: 0, ..WindSway::default() };
+        assert!(!SwaySettings::of(&still).moves(), "nothing to move");
+        let leaves = reign::assets::MaterialWind {
+            mask: reign::assets::WindMask::Green,
+            height: 3.0,
+            ..Default::default()
+        };
+        let s = SwaySettings::of_material(&leaves);
+        assert_eq!((s.mask, s.height), (SwayMask::Green, 3.0));
+        let sway = s.at(Vec3::new(1.0, 0.0, 2.0), 6.0);
+        assert_eq!((sway.pivot, sway.height), (Vec3::new(1.0, 0.0, 2.0), 6.0));
+        assert_eq!(sway.mask, reign::render::SwayMask::VertexColor(1));
+    }
+
+    #[test]
+    fn a_plant_is_as_tall_as_its_mesh_reaches_above_its_pivot() {
+        use reign::render::Mat4;
+        // A unit sphere whose centre is two up, scaled three times.
+        let model = Mat4::scale(Vec3::new(3.0, 3.0, 3.0));
+        let reach = reach_above(&model, (Vec3::new(0.0, 2.0, 0.0), 1.0), Vec3::ZERO);
+        assert!((reach - 9.0).abs() < 1e-4, "{reach}");
+        // Measured from a pivot below it, along its own up.
+        let reach = reach_above(&model, (Vec3::new(0.0, 2.0, 0.0), 1.0), Vec3::new(0.0, -1.0, 0.0));
+        assert!((reach - 10.0).abs() < 1e-4, "{reach}");
+    }
+
+    #[test]
+    fn a_sprites_top_leans_with_the_wind_and_stands_in_a_calm() {
+        let s = SwaySettings::of(&WindSway::default());
+        let blowing = |x: f32| Wind {
+            zones: vec![WindSource {
+                direction: Vec3::new(x, 0.0, 0.0),
+                main: 2.0,
+                ..Default::default()
+            }],
+            ..Wind::default()
+        };
+        for t in [0.0, 0.7, 1.9, 3.3] {
+            let east = sprite_lean(&s, &blowing(1.0), 40.0, 32.0, t);
+            let west = sprite_lean(&s, &blowing(-1.0), 40.0, 32.0, t);
+            assert!(east > 0.0 && west < 0.0, "{east} {west}");
+            assert!(east < 32.0 * 0.4, "a lean, not a fall: {east}");
+            assert_eq!(east, sprite_lean(&s, &blowing(1.0), 40.0, 32.0, t), "the same every time");
+        }
+        let calm =
+            Wind { zones: vec![WindSource { main: 0.0, ..Default::default() }], ..Wind::default() };
+        assert_eq!(sprite_lean(&s, &calm, 40.0, 32.0, 1.0), 0.0);
+        // Without zones, a breeze.
+        assert!(sprite_lean(&s, &Wind::default(), 40.0, 32.0, 1.0) != 0.0);
+        let still = SwaySettings::of(&WindSway { bend: 0, flutter: 0, ..WindSway::default() });
+        assert_eq!(sprite_lean(&still, &blowing(1.0), 40.0, 32.0, 1.0), 0.0);
+    }
+
+    /// A tree (a trunk and a canopy under one [`WindSway`]) in a wind along
+    /// +x, seen side on by an orthographic camera, drawn at `time` with the
+    /// sun's shadows; its pixels and how many shadow maps the second of two
+    /// frames reused. `None` where there's no GPU.
+    fn tree(sway: WindSway, time: f32, grass_casts: bool) -> Option<(Vec<u8>, u32)> {
+        use crate::scene3d::{Camera3D, DirectionalLight, MeshRenderer, Shape};
+        use reign::render::wgpu::TextureFormat;
+        use reign::render::{Color, Renderer, VIEW_HEIGHT, VIEW_WIDTH};
+        let mut renderer = match pollster::block_on(Renderer::headless(
+            (VIEW_WIDTH, VIEW_HEIGHT),
+            TextureFormat::Rgba8UnormSrgb,
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("No GPU adapter available ({e}): skipping a sway test");
+                return None;
+            }
+        };
+        let mut scene = Scene::new();
+        let camera = scene.spawn("Camera");
+        scene.insert(camera, at(0.0, 3.0, 10.0));
+        let side = Camera3D {
+            orthographic: true,
+            size: Fx::from_px(8),
+            antialiasing: false,
+            ..Default::default()
+        };
+        scene.insert(camera, side);
+        let sun = scene.spawn("Sun");
+        scene.insert(sun, DirectionalLight::default());
+        let floor = scene.spawn("Floor");
+        scene.insert(floor, Transform3D::default());
+        scene.insert(floor, MeshRenderer { shape: Shape::Plane, ..Default::default() });
+        let wind = scene.spawn("Wind");
+        scene.insert(
+            wind,
+            WindZone {
+                direction: FxVec3::new(Fx::ONE, Fx::ZERO, Fx::ZERO),
+                main: Fx::from_px(2),
+                ..WindZone::default()
+            },
+        );
+        let tree = scene.spawn("Tree");
+        scene.insert(tree, Transform3D::default());
+        scene.insert(tree, sway);
+        let trunk = scene.spawn("Trunk");
+        scene.set_parent(trunk, Some(tree), None);
+        let tall = Transform3D {
+            scale: FxVec3::new(Fx::from_subpx(0, 80), Fx::from_px(4), Fx::from_subpx(0, 80)),
+            ..at(0.0, 2.0, 0.0)
+        };
+        scene.insert(trunk, tall);
+        scene.insert(trunk, MeshRenderer::default());
+        let canopy = scene.spawn("Canopy");
+        scene.set_parent(canopy, Some(tree), None);
+        scene.insert(
+            canopy,
+            Transform3D { scale: FxVec3::from_units(2, 2, 2), ..at(0.0, 4.5, 0.0) },
+        );
+        scene.insert(canopy, MeshRenderer { shape: Shape::Sphere, ..Default::default() });
+        if grass_casts {
+            let grass = scene.spawn("Grass");
+            scene.insert(grass, Transform3D::default());
+            let f = crate::foliage::Foliage { count: 20, cast_shadows: true, ..Default::default() };
+            scene.insert(grass, f);
+        }
+        let dir = std::env::temp_dir().join(format!("reign-sway-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = reign::assets::AssetDb::loose(&dir).expect("an empty asset folder");
+        let mut sprites = crate::view::Sprites::default();
+        sprites.wind_time = Some(time);
+        sprites.draw_game(&mut renderer, &scene, Some(&db), Color::BLACK);
+        sprites.draw_game(&mut renderer, &scene, Some(&db), Color::BLACK);
+        let cached = renderer.frame_stats().shadow_maps_cached;
+        Some((renderer.read_offscreen()?, cached))
+    }
+
+    #[test]
+    fn a_plant_sways_about_its_pivot_and_only_its_nearest_shadows_redraw() {
+        let Some((a, cached)) = tree(WindSway::default(), 1.0, false) else { return };
+        let (b, _) = tree(WindSway::default(), 1.6, false).expect("drew once");
+        let changed = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p[..3] != q[..3]).count();
+        assert!(changed > 50, "it moves from one moment to the next: {changed} pixels");
+        // It bends from its foot: the top half of the view (the canopy)
+        // moves far more than the bottom fifth (the foot of the trunk).
+        let (w, h) = (reign::render::VIEW_WIDTH as usize, reign::render::VIEW_HEIGHT as usize);
+        let moved = |rows: std::ops::Range<usize>| {
+            let bytes = rows.start * w * 4..rows.end * w * 4;
+            let (p, q) = (&a[bytes.clone()], &b[bytes]);
+            p.chunks(4).zip(q.chunks(4)).filter(|(p, q)| p[..3] != q[..3]).count()
+        };
+        let (top, foot) = (moved(0..h / 2), moved(h * 4 / 5..h));
+        assert!(top > 10 * foot, "rooted at its foot: {top} pixels up top, {foot} at the foot");
+        // Held still, two moments look the same.
+        let still = WindSway { bend: 0, flutter: 0, ..WindSway::default() };
+        let (c, _) = tree(still.clone(), 1.0, false).unwrap();
+        assert_eq!(c, tree(still, 1.6, false).unwrap().0);
+        // A swaying plant redraws the nearest cascade only; grass swaying
+        // the old way still redraws them all.
+        assert!(cached > 0, "farther cascades stay cached while it sways");
+        let (_, with_grass) = tree(WindSway::default(), 1.0, true).unwrap();
+        assert_eq!(with_grass, 0);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! asset that other assets or scenes refer to asks first and lists them.
 //!
 //! Assets drag out of the panel as [`AssetDrag`]: onto a handle field in
-//! the Inspector to set it, or into the Game view to create an object
+//! the Inspector to set it, or into the Scene view to create an object
 //! ([`crate::EditorApp::create_from_asset`]). Selecting an asset shows its
 //! import settings in the Inspector, with Apply and Revert. Reloaded
 //! assets flash in the grid.
@@ -1141,7 +1141,7 @@ pub fn inspector(ui: &mut Ui, db: &AssetDb, state: &mut ProjectState, guid: Guid
     }
 }
 
-/// A sheet's sprites, each draggable into the Game view.
+/// A sheet's sprites, each draggable into the Scene view.
 fn sprites(
     ui: &mut Ui,
     db: &AssetDb,
@@ -1156,7 +1156,7 @@ fn sprites(
     let Some(texture) = state.thumbs.texture(&ctx, db, sheet.texture.guid) else { return };
     let size = texture.size_vec2();
     ui.label(RichText::new(format!("Sprites ({})", sheet.sprites.len())).strong());
-    ui.weak("Drag a sprite into the Game view to place it.");
+    ui.weak("Drag a sprite into the Scene view to place it.");
     let per_row = ((ui.available_width() / 52.0).floor() as usize).max(1);
     for row in sheet.sprites.chunks(per_row) {
         ui.horizontal(|ui| {

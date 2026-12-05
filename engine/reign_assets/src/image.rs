@@ -15,9 +15,21 @@ pub struct RgbaImage {
 /// linear light so dark and bright edges don't go muddy, by alpha so
 /// clear texels don't bleed their colour in.
 pub fn halved(image: &RgbaImage) -> RgbaImage {
+    let GammaTables { to_linear, steps, guess } = gamma_tables();
     let (w, h) = ((image.width / 2).max(1), (image.height / 2).max(1));
-    let to_linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
-    let to_srgb = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    // A linear value back to the sRGB byte `round(v^(1/2.2) * 255)` would
+    // give, which is the number of rounding steps below it: a guess from
+    // its square root (close to the sRGB curve), put right by a step or two.
+    let encode = |v: f32| {
+        let mut b = guess[(v.clamp(0.0, 1.0).sqrt() * GUESSES as f32) as usize];
+        while b < 255 && steps[usize::from(b)] < v {
+            b += 1;
+        }
+        while b > 0 && steps[usize::from(b) - 1] >= v {
+            b -= 1;
+        }
+        b
+    };
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -28,16 +40,44 @@ pub fn halved(image: &RgbaImage) -> RgbaImage {
                 let i = ((sy * image.width + sx) * 4) as usize;
                 let a = f32::from(image.rgba[i + 3]) / 255.0;
                 for (c, total) in sum.iter_mut().enumerate() {
-                    *total += to_linear(image.rgba[i + c]) * a;
+                    *total += to_linear[usize::from(image.rgba[i + c])] * a;
                 }
                 alpha += a;
             }
-            let colour = sum.map(|v| if alpha > 0.0 { to_srgb(v / alpha) } else { 0 });
+            let colour = sum.map(|v| if alpha > 0.0 { encode(v / alpha) } else { 0 });
             rgba.extend(colour);
             rgba.push((alpha / 4.0 * 255.0).round() as u8);
         }
     }
     RgbaImage { rgba, width: w, height: h }
+}
+
+/// How finely [`GammaTables::guess`] divides the square root of a linear
+/// value.
+const GUESSES: usize = 1024;
+
+/// Tables that spare [`halved`] a `powf` per texel.
+struct GammaTables {
+    /// Each sRGB byte in linear light: `(v / 255)^2.2`.
+    to_linear: [f32; 256],
+    /// The linear values where rounding back to a byte steps up:
+    /// `((k + 0.5) / 255)^2.2`.
+    steps: [f32; 255],
+    /// The byte for a linear value whose square root is `i / GUESSES`
+    /// (one more entry, for exactly 1).
+    guess: [u8; GUESSES + 1],
+}
+
+fn gamma_tables() -> &'static GammaTables {
+    static TABLES: std::sync::OnceLock<GammaTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| GammaTables {
+        to_linear: std::array::from_fn(|v| (v as f32 / 255.0).powf(2.2)),
+        steps: std::array::from_fn(|k| ((k as f32 + 0.5) / 255.0).powf(2.2)),
+        guess: std::array::from_fn(|i| {
+            let v = (i as f32 / GUESSES as f32).powi(2);
+            (v.powf(1.0 / 2.2) * 255.0).round() as u8
+        }),
+    })
 }
 
 /// Why a PNG could not be turned into RGBA8 pixels.
@@ -224,6 +264,29 @@ mod tests {
         assert!((180..=190).contains(&half.rgba[0]), "{:?}", &half.rgba[..4]);
         // The clear texels don't darken the red; the alpha halves.
         assert_eq!(&half.rgba[4..8], &[255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn halving_matches_the_exact_gamma_maths() {
+        // Every texel value, light and dark, beside a part-clear one.
+        let mut rgba = Vec::new();
+        for v in 0..=255u8 {
+            rgba.extend([v, 255 - v, v / 3, 255, v, v, 0, 255 - v / 2]);
+        }
+        let image = RgbaImage { rgba, width: 512, height: 1 };
+        let to_linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+        let to_srgb = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        let half = halved(&image);
+        for x in 0..256usize {
+            let (a, b) = (&image.rgba[x * 8..x * 8 + 4], &image.rgba[x * 8 + 4..x * 8 + 8]);
+            let (wa, wb) = (f32::from(a[3]) / 255.0, f32::from(b[3]) / 255.0);
+            for c in 0..3 {
+                let v = (to_linear(a[c]) * wa + to_linear(b[c]) * wb) * 2.0 / ((wa + wb) * 2.0);
+                let got = half.rgba[x * 4 + c];
+                // Float sums can land either side of a rounding step.
+                assert!(got.abs_diff(to_srgb(v)) <= 1, "texel {x} channel {c}");
+            }
+        }
     }
 
     fn encode(color: png::ColorType, pixels: &[u8], w: u32, h: u32) -> Vec<u8> {

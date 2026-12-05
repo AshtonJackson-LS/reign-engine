@@ -178,12 +178,12 @@ shortcuts such as `ctx.get::<T>(me)`, `ctx.translate(me, delta)`,
 `ctx.axis_x()` and `ctx.pressed(Button::Jump)` (arrows/WASD, Space, J/K/L).
 
 **Gizmos** (Unity's `OnDrawGizmos`) are lines a component draws in the editor's
-Scene view while the game is stopped, to show what it does: a range, a patrol
+Scene view (stopped or playing; never the Game view), to show what it does: a range, a patrol
 path, an aim direction. Implement `fn gizmos(scene: &Scene, me: ObjectId, g: &mut Gizmos)`
 in the component's `impl Behaviour<World>` and draw with `g.set_color(Rgba8::rgb(..))`,
 `g.line(a, b)`, `g.polyline(&points, closed)`, `g.rect(x, y, w, h)`, `g.circle(center, radius)`,
 `g.cross(center, half)` and `g.arrow(from, to)`, all in world pixels. Gizmos are one
-screen pixel wide at any zoom, are never drawn in Play or an exported game, and can't change
+screen pixel wide at any zoom, are never drawn in the Game view or an exported game, and can't change
 the scene. The editor also shows each camera's view and a marker at each particle emitter;
 the editor's debug panel has "Show gizmos" and "Show tile grid" checkboxes.
 
@@ -200,6 +200,12 @@ and changing a binding to another action's swaps the two. Scripts read
 and holds the cursor for mouse look). The simulation only ever sees
 which actions are held (and how far the mouse moved) each tick, so
 rebinding never affects replays.
+
+**Hitstop**: `ctx.hitstop(5)` freezes the whole game for that many ticks
+once the tick ends, the weight behind a kill or a heavy hit. Nothing moves,
+animates or runs scripts; sounds play on, and input given during the freeze
+(a tap, mouse motion) arrives on the first tick after, so nothing is lost.
+Two asks keep the longer; entering a scene clears it.
 
 **Collisions** reach a Behaviour's `on_message` as
 `Message::CollisionEnter(other)` / `CollisionExit` (solid colliders touching)
@@ -235,6 +241,55 @@ centre or right alignment, and `screen` to pin it to the view (a score)
 instead of the world. `effect` puts a `Shadow` or an `Outline` in
 `effect_color` behind it (one font pixel out), so it reads over busy
 backgrounds. `ctx.set_text(me, format!("Score: {score}"))` changes it.
+
+**UI (Canvas).** GameObject → UI makes a Canvas, Panel, Image, Text, Button,
+Toggle, Slider and the layout groups, as Unity's uGUI. A `Canvas` is the root:
+`ScreenOverlay` draws over the whole window in the window's own pixels (not
+the game's 640×360 view), `World` lays its elements out in world pixels at
+its object. `scale_mode` is `ScaleWithScreen` (from `reference`, mixing width
+and height by `match_height` percent; `pixel_perfect` rounds to whole steps)
+or `ConstantPixelSize` (`scale_percent`). Every element has a
+`RectTransform`: `anchor_min`/`anchor_max` are fractions of the parent's
+rect (equal anchors pin a point, apart they stretch), `position` and `size`
+are offsets from the anchors in canvas pixels, and `pivot` is the point that
+`position` places. Elements draw parents first, then children in Hierarchy
+order. `UiImage` draws a sprite (or a plain colour), 9-sliced when `slice`
+(left, top, right, bottom texels) is set. `UiText` is aligned in nine places,
+can `wrap`, and has the `Text`'s effects. `UiButton`, `UiToggle` (its `check`
+object shows while on) and `UiSlider` (`min`, `max`, `step`, a `fill` and a
+`handle` object) tint their image by state and send a message to `target`
+(or themselves): `"Click"`, `"Toggled"` (1 or 0) and `"ValueChanged"` (the
+value), unless `message` names another. `HorizontalLayout`, `VerticalLayout`
+and `GridLayout` place an element's children; `ContentSizeFitter` sizes it to
+them. The mouse reaches UI as the frame's pointer, worked out by the window
+and replayed exactly; mouse-bound actions are left unpressed while it's over
+UI that catches it (images do by default, text doesn't). With `navigation` on,
+a canvas's selectables are chosen with Up/Down/Left/Right and pressed with
+`submit_action` (Jump by default), starting from `first_selected`; Left/Right
+move a selected slider. In the Scene view, selecting an element shows its
+rect: drag inside to move, the edges and corners to resize, the anchor
+triangles to re-anchor; the Inspector's `RectTransform` has a grid of anchor
+presets (Shift sets the pivot too, Alt also moves it there). The Scene view
+outlines the screen at the project's window size. Scripts: `ctx.clicked(id)`,
+`ctx.slider_value(id)`/`set_slider_value`, `ctx.toggle_on(id)`/`set_toggle`,
+`ctx.set_interactable(id, on)`, `ctx.set_ui_color`, `ctx.set_ui_sprite`,
+`ctx.set_text` (also a `UiText`), `ctx.select_ui(Some(id))`/`selected_ui`,
+`ctx.pointer_over_ui()` and `ctx.set_active(id, on)` to show or hide a panel.
+**Screens and the Canvas tab.** GameObject → UI → Screen adds a screen to a
+canvas; one shows at a time (the canvas's `start_screen`, else the first).
+A button's `action` moves between them without a script: `OpenScreen` (its
+`screen`), `Back`, `LoadScene` (its `scene`) or `Quit`. The canvas's
+`back_action` names an input action that also goes back. Its canvas hears
+every button's message too, so one script can run a whole menu.
+`ctx.show_screen(screen)`, `ctx.screen_back(canvas)` and
+`ctx.current_screen(canvas)` do the same from code. Window → Canvas (or
+double-clicking a canvas in the Hierarchy) opens the Canvas tab: Design
+shows the canvas at its reference resolution (or other sizes) to move,
+resize and anchor elements; Flow shows the screens as boxes, and dragging
+from a button to a screen links them.
+Scripts → New Component → UI Menu is a starting point. The layout maths are also
+`reign::ui` on their own (anchors, scaling, rows and grids, navigation, nine-slices), for a
+game that runs its own loop.
 
 **Sound:** `ctx.play_sound("sounds/jump.wav")` plays a 16-bit PCM `.wav`
 from `assets/`; `ctx.play_music("music/theme.wav")` loops one and
@@ -460,6 +515,45 @@ moving through it: every moving `Rigidbody3D` with a collider, or an object with
 (`radius`, `strength`). Grass stays flattened behind it for about a second, then springs back. Wind
 is drawing only: the game never feels it. Up to 8 zones and 64 benders a frame.
 
+**Swaying trees, bushes and plants.** Any model can sway, like the wind on Unity's tree and
+Unreal's foliage materials: the trunk leans along the wind and rocks about that lean, bending more
+the higher it goes, while leaves and branch tips flutter, and each plant keeps its own rhythm.
+There are two ways to switch it on:
+
+- A `WindSway` component sways the object's `MeshRenderer`s and every one below it about the
+  object's origin, as one plant. Put it on a tree's root and its trunk, canopy and levels of
+  detail bend together. Pick a `preset` (`Grass`, `Bush`, `Tree`, `Palm`) or set `bend`,
+  `flutter` and `stiffness` yourself. `height` is 0 to measure the models, `phase` shifts its
+  rhythm, `mask` says which corners move (`Auto` from the shape, a vertex colour channel such as
+  `Red` that the model pack painted, or `Rigid` for the whole model), and `interactive` lets
+  characters push it aside like grass.
+- A material's `wind` (in the Material tab, or `wind: Some((bend: 2.5, interactive: true))` in its
+  `.material.ron`) sways every model drawn with it about its object's origin. One edit to a pack's
+  leaves or grass material then sways all of them, in every scene and prefab. A `WindSway`
+  overrides it, and `bend: 0, flutter: 0` holds a model still.
+
+A `Foliage` scatter whose material has wind, or whose object has a `WindSway`, sways each copy
+about its root the same way. A `SpriteRenderer` with a `WindSway` leans its top edge in 2D. It all
+happens in the vertex shader, with no work per plant on the CPU each frame. It works with instanced
+and GPU-culled draws and with levels of detail. Shadows sway in the nearest cascade only: farther
+cascades and spot lights' maps draw plants still, so they stay cached. The Scene view sways while
+stopped, and `--simulate N --screenshot` draws the wind as it is N ticks in, the same every run.
+
+**Interactive 2D grass.** A `Foliage2D` component (Create > 2D Object > Grass) grows a strip of
+blades along its object: `width` pixels wide, `count` blades, rooted at the object's y. Each
+blade is a small spring. The wind sets where it wants to lean, and bodies push it aside: anything
+with a non-static `Rigidbody` and a solid collider, or a `FoliageBender`. Blades under a body lie
+flat away from it, the ones at its edges lean away, a running body sweeps them ahead, and they
+spring back with a little wobble once it has passed. Some blades (`front_share`) draw at
+`front_z`, in front of the characters, so they walk through the grass rather than over it. With
+`cut_on_trigger`, a trigger collider sweeping through (a sword's hitbox) cuts blades to stubs that
+grow back over `regrow` seconds. Blades are the built-in tapered shapes tinted by `color`, or the
+sprites of your own `sheet` whose names start with `sprite`. A `WindSway` sprite with
+`interactive` springs aside the same way. Games that draw for themselves use the same grass
+through `reign::foliage::Grass`: `touch` it with each body's rectangle, `cut` it, `step` it, and
+draw it with `draw_back` and `draw_front`.
+Up to 65,536 swaying draws a frame; the rest stand still.
+
 **Camera effects.** A `PostProcess` component (like a Unity Volume, on any object, 2D or 3D)
 adds effects to the whole frame:
 - **Depth of field:** `Gaussian` (blur from `blur_start` to `blur_end`, optionally `near_blur`)
@@ -516,7 +610,16 @@ with the mesh, PNG or JPEG. A part uses its own entry in `materials`, else
 `material`, else the model's own material, else plain white Lit. `cast_shadows` and
 `receive_shadows` say how it takes part in shadows. A material is like a URP material: A texture's import
 settings take a `max_size` (Unity's Max Size): bigger images are halved on import until they fit,
-in linear light. Mesh textures are sampled with mipmaps and 16x anisotropic filtering.
+in linear light. Mesh textures are sampled with mipmaps and 16x anisotropic filtering. When a
+scene's mesh renderers change, the models, materials and textures they use are loaded on every
+core at once before the first draw (`AssetDb::preload` does the same for any list of handles),
+so a big scene opens in seconds rather than decoding its textures one by one. Where the GPU reads
+BC7 (Apple Silicon, desktop GPUs), mesh material textures are stored compressed: a quarter of the
+memory, mipmaps made on the CPU (colour in linear light), and no second mipmapped copy. The
+compressed copies are kept in the project's `target/reign-cache/textures`, named by a hash of the
+file and its import settings, so later opens skip decoding entirely (Pirate Isles: about 22 s to
+about 2 s). A texture's `compress: false` import setting keeps it uncompressed (for crisp pixel art);
+sprites are never compressed, and a texture whose sides aren't multiples of 4 draws uncompressed.
 
 ```ron
 (shader: Lit, base_color: (200, 60, 60, 255), base_map: "<texture GUID>",
@@ -818,6 +921,13 @@ at 120 ticks a second, exactly as Play does, and prints every object's
 position and component values at the end. `--input` holds actions: `Name`
 for the whole run, `Name@TICK` for one tick, `Name@FROM-TO` for a range.
 `Look:DX:DY` moves the mouse that much each tick.
+`--click` clicks UI: `Play@60` clicks the element named Play on tick 60
+(pressed then released), `Volume:80%@100-110` holds it 80% across from 100
+to 110 (a slider drag), `320:180@60` a window pixel; the window is `--size`
+(the game window's by default), and the output's `ui` lists every
+`Click`, `Toggled` and `ValueChanged` with its tick (and `ScreenShown`,
+`LoadScene` and `Quit`), `screens` each canvas's screen showing, and `flow`
+the scenes entered.
 `--every N` adds a snapshot every N ticks, `--watch A,B` keeps only those
 objects, `sounds` lists every sound played and on which tick, and
 `state_hash` is the same for the same scene, code and input every time.
@@ -828,9 +938,24 @@ Animation frames and text show up as the `Animator`'s `time` and the
 changed is rebuilt), merges identical mesh/material draws into instanced
 batches, culls on the GPU per view (camera, shadow cascades, spot lights)
 with indirect draws, culls hidden objects with two-phase Hi-Z occlusion, and
-reuses shadow maps while their casters and light haven't changed.
+reuses shadow maps while their casters and light haven't changed. Culling
+tests each object's world box as well as its sphere, so trees and walls
+aren't kept in view by the empty corners of a sphere round them; the Hi-Z
+is built at half the depth's size, its first mips in one pass.
+
+Solid meshes draw with a shader that never discards a pixel, so the GPU
+can skip shading what's hidden behind them (on Apple's GPUs, any shader
+that might discard turns that off). Cut-outs (materials with `alpha_clip`:
+leaves, grass, fences) draw after them in two steps: a depth prepass that
+only tests their alpha, then their shading where that prepass left the
+depth, so each foliage pixel is lit once however many leaves overlap it.
+Their shadows go through the same alpha test, so leaves cast leaf shapes.
+
 `--bench FRAMES` renders the start scene (or `--scene`) that many frames,
 still and with the camera moving, and prints frame times and draw counts.
+Where the GPU can time passes it also prints `gpu_frame` and
+`gpu_ms_by_pass`: how long each pass (by name) added to the frame on the
+GPU, which unlike `frame` isn't slowed by other programs using it.
 `REIGN_GPU_CULLING=0` and `REIGN_OCCLUSION=0` turn those stages off for
 comparison; `REIGN_BENCH_SHOT=out.png` saves the bench's last frame.
 

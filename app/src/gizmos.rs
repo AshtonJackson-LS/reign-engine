@@ -1,10 +1,10 @@
-//! Gizmos in the editor's Scene view: lines that show what a component does
-//! while the game is stopped, like Unity's. Built-in ones here (the camera's
+//! Gizmos in the editor's Scene view: lines that show what a component does,
+//! stopped or playing, like Unity's. Built-in ones here (the camera's
 //! view, colliders, lights, particle emitters' shapes, an optional grid), and
 //! any a project's own components add with
 //! [`reign::behaviour::Behaviour::gizmos`].
 //!
-//! Never drawn in Play or in an exported game, and never part of the
+//! Never drawn in the Game view or in an exported game, and never part of the
 //! simulation: they are floats in world pixels, drawn over the finished frame.
 
 use reign::assets::AssetDb;
@@ -101,6 +101,8 @@ pub fn menu(ui: &mut egui::Ui, o: &mut Options) {
 }
 
 const CAMERA: Rgba8 = Rgba8::rgba(90, 170, 255, 230);
+/// 2D grass strips.
+const GRASS: Rgba8 = Rgba8::rgb(120, 200, 90);
 const EMITTER: Rgba8 = Rgba8::rgba(255, 130, 220, 230);
 const LIGHT: Rgba8 = Rgba8::rgba(255, 220, 110, 230);
 /// A light that is switched off.
@@ -186,6 +188,21 @@ pub fn collect(
         for (id, _) in scene.iter::<AmbientLight>().filter(|(id, _)| shown(*id)) {
             let p = scene.world_position(id);
             sun(&mut g, (p.x.to_f32(), p.y.to_f32()));
+        }
+    }
+    // Grass: the ground line it grows along, and how tall it stands.
+    if options.lights {
+        g.set_color(GRASS);
+        for (id, f) in scene.iter::<crate::Foliage2D>().filter(|(id, _)| shown(*id)) {
+            let p = scene.world_position(id);
+            let (x, y) = (p.x.to_f32(), p.y.to_f32());
+            let half = f32::from(f.width) / 2.0;
+            let tall = if f.blade_size[1] > 0 { f32::from(f.blade_size[1]) } else { 14.0 };
+            let tall = tall * f32::from(f.max_scale) / 100.0;
+            g.line((x - half, y), (x + half, y));
+            g.line((x - half, y), (x - half, y - tall));
+            g.line((x + half, y), (x + half, y - tall));
+            g.cross((x, y), 4.0);
         }
     }
     if options.scripts {

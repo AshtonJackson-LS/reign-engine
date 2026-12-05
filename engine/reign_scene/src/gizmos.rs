@@ -3,8 +3,8 @@
 //! range or a patrol path is easier to set up when you can see it.
 //!
 //! A [`Gizmos`] only collects lines in world pixels. The editor draws them
-//! over the stopped scene and never in Play or an exported game, so gizmos
-//! are not game state and don't touch the simulation (they may use floats).
+//! over its Scene view (stopped or playing) and never in the Game view or
+//! an exported game, so gizmos are not game state and don't touch the simulation (they may use floats).
 
 use crate::Rgba8;
 

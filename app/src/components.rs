@@ -569,6 +569,8 @@ pub fn register_builtins(r: &mut ComponentRegistry) {
         .register::<crate::foliage::Foliage>()
         .register::<crate::wind::WindZone>()
         .register::<crate::wind::FoliageBender>()
+        .register::<crate::wind::WindSway>()
+        .register::<crate::foliage2d::Foliage2D>()
         .register::<crate::terrain::Terrain3D>()
         .register::<crate::ocean::Ocean3D>()
         .register::<crate::ocean::Buoyancy3D>()
@@ -598,6 +600,7 @@ pub fn register_builtins(r: &mut ComponentRegistry) {
         .register::<physics::BoxCollider>()
         .register::<physics::CircleCollider>()
         .register::<physics::TilemapCollider>();
+    crate::ui::register(r);
 }
 
 /// How big an object's sprite draws, in world pixels: what an unsized

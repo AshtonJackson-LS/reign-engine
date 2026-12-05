@@ -29,7 +29,7 @@ impl Simulation for Toy {
     fn step(&mut self, inputs: &[InputFrame]) {
         for (p, input) in inputs.iter().enumerate() {
             self.pos[p] += input.axis_x();
-            self.history = self.history.rotate_left(7) ^ input.pack();
+            self.history = self.history.rotate_left(7) ^ input.pack() as u64;
         }
     }
 

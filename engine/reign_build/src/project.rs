@@ -69,7 +69,7 @@ impl EngineSource {
 /// where each lives there. A new project uses the first three; a hand-made
 /// one (like Exreign) may name any of them. Kept in step with the
 /// workspace's members by a test.
-const ENGINE_CRATES: [(&str, &str); 17] = [
+const ENGINE_CRATES: [(&str, &str); 19] = [
     ("reign_engine", "app"),
     ("reign", "engine/reign"),
     ("reign_build", "engine/reign_build"),
@@ -86,7 +86,9 @@ const ENGINE_CRATES: [(&str, &str); 17] = [
     ("reign_physics", "engine/reign_physics"),
     ("reign_render", "engine/reign_render"),
     ("reign_scene", "engine/reign_scene"),
+    ("reign_ui", "engine/reign_ui"),
     ("reign_water", "engine/reign_water"),
+    ("reign_foliage", "engine/reign_foliage"),
 ];
 
 /// The keys of a dependency that say where it comes from; the rest
@@ -1057,14 +1059,17 @@ pub enum Template {
     PlatformerMovement,
     /// Eight-way movement with acceleration, with or without a Rigidbody.
     TopDownMovement,
+    /// Answers a menu's buttons, toggles and sliders.
+    UiMenu,
 }
 
 impl Template {
-    pub const ALL: [Template; 4] = [
+    pub const ALL: [Template; 5] = [
         Template::Behaviour,
         Template::Data,
         Template::PlatformerMovement,
         Template::TopDownMovement,
+        Template::UiMenu,
     ];
 
     /// The template's source, and the type name in it.
@@ -1078,6 +1083,7 @@ impl Template {
             Template::TopDownMovement => {
                 (include_str!("../templates/top_down_movement.rs"), "TopDownMovement")
             }
+            Template::UiMenu => (include_str!("../templates/ui_menu.rs"), "UiMenu"),
         }
     }
 
@@ -1088,6 +1094,7 @@ impl Template {
             Template::Data => "Data: just fields",
             Template::PlatformerMovement => "Platformer Movement: run and jump",
             Template::TopDownMovement => "Top-down Movement: eight directions",
+            Template::UiMenu => "UI Menu: answers buttons, toggles and sliders",
         }
     }
 
@@ -1103,6 +1110,9 @@ impl Template {
             Template::TopDownMovement => {
                 "Smooth eight-way movement; walls stop it if it has a Rigidbody (gravity scale 0)"
             }
+            Template::UiMenu => {
+                "Gets the Click, Toggled and ValueChanged messages of the UI elements that target it"
+            }
         }
     }
 
@@ -1113,6 +1123,7 @@ impl Template {
             Template::Data => "My Data",
             Template::PlatformerMovement => "Platformer Movement",
             Template::TopDownMovement => "Top Down Movement",
+            Template::UiMenu => "Menu",
         }
     }
 

@@ -3,16 +3,22 @@
 //! [`run_editor`] opens a window with docked panels around a running
 //! [`reign_app::App`]:
 //!
-//! - **Scene / Game**: the app's frame, rendered offscreen and shown as a
-//!   texture at a whole-number scale where it fits, or filling the view
+//! - **Scene**: the scene through the editor's own camera, in every mode
+//!   (apps implementing `draw_scene`; others show the game's frame):
+//!   middle-drag or Space-drag pans, scroll zooms at the cursor, F frames
+//!   the selection. Clicking selects the topmost object under the cursor
+//!   and dragging moves it (snapped to pixels; Ctrl snaps to the 16-pixel
+//!   grid), while playing too (Stop discards those edits). Keys over it are
+//!   always the editor's.
+//! - **Game**: the game's camera, in every mode (stopped: the scene as it
+//!   would start). Both views are rendered offscreen, each only while its
+//!   tab shows, at a whole-number scale where it fits, or filling the view
 //!   with the toolbar's **Fill** (the next scale up, shrunk smoothly;
-//!   pixels may be uneven). While playing, keyboard, mouse and
-//!   pads reach the app while the view is hovered or focused (clicked).
-//!   While not playing, clicking selects the topmost object under the
-//!   cursor and dragging moves it (snapped to pixels; Ctrl snaps to the
-//!   16-pixel grid). Apps implementing `draw_scene` get an independent edit
-//!   camera: middle-drag or Space-drag pans, scroll zooms at the cursor,
-//!   and F frames the selection. Game input is only sent while playing.
+//!   pixels may be uneven). Its strip has the window shape (aspect),
+//!   Scale, Maximize on Play and Stats. While playing, keyboard, mouse and
+//!   pads reach the app while the Game view is hovered or focused
+//!   (clicked), and an outline shows the mode. Play brings it to the
+//!   front; Stop puts back the tab that was there.
 //! - **Hierarchy**: the app's [`Scene`] as a tree: select, create,
 //!   duplicate, delete, drag to reparent, toggle active. Right-click (or
 //!   the toolbar's GameObject menu) creates an empty object or anything
@@ -29,7 +35,7 @@
 //!   tree and a thumbnail grid with search and a type filter; create,
 //!   rename, move and delete assets and folders with their `.meta` files.
 //!   Drag an asset onto a handle field in the Inspector, or a sprite into
-//!   the Game view to place it ([`EditorApp::create_from_asset`]). The
+//!   the Scene view to place it ([`EditorApp::create_from_asset`]). The
 //!   Inspector shows a selected asset's import settings (Apply, Revert).
 //!   Reloaded assets flash. Double-clicking a scene opens it; Create →
 //!   Scene makes one in the folder shown. Files and folders dropped on the
@@ -75,14 +81,17 @@
 
 mod anim_editor;
 mod assets_ui;
+mod canvas_tab;
 mod console;
 mod create;
+mod game_view;
 mod gizmo;
 mod handles3d;
 mod hierarchy;
 mod history;
 mod hitboxes;
 mod inspector;
+mod layout;
 mod lighting_editor;
 mod lighting_modify;
 mod material_editor;
@@ -90,10 +99,12 @@ mod material_preview;
 mod particle_editor;
 mod play;
 mod prefab_ui;
+mod rect_tool;
 mod scene_view;
 mod scenes;
 mod shell;
 mod slicer;
+mod theme;
 mod tilemap_painter;
 mod undo;
 
@@ -104,6 +115,7 @@ pub use reign_app::AppConfig;
 
 pub use anim_editor::frame_rect;
 pub use assets_ui::{AssetDrag, referrers};
+pub use canvas_tab::{UiCanvas, UiDesignElement, UiFlowLink, UiFlowTarget};
 pub use console::{CONSOLE_LINES, ConsoleBuffer, LogLine, init_logger};
 pub use create::CreateRequest;
 pub use handles3d::{HandleSpace, MOVE_SNAP, ROTATE_SNAP_DEGREES, SCALE_SNAP, Tool3D};
@@ -112,6 +124,7 @@ pub use material_editor::new_material_path;
 pub use material_preview::{PreviewSetup, PreviewShape};
 pub use particle_editor::new_effect_path;
 pub use play::{PlayControl, PlayMode, TIME_SCALES};
+pub use rect_tool::UiRect;
 pub use scene_view::{Orbit, SceneView, to_view};
 pub use scenes::{SCENE_SUFFIX, new_scene_path};
 pub use slicer::{fit as grid_fit, slice as slice_grid};
@@ -123,7 +136,7 @@ use reign_scene::{ComponentRegistry, ObjectId, Scene};
 
 /// An app the editor can host.
 ///
-/// The Hierarchy, Inspector and Game-view gizmos work on the app's
+/// The Hierarchy, Inspector and Scene-view gizmos work on the app's
 /// [`Scene`] through reflection, so an app only says where its scene and
 /// component registry are. Edits go straight into the scene; the app hears
 /// about them through [`EditorApp::scene_edited`].
@@ -205,15 +218,22 @@ pub trait EditorApp: App {
     }
 
     /// The world pixel at the top-left of the last frame drawn (the
-    /// camera), for clicking and gizmos in the Game view.
+    /// camera), for clicking and gizmos in the Scene view of an app without
+    /// `draw_scene`.
     fn view_origin(&self) -> Option<(f32, f32)> {
         None
     }
 
     /// How much the game's camera zoomed the last frame drawn (1 is 100%),
-    /// for clicking in the Game view.
+    /// for clicking in the Scene view.
     fn view_zoom(&self) -> f32 {
         1.0
+    }
+
+    /// The game's window size in pixels (Project Settings), for the Game
+    /// tab's aspect menu. `None` leaves that choice out.
+    fn game_window_size(&self) -> Option<(u32, u32)> {
+        None
     }
 
     /// Draws `material` for the Material tab's preview into `renderer`'s
@@ -270,6 +290,14 @@ pub trait EditorApp: App {
         false
     }
 
+    /// The eight corners of the box round what `object` draws, in world
+    /// space (corner `i` takes the max along axis `k` when bit `k` of `i`
+    /// is set): the Scene view outlines the selection with it. `None`
+    /// draws no outline.
+    fn box_3d(&self, _object: ObjectId) -> Option<[[f32; 3]; 8]> {
+        None
+    }
+
     /// `object`'s own x, y and z axes in world space (any length): what the
     /// Local handles and the scale handles follow. `None` uses the world's.
     fn axes_3d(&self, _object: ObjectId) -> Option<[[f32; 3]; 3]> {
@@ -283,6 +311,112 @@ pub trait EditorApp: App {
     /// [`EditorApp::object_3d`]'s spheres instead.
     fn pick_3d(&mut self, _origin: [f32; 3], _dir: [f32; 3]) -> Option<Option<ObjectId>> {
         None
+    }
+
+    /// The topmost UI element (a game's Canvas UI) at world pixel `at` in
+    /// the 2D Scene view, if any: clicks there select it before anything
+    /// under it.
+    fn ui_pick(&self, _at: (f32, f32)) -> Option<ObjectId> {
+        None
+    }
+
+    /// Where a UI element is in the 2D Scene view, for its rect handles:
+    /// `None` if `object` isn't one.
+    fn ui_rect(&self, _object: ObjectId) -> Option<UiRect> {
+        None
+    }
+
+    /// Moves or resizes a UI element to fill `rect` (x, y, w, h in world
+    /// pixels), keeping its anchors. Returns whether it changed.
+    fn set_ui_rect(&mut self, _object: ObjectId, _rect: [f32; 4]) -> bool {
+        false
+    }
+
+    /// Sets a UI element's anchors (fractions of its parent), keeping it
+    /// where it is. Returns whether they changed.
+    fn set_ui_anchors(&mut self, _object: ObjectId, _min: [f32; 2], _max: [f32; 2]) -> bool {
+        false
+    }
+
+    /// The canvases the Canvas tab can show. None (the default) leaves
+    /// the tab empty.
+    fn ui_canvases(&self) -> Vec<UiCanvas> {
+        Vec::new()
+    }
+
+    /// The top-level canvas `object` is on (or is), if it's UI.
+    fn ui_canvas_of(&self, _object: ObjectId) -> Option<ObjectId> {
+        None
+    }
+
+    /// A canvas's screens, in order, and its start screen.
+    fn ui_screens(&self, _canvas: ObjectId) -> (Vec<ObjectId>, Option<ObjectId>) {
+        (Vec::new(), None)
+    }
+
+    /// The canvas laid out on a screen `screen` pixels big, `showing` the
+    /// one of its screens shown: each element's place in those pixels,
+    /// the canvas first.
+    fn ui_design(
+        &self,
+        _canvas: ObjectId,
+        _screen: (u32, u32),
+        _showing: Option<ObjectId>,
+    ) -> Vec<UiDesignElement> {
+        Vec::new()
+    }
+
+    /// Draws the canvas as [`EditorApp::ui_design`] lays it out, over the
+    /// whole of `renderer`'s frame, and presents it. Return false if the
+    /// app can't.
+    fn draw_ui_design(
+        &mut self,
+        _renderer: &mut reign_render::Renderer,
+        _canvas: ObjectId,
+        _showing: Option<ObjectId>,
+    ) -> bool {
+        false
+    }
+
+    /// Moves or resizes an element of the design view to `rect` (pixels of
+    /// a `screen`-sized screen), keeping its anchors.
+    fn set_ui_design_rect(
+        &mut self,
+        _canvas: ObjectId,
+        _screen: (u32, u32),
+        _showing: Option<ObjectId>,
+        _object: ObjectId,
+        _rect: [f32; 4],
+    ) -> bool {
+        false
+    }
+
+    /// Sets an element's anchors from the design view, keeping it in
+    /// place.
+    fn set_ui_design_anchors(
+        &mut self,
+        _canvas: ObjectId,
+        _screen: (u32, u32),
+        _showing: Option<ObjectId>,
+        _object: ObjectId,
+        _anchors: ([f32; 2], [f32; 2]),
+    ) -> bool {
+        false
+    }
+
+    /// Every button on a canvas and where it leads.
+    fn ui_flow(&self, _canvas: ObjectId) -> Vec<UiFlowLink> {
+        Vec::new()
+    }
+
+    /// Sets where a button leads. Returns whether it changed.
+    fn set_ui_flow(&mut self, _button: ObjectId, _target: UiFlowTarget) -> bool {
+        false
+    }
+
+    /// Makes a screen its canvas's start screen.
+    fn set_ui_start_screen(&mut self, _screen: ObjectId) -> bool {
+        false
     }
 
     /// The app's own controls in the Scene view's strip, after Focus and
@@ -339,7 +473,7 @@ pub trait EditorApp: App {
         None
     }
 
-    /// An asset was dropped into the Game view at world pixel `at`: make
+    /// An asset was dropped into the Scene view at world pixel `at`: make
     /// an object for it in the scene, if this kind of asset makes one.
     /// `sprite` names the sprite when one sprite of a sheet was dragged.
     fn create_from_asset(
@@ -402,6 +536,8 @@ pub struct EditorRequests {
     pub save_scene: bool,
     /// Close the editor at the end of this frame.
     pub quit: bool,
+    /// End the run, as Stop does: the game quit (a UI button's Quit).
+    pub stop_play: bool,
 }
 
 /// How the editor starts.

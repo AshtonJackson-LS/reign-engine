@@ -11,7 +11,7 @@ use reign::behaviour::{
     Behaviour, BehaviourState, Behaviours, Flow, Game, Schedule, Stage, System,
 };
 use reign::core::{Button, Fx, FxVec2, FxVec3, InputBuffer, InputFrame, Rng};
-use reign::scene::{Component, ComponentRegistry, ObjectId, Scene};
+use reign::scene::{Component, ComponentRegistry, ObjectId, Rgba8, Scene};
 
 use crate::components::{Animator, AudioSource, ParticleSystem, Text, TrailRenderer};
 use crate::{components, physics, script3d};
@@ -164,6 +164,17 @@ pub enum Event {
         music: u8,
         effects: u8,
     },
+    /// A UI button with the Quit action was clicked: the game closes, the
+    /// editor stops playing.
+    Quit,
+    /// The tick ended by entering the scene at `path`, from
+    /// `ctx.load_scene` or a button's LoadScene action. `ui` is what the
+    /// left scene's UI did on its last tick (element name, message,
+    /// value), which entering the new scene clears.
+    SceneEntered {
+        path: String,
+        ui: Vec<(String, String, i64)>,
+    },
 }
 
 /// Where `at` is across the view, as a [`Event::Sound`] pan: -100 at the
@@ -206,6 +217,28 @@ pub struct World {
     /// Whether a script asked for the cursor hidden and held, for mouse
     /// look. Hosts apply it; it's here so a replay asks the same.
     cursor_locked: bool,
+    /// Ticks the simulation stays frozen, from `ctx.hitstop`: the
+    /// schedule doesn't run, only the tick count moves on.
+    hitstop: u16,
+    /// `ctx.set_paused`: only the UI, messages, `late_update` and commands
+    /// run, so a pause menu works while nothing else moves.
+    paused: bool,
+    /// Input that arrived while frozen, merged (buttons held or tapped,
+    /// mouse motion added up) and handed over on the first tick after.
+    held_input: Option<InputFrame>,
+    /// What the UI's pointer and navigation are doing, and each canvas's
+    /// screen stack.
+    ui: crate::ui::EventSystem,
+}
+
+/// Adds `next` to `held`: buttons held in either, mouse motion summed.
+fn merge_input(held: InputFrame, next: InputFrame) -> InputFrame {
+    let mut merged = InputFrame::from_bits(held.bits() | next.bits());
+    let ((ax, ay), (bx, by)) = (held.look(), next.look());
+    merged.set_look(ax + bx, ay + by);
+    // The UI pointer is where it is now.
+    merged.set_pointer(next.pointer());
+    merged
 }
 
 /// The prefabs `ctx.spawn` stamps, parsed once and shared by every copy of
@@ -245,6 +278,10 @@ impl World {
             entered: 0,
             kept: Vec::new(),
             cursor_locked: false,
+            hitstop: 0,
+            paused: false,
+            held_input: None,
+            ui: crate::ui::EventSystem::default(),
         }
     }
 
@@ -293,6 +330,10 @@ impl World {
         self.kept = kept;
         self.behaviours = self.behaviours.carried(&pairs);
         self.contacts.clear();
+        // A freeze (or a pause) belongs to the scene it happened in.
+        self.hitstop = 0;
+        self.paused = false;
+        self.ui = crate::ui::EventSystem::default();
         self.entered = self.entered.wrapping_add(1);
     }
 
@@ -341,8 +382,24 @@ impl World {
     }
 
     /// Whether a script locked the cursor with `ctx.lock_cursor`.
+    /// What the UI's pointer and navigation are doing.
+    pub fn ui(&self) -> &crate::ui::EventSystem {
+        &self.ui
+    }
+
+    /// Whether a script locked the cursor with `ctx.lock_cursor`.
     pub fn cursor_locked(&self) -> bool {
         self.cursor_locked
+    }
+
+    /// Whether a script paused the game (see `ctx.set_paused`).
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Ticks of hitstop left (see `ctx.hitstop`).
+    pub fn hitstop(&self) -> u16 {
+        self.hitstop
     }
 
     /// One fixed tick: input, then the schedule. Returns the sounds it
@@ -366,8 +423,26 @@ impl World {
         schedule: &Schedule<World>,
         assets: Option<&AssetDb>,
     ) -> Vec<Event> {
+        // Hitstop: hold everything still, but keep the input for after.
+        if self.hitstop > 0 {
+            self.hitstop -= 1;
+            self.held_input = Some(match self.held_input {
+                Some(held) => merge_input(held, input),
+                None => input,
+            });
+            self.tick += 1;
+            return Vec::new();
+        }
+        let input = match self.held_input.take() {
+            Some(held) => merge_input(held, input),
+            None => input,
+        };
         self.input.push(input);
-        let events = schedule.run(behaviours, self, assets);
+        let events = if self.paused {
+            paused_schedule().run(behaviours, self, assets)
+        } else {
+            schedule.run(behaviours, self, assets)
+        };
         crate::components::update_cameras(&mut self.scene);
         self.tick += 1;
         events
@@ -411,6 +486,7 @@ pub type Ctx<'a> = reign::behaviour::Ctx<'a, World>;
 pub fn schedule() -> Schedule<World> {
     Schedule::new()
         .then(Stage::Start)
+        .then(Stage::Systems("ui"))
         .then(Stage::FixedUpdate)
         .then(Stage::Systems("physics"))
         .then(Stage::Messages)
@@ -419,6 +495,7 @@ pub fn schedule() -> Schedule<World> {
         .then(Stage::Systems("trails"))
         .then(Stage::Messages)
         .then(Stage::Commands)
+        .system(System::new("ui", "ui", 0, ui_system))
         .system(System::new("navigation", "physics", -2, navigation_system))
         .system(System::new("ocean", "physics", -1, ocean_system))
         .system(System::new("physics", "physics", 0, physics_system))
@@ -428,6 +505,66 @@ pub fn schedule() -> Schedule<World> {
         .system(System::new("day night", "animation", 2, crate::daynight::system))
         .system(System::new("trails", "trails", 0, trail_system))
         .system(System::new("decals", "trails", 1, crate::decal::system))
+}
+
+/// The tick while paused (`ctx.set_paused(true)`): new objects start, the
+/// UI runs and its messages arrive, and `late_update` runs (a pause menu
+/// reads its keys there), but nothing updates, moves or animates.
+pub fn paused_schedule() -> Schedule<World> {
+    Schedule::new()
+        .then(Stage::Start)
+        .then(Stage::Systems("ui"))
+        .then(Stage::Messages)
+        .then(Stage::LateUpdate)
+        .then(Stage::Messages)
+        .then(Stage::Commands)
+        .system(System::new("ui", "ui", 0, ui_system))
+}
+
+/// The UI's tick, before the Behaviours' `fixed_update`: hover, press and
+/// click from the input frame's pointer, navigation from the Up, Down, Left
+/// and Right actions and each canvas's submit action, the messages
+/// (`"Click"`, `"Toggled"`, `"ValueChanged"`) that sends, delivered this
+/// tick, and the buttons' actions: screens, scenes, quitting. Nothing in a
+/// scene without a canvas.
+fn ui_system(ctx: &mut Ctx) -> Flow {
+    if ctx.game.scene.iter::<crate::ui::Canvas>().next().is_none() {
+        if ctx.game.ui != crate::ui::EventSystem::default() {
+            ctx.game.ui = crate::ui::EventSystem::default();
+        }
+        return Flow::Continue;
+    }
+    let input = ctx.game.input.clone();
+    let just = |name: &str| {
+        crate::input::current().index(name).is_some_and(|i| input.just_pressed(Button::ALL[i]))
+    };
+    let nav = crate::ui::system::Nav {
+        up: just("Up"),
+        down: just("Down"),
+        left: just("Left"),
+        right: just("Right"),
+    };
+    let pointer = input.frame().pointer();
+    let world = &mut *ctx.game;
+    let messages =
+        world.ui.tick(&mut world.scene, pointer, nav, &just, &crate::ui::layout::font_cells);
+    for (to, message) in messages {
+        ctx.send(to, message);
+    }
+    for request in std::mem::take(&mut ctx.game.ui.requests) {
+        match request {
+            crate::ui::system::FlowRequest::LoadScene(scene) => {
+                match ctx.assets().and_then(|db| db.path(scene.guid)) {
+                    Some(path) => ctx.game.next_scene = Some(path),
+                    None => warn_once(
+                        "a button's LoadScene has a scene that isn't in the project".into(),
+                    ),
+                }
+            }
+            crate::ui::system::FlowRequest::Quit => ctx.emit(Event::Quit),
+        }
+    }
+    Flow::Continue
 }
 
 /// Moves every [`crate::NavAgent3D`] along its path, before physics, and
@@ -476,7 +613,7 @@ pub fn tick(
     assets: Option<&AssetDb>,
 ) -> Vec<Event> {
     world.use_registry(registry);
-    let events = world.step_with(input, behaviours, schedule, assets);
+    let mut events = world.step_with(input, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
         let loaded = match assets {
             Some(db) => crate::player::load_scene(db, registry, &path),
@@ -485,7 +622,13 @@ pub fn tick(
         match loaded {
             Ok(scene) => {
                 log::info!("entering {path}");
+                let ui = (world.ui.events.iter())
+                    .map(|(from, m, v)| {
+                        (world.scene.name(*from).unwrap_or("?").to_owned(), m.clone(), *v)
+                    })
+                    .collect();
                 world.enter(scene);
+                events.push(Event::SceneEntered { path, ui });
             }
             Err(e) => log::error!("load_scene({path:?}): {e}"),
         }
@@ -708,6 +851,20 @@ pub trait CtxExt {
     /// Hides the cursor and holds it in place while `true` (mouse look);
     /// the editor lets it go when Play stops.
     fn lock_cursor(&mut self, locked: bool);
+    /// Freezes the whole game for `ticks` ticks (120 a second) once this
+    /// tick ends: a hit's weight, as fighting games and shooters do on
+    /// kills. Nothing moves, animates or runs scripts; what's drawn holds
+    /// still and sounds play on. Input isn't lost: a press or mouse motion
+    /// during the freeze arrives on the first tick after. Asking during a
+    /// freeze already set keeps the longer of the two.
+    fn hitstop(&mut self, ticks: u16);
+    /// Pauses the game (`true`) or carries on. While paused only new
+    /// objects' `start`, the UI, messages, `late_update` and queued
+    /// commands run: put a pause menu's key check in `late_update`. Loading
+    /// a scene unpauses.
+    fn set_paused(&mut self, paused: bool);
+    /// Whether the game is paused.
+    fn paused(&self) -> bool;
     /// Switches an object's [`Animator`] to the clip it lists under `name`,
     /// from the start. Asking for the clip that's already playing leaves it
     /// running, so it's safe to call every tick. False if the object has no
@@ -716,7 +873,8 @@ pub trait CtxExt {
     /// Whether an object's animation has played to its end. Always false
     /// for a looping clip.
     fn animation_finished(&self, id: ObjectId) -> bool;
-    /// Changes what an object's [`Text`] says.
+    /// Changes what an object's [`Text`] or
+    /// [`UiText`](crate::ui::UiText) says.
     fn set_text(&mut self, id: ObjectId, text: impl Into<String>);
     /// Plays a sound once, by its path in `assets/`:
     /// `ctx.play_sound("sounds/jump.wav")`.
@@ -784,6 +942,50 @@ pub trait CtxExt {
     /// now; its Behaviours `start` before their first update. `None` (and a
     /// warning) if there's no prefab at that path.
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId>;
+    /// Turns an object (and everything under it) on or off, like its
+    /// `active` box: a menu panel, a pickup.
+    fn set_active(&mut self, id: ObjectId, active: bool);
+
+    /// Whether a [`UiButton`](crate::ui::UiButton) was clicked this tick
+    /// (by the pointer or by navigation's submit). Its message arrives in
+    /// `on_message` too, on the button and on its canvas.
+    fn clicked(&self, id: ObjectId) -> bool;
+    /// Changes a UI element's [`UiImage`](crate::ui::UiImage) colour, or
+    /// its [`UiText`](crate::ui::UiText)'s if it has no image.
+    fn set_ui_color(&mut self, id: ObjectId, color: Rgba8);
+    /// Shows another sprite of the same sheet in a UI element's
+    /// [`UiImage`](crate::ui::UiImage), by name.
+    fn set_ui_sprite(&mut self, id: ObjectId, sprite: &str);
+    /// A [`UiSlider`](crate::ui::UiSlider)'s value (0 without one).
+    fn slider_value(&self, id: ObjectId) -> i32;
+    /// Sets a [`UiSlider`](crate::ui::UiSlider)'s value (clamped and
+    /// snapped to its step), without sending its message.
+    fn set_slider_value(&mut self, id: ObjectId, value: i32);
+    /// Whether a [`UiToggle`](crate::ui::UiToggle) is on.
+    fn toggle_on(&self, id: ObjectId) -> bool;
+    /// Turns a [`UiToggle`](crate::ui::UiToggle) on or off, without
+    /// sending its message.
+    fn set_toggle(&mut self, id: ObjectId, on: bool);
+    /// Lets the pointer and navigation use a button, toggle or slider, or
+    /// greys it out (its `disabled` tint).
+    fn set_interactable(&mut self, id: ObjectId, interactable: bool);
+    /// Moves navigation's selection to a button, toggle or slider (`None`
+    /// clears it): the first button of a menu that just opened.
+    fn select_ui(&mut self, id: Option<ObjectId>);
+    /// The button, toggle or slider navigation has selected.
+    fn selected_ui(&self) -> Option<ObjectId>;
+    /// Whether the pointer is over UI that catches it this tick: skip
+    /// game clicks when it is. (Mouse-bound actions are already left
+    /// unpressed while the pointer is over UI.)
+    fn pointer_over_ui(&self) -> bool;
+    /// Shows a [`UiScreen`](crate::ui::UiScreen) on its canvas, as a
+    /// button with the OpenScreen action does; Back returns from it.
+    fn show_screen(&mut self, screen: ObjectId);
+    /// Goes back a screen on `canvas` (the one shown before); false when
+    /// it's on its first.
+    fn screen_back(&mut self, canvas: ObjectId) -> bool;
+    /// The screen showing on `canvas`, if it has screens.
+    fn current_screen(&self, canvas: ObjectId) -> Option<ObjectId>;
 
     /// Where a 3D object is: its [`Transform3D`](crate::Transform3D)'s
     /// position, relative to its nearest ancestor with one (for an object
@@ -1033,6 +1235,18 @@ impl CtxExt for Ctx<'_> {
         FxVec2::from_px(x, y)
     }
 
+    fn hitstop(&mut self, ticks: u16) {
+        self.game.hitstop = self.game.hitstop.max(ticks);
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.game.paused = paused;
+    }
+
+    fn paused(&self) -> bool {
+        self.game.paused
+    }
+
     fn lock_cursor(&mut self, locked: bool) {
         self.game.cursor_locked = locked;
     }
@@ -1064,6 +1278,11 @@ impl CtxExt for Ctx<'_> {
         let text = text.into();
         if self.game.scene.get::<Text>(id).is_some_and(|t| t.text != text)
             && let Some(t) = self.game.scene.get_mut::<Text>(id)
+        {
+            t.text.clone_from(&text);
+        }
+        if self.game.scene.get::<crate::ui::UiText>(id).is_some_and(|t| t.text != text)
+            && let Some(t) = self.game.scene.get_mut::<crate::ui::UiText>(id)
         {
             t.text = text;
         }
@@ -1243,6 +1462,108 @@ impl CtxExt for Ctx<'_> {
             }
         }
     }
+
+    fn set_active(&mut self, id: ObjectId, active: bool) {
+        if self.game.scene.object(id).is_some_and(|o| o.active != active)
+            && let Some(o) = self.game.scene.object_mut(id)
+        {
+            o.active = active;
+        }
+    }
+
+    fn clicked(&self, id: ObjectId) -> bool {
+        self.game.ui.clicked.contains(&id)
+    }
+
+    fn set_ui_color(&mut self, id: ObjectId, color: Rgba8) {
+        let scene = &mut self.game.scene;
+        if scene.has::<crate::ui::UiImage>(id) {
+            if scene.get::<crate::ui::UiImage>(id).is_some_and(|i| i.color != color)
+                && let Some(i) = scene.get_mut::<crate::ui::UiImage>(id)
+            {
+                i.color = color;
+            }
+        } else if scene.get::<crate::ui::UiText>(id).is_some_and(|t| t.color != color)
+            && let Some(t) = scene.get_mut::<crate::ui::UiText>(id)
+        {
+            t.color = color;
+        }
+    }
+
+    fn set_ui_sprite(&mut self, id: ObjectId, sprite: &str) {
+        if self.game.scene.get::<crate::ui::UiImage>(id).is_some_and(|i| i.sprite != sprite)
+            && let Some(i) = self.game.scene.get_mut::<crate::ui::UiImage>(id)
+        {
+            sprite.clone_into(&mut i.sprite);
+        }
+    }
+
+    fn slider_value(&self, id: ObjectId) -> i32 {
+        self.game.scene.get::<crate::ui::UiSlider>(id).map_or(0, |s| s.value)
+    }
+
+    fn set_slider_value(&mut self, id: ObjectId, value: i32) {
+        if let Some(s) = self.game.scene.get::<crate::ui::UiSlider>(id)
+            && s.snapped(value) != s.value
+        {
+            let value = s.snapped(value);
+            if let Some(s) = self.game.scene.get_mut::<crate::ui::UiSlider>(id) {
+                s.value = value;
+            }
+        }
+    }
+
+    fn toggle_on(&self, id: ObjectId) -> bool {
+        self.game.scene.get::<crate::ui::UiToggle>(id).is_some_and(|t| t.on)
+    }
+
+    fn set_toggle(&mut self, id: ObjectId, on: bool) {
+        if self.game.scene.get::<crate::ui::UiToggle>(id).is_some_and(|t| t.on != on)
+            && let Some(t) = self.game.scene.get_mut::<crate::ui::UiToggle>(id)
+        {
+            t.on = on;
+        }
+    }
+
+    fn set_interactable(&mut self, id: ObjectId, interactable: bool) {
+        let scene = &mut self.game.scene;
+        if let Some(b) = scene.get_mut::<crate::ui::UiButton>(id) {
+            b.interactable = interactable;
+        }
+        if let Some(t) = scene.get_mut::<crate::ui::UiToggle>(id) {
+            t.interactable = interactable;
+        }
+        if let Some(s) = scene.get_mut::<crate::ui::UiSlider>(id) {
+            s.interactable = interactable;
+        }
+    }
+
+    fn select_ui(&mut self, id: Option<ObjectId>) {
+        self.game.ui.selected = id.filter(|&i| crate::ui::is_selectable(&self.game.scene, i));
+    }
+
+    fn selected_ui(&self) -> Option<ObjectId> {
+        self.game.ui.selected
+    }
+
+    fn pointer_over_ui(&self) -> bool {
+        self.game.ui.over_ui
+    }
+
+    fn show_screen(&mut self, screen: ObjectId) {
+        let world = &mut *self.game;
+        world.ui.open(&mut world.scene, screen);
+    }
+
+    fn screen_back(&mut self, canvas: ObjectId) -> bool {
+        let world = &mut *self.game;
+        world.ui.back(&mut world.scene, canvas)
+    }
+
+    fn current_screen(&self, canvas: ObjectId) -> Option<ObjectId> {
+        self.game.ui.current_screen(canvas)
+    }
+
     fn position3d(&self, id: ObjectId) -> FxVec3 {
         script3d::position(&self.game.scene, id)
     }
@@ -1465,13 +1786,18 @@ impl CtxExt for Ctx<'_> {
     }
 }
 
-/// Keys and mouse buttons held, turned into each tick's buttons, and the
-/// mouse motion since the last tick.
+/// Keys and mouse buttons held, turned into each tick's buttons, the
+/// mouse motion since the last tick, and the UI pointer.
 #[derive(Default)]
 pub struct Keyboard {
     held: Vec<KeyCode>,
     mouse: Vec<MouseButton>,
     look: (f64, f64),
+    /// The cursor in screen pixels (see [`Keyboard::cursor`]).
+    cursor: Option<(f32, f32)>,
+    /// The size of the screen the cursor is on.
+    screen: (u32, u32),
+    pointer: crate::ui::host::PointerHost,
 }
 
 impl Keyboard {
@@ -1499,6 +1825,38 @@ impl Keyboard {
         self.held.clear();
         self.mouse.clear();
         self.look = (0.0, 0.0);
+    }
+
+    /// Where the cursor is, in the pixels of the screen the game draws
+    /// into (`screen` big), or `None` when it's off it: what the UI pointer
+    /// hit-tests. Hosts call this on each cursor move.
+    pub fn cursor(&mut self, at: Option<(f32, f32)>, screen: (u32, u32)) {
+        self.cursor = at;
+        self.screen = screen;
+    }
+
+    /// [`Keyboard::frame`] with the UI pointer for `scene`: which element
+    /// the cursor is over and whether the left button is held. While the
+    /// pointer is on UI, the mouse buttons don't press the game's actions.
+    pub fn frame_with_ui(&mut self, pads: Option<&reign::app::Pads>, scene: &Scene) -> InputFrame {
+        let down = self.mouse.contains(&MouseButton::Left);
+        let pointer = self.pointer.pointer(
+            scene,
+            self.screen,
+            self.cursor,
+            down,
+            &crate::ui::layout::font_cells,
+        );
+        if pointer.index().is_none() {
+            let mut frame = self.frame(pads);
+            frame.set_pointer(pointer);
+            return frame;
+        }
+        let mouse = std::mem::take(&mut self.mouse);
+        let mut frame = self.frame(pads);
+        self.mouse = mouse;
+        frame.set_pointer(pointer);
+        frame
     }
 
     /// Raw mouse motion from the window; the next tick carries it.

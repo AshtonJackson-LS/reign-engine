@@ -38,6 +38,7 @@ mod exe_icon;
 mod export;
 pub mod fog3d;
 mod foliage;
+pub mod foliage2d;
 mod font;
 mod gizmos;
 pub mod headless;
@@ -60,8 +61,10 @@ mod script3d;
 mod settings;
 mod starter;
 pub mod terrain;
+mod texture_cache;
 mod tilemap_assets;
 mod trail;
+pub mod ui;
 mod view;
 pub mod wind;
 
@@ -83,6 +86,7 @@ pub use daynight::DayNightCycle;
 pub use decal::Decal3D;
 pub use fog3d::{FogVolume3D, VolumetricQuality};
 pub use foliage::Foliage;
+pub use foliage2d::Foliage2D;
 pub use navmesh::{NavAgent3D, NavMeshSurface, NavStatus};
 pub use ocean::{Buoyancy3D, Ocean3D};
 pub use ocean_spray::OceanSpray;
@@ -96,10 +100,11 @@ pub use player::{GAME_FILE, GameInfo, PACK_FILE};
 pub use runtime::{Ctx, CtxExt, Event, Message, Scripts, TICKS_PER_SECOND, World};
 pub use scene3d::{
     Animator3D, Blended, Camera3D, DirectionalLight, Environment3D, Fade, FogKind, Light3D,
-    LightKind, LodGroup, LodLevel, MeshRenderer, ReflectionProbe3D, Shape, Transform3D,
+    LightKind, LodGroup, LodLevel, MeshRenderer, PostProcess, ReflectionProbe3D, Shape,
+    Transform3D,
 };
 pub use terrain::Terrain3D;
-pub use wind::{FoliageBender, WindMode, WindZone};
+pub use wind::{FoliageBender, SwayMask, SwayPreset, WindMode, WindSway, WindZone};
 
 use editor::{Project, ReignEngine};
 
@@ -123,6 +128,11 @@ pub mod prelude {
         BoxCollider3D, CapsuleAxis, CapsuleCollider3D, Joint3D, JointKind, MoveResult3D,
         RaycastHit3D, Rigidbody3D, SphereCollider3D,
     };
+    pub use crate::ui::{
+        ButtonAction, Canvas, ContentSizeFitter, FitMode, GridLayout, HorizontalLayout, Padding,
+        RectTransform, RenderMode, ScaleMode, Tints, UiAlign, UiButton, UiImage, UiScreen,
+        UiSlider, UiState, UiText, UiToggle, VerticalLayout,
+    };
     pub use crate::{
         AmbientLight, Animator, AudioSource, Camera, Ctx, CtxExt, Image, Light2D, Message,
         NamedClip, ParticleSystem, SpriteRenderer, TICKS_PER_SECOND, Text, TextAlign, TextEffect,
@@ -130,13 +140,15 @@ pub mod prelude {
     };
     pub use crate::{
         Animator3D, Camera3D, DirectionalLight, Environment3D, FogKind, FogVolume3D, Foliage,
-        Light3D, LightKind, LodGroup, LodLevel, MeshRenderer, ParticleSystem3D, ReflectionProbe3D,
-        Shape, Terrain3D, Transform3D, VolumetricQuality,
+        Light3D, LightKind, LodGroup, LodLevel, MeshRenderer, ParticleSystem3D, PostProcess,
+        ReflectionProbe3D, Shape, Terrain3D, Transform3D, VolumetricQuality,
     };
     pub use crate::{AudioListener3D, AudioSource3D, Rolloff};
     pub use crate::{Buoyancy3D, Ocean3D, OceanSpray};
     pub use crate::{CharacterController3D, PlayerController3D, PlayerMode};
-    pub use crate::{Clouds, DayNightCycle, FoliageBender, WindMode, WindZone};
+    pub use crate::{
+        Clouds, DayNightCycle, Foliage2D, FoliageBender, SwayPreset, WindMode, WindSway, WindZone,
+    };
     pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
 }
 
@@ -145,8 +157,8 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
        reign-engine [PROJECT_DIR] --check
        reign-engine [PROJECT_DIR] --describe
        reign-engine [PROJECT_DIR] --check-code
-       reign-engine [PROJECT_DIR] --simulate TICKS [--scene ASSET_PATH] [--input SPEC] [--every TICKS] [--watch NAMES]
-                                  [--screenshot FILE] [--size WIDTHxHEIGHT] [--bench FRAMES]
+       reign-engine [PROJECT_DIR] --simulate TICKS [--scene ASSET_PATH] [--input SPEC] [--click SPEC] [--every TICKS]
+                                  [--watch NAMES] [--screenshot FILE] [--size WIDTHxHEIGHT] [--bench FRAMES]
        reign-engine [PROJECT_DIR] --bench FRAMES [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --screenshot FILE [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --new-scene ASSET_PATH
@@ -156,12 +168,17 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
               line as JSON (exit 1 if it doesn't compile)
   --describe  print components, fields, input actions, scenes and assets as JSON
   --simulate  play a scene for TICKS ticks (120 a second) with no window; print the objects as JSON
-  --input     held actions: Name, Name@TICK or Name@FROM-TO, comma separated (Right,Jump@30-45)
+  --input     held actions: Name, Name@TICK or Name@FROM-TO, comma separated (Right,Jump@30-45);
+              Up/Down/Left/Right move the UI's selection, a canvas's submit action (Jump) presses it
+  --click     pointer clicks on the UI: TARGET@TICK or TARGET@FROM-TO, comma separated; TARGET is
+              an element's name (Play), a name and how far across it (Volume:80%) or a screen
+              point in pixels (320:180), on a screen --size big (Play@60,Volume:80%@90-100)
   --every     also print the objects every that many ticks
   --watch     only these objects, by name, comma separated
   --screenshot draw the last tick (or, without --simulate, the scene as it starts) into a PNG,
               as the game's window shows it
-  --size      the screenshot's size in pixels (default: the game window's, from Project Settings)
+  --size      the screenshot's (and --click's screen's) size in pixels (default: the game window's,
+              from Project Settings)
   --bench     draw the last tick FRAMES times on the GPU; print frame times and draw-call counts
   --spawn     add an object called NAME to the scene
   --set       set a field: Object.Component.field=value, or Object.position / name / tag / active /
@@ -187,6 +204,7 @@ pub fn run(scripts: Scripts) {
     let mut export_to = None;
     let mut headless = None;
     let (mut sim_input, mut sim_every, mut sim_watch) = (None, None, Vec::new());
+    let mut sim_click = None;
     let (mut screenshot, mut shot_size) = (None, None);
     let mut bench: Option<u32> = None;
     let (mut edits, mut dry_run) = (Vec::new(), false);
@@ -241,6 +259,13 @@ pub fn run(scripts: Scripts) {
                     std::process::exit(2);
                 };
                 sim_input = Some(spec);
+            }
+            "--click" => {
+                let Some(spec) = args.next() else {
+                    eprintln!("--click needs clicks, such as Play@60 or 320:180@60\n{USAGE}");
+                    std::process::exit(2);
+                };
+                sim_click = Some(spec);
             }
             "--every" => {
                 let Some(ticks) = args.next().and_then(|s| s.parse::<u64>().ok()) else {
@@ -380,6 +405,8 @@ pub fn run(scripts: Scripts) {
                 // An asset path (scenes/x.scene.ron), or a file under assets/.
                 scene: scene.map(|s| asset_path(&project, &s)),
                 input: sim_input,
+                click: sim_click,
+                size: shot_size,
                 every: sim_every,
                 watch: sim_watch,
                 screenshot: screenshot.map(|path| headless::Screenshot { path, size: shot_size }),
@@ -450,6 +477,8 @@ pub fn play(scripts: Scripts) {
 mod export_tests;
 #[cfg(test)]
 mod feature_tests;
+#[cfg(test)]
+mod hitstop_tests;
 #[cfg(test)]
 mod lighting_tests;
 #[cfg(test)]

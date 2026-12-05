@@ -198,6 +198,22 @@ impl Ctx<'_> {
         }
     }
 
+    /// A window position (as in cursor events) in the pixels of what the
+    /// renderer presents into ([`Renderer::screen_size`]): the window
+    /// itself, or the host's texture for the view. `None` off it.
+    pub fn screen_point(&self, x: f64, y: f64) -> Option<(f32, f32)> {
+        let (sw, sh) = self.renderer.screen_size();
+        let (px, py) = match self.view_rect {
+            Some([vx, vy, vw, vh]) => (
+                (x as f32 - vx) / vw.max(1.0) * sw as f32,
+                (y as f32 - vy) / vh.max(1.0) * sh as f32,
+            ),
+            None => (x as f32, y as f32),
+        };
+        let inside = (0.0..sw as f32).contains(&px) && (0.0..sh as f32).contains(&py);
+        inside.then_some((px, py))
+    }
+
     /// A window position (as in cursor events) in view pixels, if it's over
     /// the view.
     pub fn view_point(&self, x: f64, y: f64) -> Option<(f32, f32)> {

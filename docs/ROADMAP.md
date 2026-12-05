@@ -75,6 +75,18 @@ text or command-line way in, and a way to see the result.
   colliders, lights, particle emitters' shapes, an optional grid) and `Behaviour::gizmos` for a
   component's own, like Unity's `OnDrawGizmos`. Editor only; no runtime
   debug-draw yet.
+- [x] **Canvas UI** (uGUI-style): `Canvas` (screen overlay or world, scale
+  with screen or constant), `RectTransform` anchors/pivot/offsets,
+  `UiImage` with 9-slice, `UiText`, `UiButton`, `UiToggle`, `UiSlider`,
+  horizontal/vertical/grid layout groups and a content-size fitter; mouse
+  input as a deterministic pointer in the input frame, keyboard/pad
+  navigation, UI blocking game clicks; the Scene view's rect tool and anchor
+  presets; `ctx` calls; `--click` in `--simulate`. Screens (`UiScreen`)
+  with a Back stack, button actions (open a screen, Back, load a scene,
+  quit) and the **Canvas tab**: a design view at the canvas's resolution
+  and a flow view of screens and the buttons that link them. Still to do: an input
+  field, scroll views and masks, slider directions other than left to right,
+  dropdowns, and Unity-style `onClick` lists in the Inspector.
 - [x] Dragging an `.anim.ron` into the view makes an animated sprite in one
   step (a `SpriteRenderer` on its sheet and an `Animator` playing it).
 - [x] Sound volume settings (`ctx.set_volumes`) and stereo pan by position
@@ -350,6 +362,20 @@ in the renderer first, then into scenes and the editor.
   same.
 - [x] `Camera` zoom (percent; screen text keeps its size).
 - [x] A camera's own `background` overrides the project's colour.
+- [x] Editor tabs close, reopen from the Window menu (with Reset Layout)
+  and are remembered per project in `.reign/editor-layout.ron`; the
+  default layout is just Game, Hierarchy, Inspector, Project and Console.
+- [x] Separate **Scene** and **Game** tabs, as in Unity: Scene always
+  through the editor camera (live while playing, with gizmos, selection
+  and moves), Game always through the game camera (the starting frame
+  while stopped), with aspect/window choices, Scale, Maximize on Play,
+  stats and a play/pause outline. Play focuses Game, Stop puts back the
+  front tab, and each view is drawn only while shown.
+- [x] Prefab Mode draws the prefab with the real renderer in the Scene tab
+  (gizmos, selection, moves, 3D handles, Focus, 2D/3D) through its own
+  editor camera, framed on the prefab, with the scene's camera put back on
+  leaving; a bar over it has `< Scene`, Save and Auto Save. It replaces
+  the flat outline canvas.
 - [ ] Only player 0 has input (`World::input`); local multiplayer needs more.
 - [x] `ctx.touching` allocates a `Vec` on every call: `ctx.is_touching` and
   `ctx.touches_anything` don't.

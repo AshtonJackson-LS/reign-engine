@@ -2,7 +2,8 @@
 //! children. Select, toggle active, drag onto another object to reparent
 //! (or onto empty space for the top level), and right-click to create,
 //! duplicate or delete. Typing in the search box shows only the objects
-//! whose names match, as a flat list.
+//! whose names match, as a flat list. Double-click frames an object in the
+//! Scene view, as in Unity; F2 or Ctrl/Cmd+I renames it.
 
 use egui::{Color32, RichText, Sense, Ui};
 use reign_scene::{ObjectId, Scene};
@@ -29,6 +30,11 @@ impl Rename {
 pub struct HierarchyState {
     pub rename: Option<Rename>,
     pub search: String,
+    /// A row was double-clicked: frame the selection in the Scene view.
+    pub frame: bool,
+    /// A row was double-clicked: open it in its own tab, if it has one
+    /// (a canvas's UI in the Canvas tab).
+    pub open: bool,
 }
 
 /// Objects whose names contain `query`, ignoring case, in tree order.
@@ -95,6 +101,8 @@ pub fn hierarchy(
         if let Some(dragged) = response.dnd_release_payload::<ObjectId>() {
             ops.reparent = Some((*dragged, None));
         }
+        state.frame |= ops.frame;
+        state.open |= ops.frame;
         if let Some(label) = apply(scene, selected, ops) {
             edit = Some(label);
         }
@@ -111,6 +119,8 @@ struct Ops {
     /// An object and its new name.
     rename: Option<(ObjectId, String)>,
     toggled: bool,
+    /// A row was double-clicked.
+    frame: bool,
 }
 
 /// The search field. Esc or the clear button empties it.
@@ -218,12 +228,13 @@ fn row(
             ops.reparent = Some((*dragged, Some(id)));
         }
         if response.double_clicked() {
-            *rename = Some(Rename { id, text: name.clone(), focus: true });
+            *selected = Some(id);
+            ops.frame = true;
         }
         response.context_menu(|ui| {
             ui.menu_button("Create", |ui| create::menu(ui, items, Some(id), create));
             ui.separator();
-            if ui.button("Rename  (Ctrl+I)").clicked() {
+            if ui.button("Rename  (F2)").clicked() {
                 *rename = Some(Rename { id, text: name.clone(), focus: true });
                 ui.close();
             }
@@ -314,7 +325,12 @@ mod tests {
         let input = egui::RawInput { events, ..Default::default() };
         let mut edit = None;
         let mut create = None;
-        let mut state = HierarchyState { rename: rename.take(), search: String::new() };
+        let mut state = HierarchyState {
+            rename: rename.take(),
+            search: String::new(),
+            frame: false,
+            open: false,
+        };
         let mut output = ctx.run_ui(input, |ui| {
             edit = hierarchy(ui, scene, selected, true, &[], &mut create, &mut state);
         });

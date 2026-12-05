@@ -362,6 +362,41 @@ impl AssetDb {
         Ok(value)
     }
 
+    /// Whether the asset is loaded and cached.
+    pub fn is_cached(&self, guid: Guid) -> bool {
+        self.read().cache.contains_key(&guid)
+    }
+
+    /// Loads `handles` (those not cached yet) on several threads at once,
+    /// so a scene's textures and models decode in parallel rather than
+    /// one by one as they're first drawn. Errors are left for the next
+    /// [`AssetDb::load`] to report.
+    pub fn preload<T: Asset>(&self, handles: impl IntoIterator<Item = Handle<T>>) {
+        let mut todo: Vec<Handle<T>> =
+            handles.into_iter().filter(|h| !h.is_none() && !self.is_cached(h.guid)).collect();
+        todo.sort_by_key(|h| h.guid);
+        todo.dedup_by_key(|h| h.guid);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(todo.len());
+        if threads <= 1 {
+            for h in todo {
+                let _ = self.load(h);
+            }
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&h) = todo.get(i) else { break };
+                        let _ = self.load(h);
+                    }
+                });
+            }
+        });
+    }
+
     /// Loads the asset at `path`.
     pub fn load_path<T: Asset>(&self, path: &str) -> Result<Arc<T>, AssetError> {
         let handle = self

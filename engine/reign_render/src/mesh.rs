@@ -754,8 +754,98 @@ impl Default for Environment {
 /// The shadow map's width and height in texels.
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 
+/// Which of a swaying model's corners move how much (see [`Sway`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SwayMask {
+    /// Worked out from the shape: the higher a corner is above the pivot,
+    /// the more it bends, and the farther it is from the trunk's axis, the
+    /// more it flutters.
+    #[default]
+    Auto,
+    /// A channel of the vertex colours (0 red, 1 green, 2 blue, 3 alpha)
+    /// painted by the artist, 0 still to 1 free, scales the flutter; the
+    /// bend still grows with height.
+    VertexColor(u8),
+    /// The whole model leans as one about its pivot, without flutter
+    /// (rocks with moss, signs, lanterns).
+    Rigid,
+}
+
+/// How a model sways in the wind about a pivot, like the wind on Unity's
+/// tree and Unreal's foliage materials: trunks bend more the higher they
+/// go, leaves flutter, and each plant keeps its own rhythm. Done in the
+/// vertex shader; only drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sway {
+    /// Where it bends from, in the world: the base of the trunk. Every part
+    /// of one plant (trunk, canopy, LOD) should share it.
+    pub pivot: Vec3,
+    /// How tall the plant is above `pivot`, in world units: bending is
+    /// measured in fractions of it.
+    pub height: f32,
+    /// How far the trunk bends: 1 is a tree in a breeze.
+    pub bend: f32,
+    /// How much leaves and branch tips flutter: 1 is a light shiver.
+    pub flutter: f32,
+    /// 0 to 1: stiffer plants rock more slowly and less far.
+    pub stiffness: f32,
+    /// 0 to 1, added to a phase from where the pivot is, so neighbours don't
+    /// move in step.
+    pub phase: f32,
+    pub mask: SwayMask,
+}
+
+impl Default for Sway {
+    fn default() -> Self {
+        Sway {
+            pivot: Vec3::ZERO,
+            height: 1.0,
+            bend: 1.0,
+            flutter: 1.0,
+            stiffness: 0.5,
+            phase: 0.0,
+            mask: SwayMask::Auto,
+        }
+    }
+}
+
+/// The most swaying instances ([`MeshFlags::sway`]) a frame; the rest are
+/// drawn still.
+pub const MAX_SWAYS: usize = 65536;
+
+/// One [`Sway`] as the `WIND` shader code's `sways` table holds it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuSway {
+    /// Pivot, height.
+    pivot: [f32; 4],
+    /// Bend, flutter, stiffness, and the mask's code plus the phase (in
+    /// its fraction).
+    motion: [f32; 4],
+}
+
+impl GpuSway {
+    fn new(s: &Sway) -> Self {
+        let mask = match s.mask {
+            SwayMask::Auto => 0.0,
+            SwayMask::VertexColor(c) => 1.0 + f32::from(c.min(3)),
+            SwayMask::Rigid => 5.0,
+        };
+        let p = s.pivot;
+        GpuSway {
+            pivot: [p.x, p.y, p.z, s.height.max(1e-3)],
+            motion: [
+                s.bend.max(0.0),
+                s.flutter.max(0.0),
+                s.stiffness.clamp(0.0, 1.0),
+                mask + s.phase.rem_euclid(1.0).min(0.999),
+            ],
+        }
+    }
+}
+
 /// How one draw takes part in shadows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshFlags {
     /// It throws a shadow from the sun (opaque materials only).
     pub cast_shadows: bool,
@@ -771,6 +861,10 @@ pub struct MeshFlags {
     /// hides for being too small on screen still throws its shadow (and
     /// keeps cached shadow maps valid as the camera moves).
     pub shadow_only: bool,
+    /// Sways in the wind about a pivot (trees, bushes, plants from model
+    /// packs); takes the place of `wind`. Its shadow sways in the nearest
+    /// cascade only, so the farther ones stay cached.
+    pub sway: Option<Sway>,
 }
 
 impl Default for MeshFlags {
@@ -781,6 +875,7 @@ impl Default for MeshFlags {
             wind: 0,
             bends: false,
             shadow_only: false,
+            sway: None,
         }
     }
 }
@@ -913,6 +1008,22 @@ struct GpuWindZone {
     way: [f32; 4],
     /// Main, turbulence, pulse magnitude, pulse frequency.
     force: [f32; 4],
+}
+
+/// What a shadow map's casters are drawn through: its view, and whether
+/// plants sway in it (1) or stand still (0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowCasterView {
+    view_projection: [[f32; 4]; 4],
+    options: [f32; 4],
+}
+
+impl ShadowCasterView {
+    fn new(view_projection: Mat4, sways: bool) -> Self {
+        let sway = if sways { 1.0 } else { 0.0 };
+        ShadowCasterView { view_projection: view_projection.cols, options: [sway, 0.0, 0.0, 0.0] }
+    }
 }
 
 /// The `Wind` uniform of the `WIND` shader code.
@@ -1276,21 +1387,37 @@ struct GpuMesh {
     submeshes: Vec<std::ops::Range<u32>>,
     /// A sphere round every vertex, for culling: centre and radius.
     bounds: (Vec3, f32),
+    /// Half the size of the box round every vertex, about the same centre:
+    /// tighter than the sphere for long or flat meshes (trees, walls).
+    extent: Vec3,
 }
 
 /// A sphere round all of `vertices`: the middle of their box, out to the
 /// furthest.
 fn bounding_sphere(vertices: &[Vertex3D]) -> (Vec3, f32) {
-    let Some(first) = vertices.first() else { return (Vec3::ZERO, 0.0) };
+    let (centre, _) = bounding_box(vertices);
+    let radius = vertices.iter().map(|v| (v.position - centre).length()).fold(0.0, f32::max);
+    (centre, radius)
+}
+
+/// The box round all of `vertices`: its centre and half its size.
+fn bounding_box(vertices: &[Vertex3D]) -> (Vec3, Vec3) {
+    let Some(first) = vertices.first() else { return (Vec3::ZERO, Vec3::ZERO) };
     let (mut lo, mut hi) = (first.position, first.position);
     for v in vertices {
         let p = v.position;
         lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
         hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
     }
-    let centre = (lo + hi) * 0.5;
-    let radius = vertices.iter().map(|v| (v.position - centre).length()).fold(0.0, f32::max);
-    (centre, radius)
+    ((lo + hi) * 0.5, (hi - lo) * 0.5)
+}
+
+/// Half the size of the world box round a local box of half-size `extent`
+/// placed by `model` (each world axis gathers every local axis's reach).
+fn world_extent(model: &Mat4, extent: Vec3) -> Vec3 {
+    let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| model.transform_vector(a));
+    let abs = |v: Vec3| Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
+    abs(x) * extent.x + abs(y) * extent.y + abs(z) * extent.z
 }
 
 /// Whether a sphere is at least partly inside what `view_projection` sees:
@@ -1391,6 +1518,7 @@ struct FrameParts {
     clusters: wgpu::Buffer,
     cluster_indices: wgpu::Buffer,
     wind: wgpu::Buffer,
+    sways: wgpu::Buffer,
     /// Volumetric clouds' noise: one-texel stand-ins until clouds are
     /// first wanted.
     clouds: crate::clouds::CloudNoise,
@@ -1450,6 +1578,7 @@ fn make_frame_bind_group(
                 resource: parts.cluster_indices.as_entire_binding(),
             },
             wgpu::BindGroupEntry { binding: 13, resource: parts.wind.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 18, resource: parts.sways.as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 14,
                 resource: wgpu::BindingResource::TextureView(&parts.clouds.weather),
@@ -1638,7 +1767,9 @@ pub(crate) struct MeshDraw {
 /// Everything the renderer needs to draw meshes.
 pub(crate) struct MeshPass {
     /// Indexed by [`pipeline_index`].
-    pipelines: [wgpu::RenderPipeline; 8],
+    pipelines: [wgpu::RenderPipeline; PIPELINES],
+    /// Cut-outs' depth prepass, single and double-sided.
+    prepass_pipelines: [wgpu::RenderPipeline; 2],
     material_layout: wgpu::BindGroupLayout,
     samplers: [wgpu::Sampler; 2],
     /// White, for a material without a base map.
@@ -1651,6 +1782,9 @@ pub(crate) struct MeshPass {
     /// This frame's joint matrices, for skinned draws.
     joint_data: Vec<[[f32; 4]; 4]>,
     joints_buffer: wgpu::Buffer,
+    /// This frame's [`Sway`]s, which swaying instances index.
+    sways: Vec<GpuSway>,
+    sways_buffer: wgpu::Buffer,
     /// This frame's 3D lights, and each instance's own (up to
     /// [`LIGHTS_PER_OBJECT`] indices plus one, two to a `u32`).
     lights_buffer: wgpu::Buffer,
@@ -1667,6 +1801,9 @@ pub(crate) struct MeshPass {
     /// Each instance's bounding sphere in the world (centre, radius), for
     /// culling shadow casters.
     spheres: Vec<[f32; 4]>,
+    /// Each instance's world box, half its size, about its sphere's
+    /// centre; zero when unknown.
+    boxes: Vec<[f32; 4]>,
     /// Counted as the frame's passes record.
     pub(crate) stats: std::cell::Cell<DrawStats>,
     /// Culling on the GPU, when the device can draw from it.
@@ -1715,6 +1852,8 @@ pub(crate) struct MeshPass {
     capture_sky_pipeline: wgpu::RenderPipeline,
     depth: wgpu::TextureView,
     shadow_pipeline: wgpu::RenderPipeline,
+    /// Cut-outs' casters: their alpha test, so leaves' shadows have holes.
+    shadow_clip_pipeline: wgpu::RenderPipeline,
     /// One layer per cascade, to draw into.
     shadow_layers: Vec<wgpu::TextureView>,
     /// Each cascade's view, for its casters.
@@ -1905,7 +2044,21 @@ fn create_msaa(
     }
 }
 
+/// How many pipelines [`pipeline_index`] picks between: double-sided,
+/// transparent and additive by bit, then the two for opaque cut-outs.
+const PIPELINES: usize = 10;
+
+/// Whether a material is an opaque cut-out (leaves, grass, fences): drawn
+/// after the solid meshes, in a depth prepass that tests its alpha and then
+/// shaded where that left its depth.
+fn is_cutout(material: &MeshMaterial) -> bool {
+    material.alpha_clip > 0.0 && !material.transparent && !material.additive
+}
+
 fn pipeline_index(material: &MeshMaterial) -> usize {
+    if is_cutout(material) {
+        return 8 | usize::from(material.double_sided);
+    }
     usize::from(material.double_sided)
         | (usize::from(material.transparent || material.additive) << 1)
         | (usize::from(material.additive) << 2)
@@ -1987,6 +2140,8 @@ impl MeshPass {
                 storage_entry(12, wgpu::ShaderStages::FRAGMENT),
                 // Foliage sways by it; volumetric fog reads its benders.
                 uniform_entry(13, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                // The frame's sways, by instance.
+                joints_entry(18),
                 // Volumetric clouds' weather, shape and detail noise.
                 filterable_entry(14, wgpu::TextureViewDimension::D2),
                 filterable_entry(15, wgpu::TextureViewDimension::D3),
@@ -2092,6 +2247,12 @@ impl MeshPass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sways_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sways"),
+            size: (MAX_SWAYS * std::mem::size_of::<GpuSway>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let wind_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wind"),
             size: std::mem::size_of::<WindUniform>() as u64,
@@ -2104,13 +2265,14 @@ impl MeshPass {
                 uniform_entry(0, wgpu::ShaderStages::VERTEX),
                 joints_entry(1),
                 uniform_entry(2, wgpu::ShaderStages::VERTEX),
+                joints_entry(3),
             ],
         });
         let shadow_buffers: Vec<_> = (0..MAX_CASCADES + LIGHT_SHADOW_MAPS)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("shadow caster view"),
-                    size: std::mem::size_of::<[[f32; 4]; 4]>() as u64,
+                    size: std::mem::size_of::<ShadowCasterView>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
@@ -2131,6 +2293,10 @@ impl MeshPass {
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: wind_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: sways_buffer.as_entire_binding(),
                         },
                     ],
                 })
@@ -2282,6 +2448,7 @@ impl MeshPass {
             clusters: cluster_buffer.clone(),
             cluster_indices: cluster_index_buffer.clone(),
             wind: wind_buffer.clone(),
+            sways: sways_buffer.clone(),
             clouds: crate::clouds::CloudNoise::stand_in(device, queue),
             cloud_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("cloud noise sampler"),
@@ -2334,7 +2501,11 @@ impl MeshPass {
             sampler(wgpu::FilterMode::Nearest, "mesh pixel sampler"),
         ];
         let samples = MSAA_SAMPLES;
+        let shadow_clip_pipeline =
+            create_shadow_pipeline(device, &shadow_layout, Some(&material_layout));
         let pipelines = create_pipelines(device, &frame_layout, &material_layout, format, samples);
+        let prepass_pipelines =
+            create_prepass_pipelines(device, &frame_layout, &material_layout, format, samples);
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh msaa blit layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -2367,6 +2538,7 @@ impl MeshPass {
                 false,
                 1,
                 Some(&capture_layout),
+                Variant::Clipping,
             )
         });
         let capture_sky_pipeline = create_capture_sky_pipeline(
@@ -2378,6 +2550,7 @@ impl MeshPass {
         );
         let mut pass = MeshPass {
             pipelines,
+            prepass_pipelines,
             material_layout,
             samplers,
             white,
@@ -2388,8 +2561,11 @@ impl MeshPass {
             visible: Vec::with_capacity(INITIAL_CAPACITY),
             stats: Default::default(),
             spheres: Vec::with_capacity(INITIAL_CAPACITY),
+            boxes: Vec::with_capacity(INITIAL_CAPACITY),
             joint_data: Vec::new(),
             joints_buffer,
+            sways: Vec::new(),
+            sways_buffer,
             lights_buffer,
             instance_lights: Vec::with_capacity(INITIAL_CAPACITY),
             instance_lights_buffer,
@@ -2425,7 +2601,8 @@ impl MeshPass {
             capture_buffers,
             capture_groups,
             depth: create_depth(device, size),
-            shadow_pipeline: create_shadow_pipeline(device, &shadow_layout),
+            shadow_pipeline: create_shadow_pipeline(device, &shadow_layout, None),
+            shadow_clip_pipeline,
             shadow_layers,
             shadow_buffers,
             shadow_bind_groups,
@@ -2491,6 +2668,13 @@ impl MeshPass {
         self.samples = samples;
         self.forget_occlusion_targets();
         self.pipelines = create_pipelines(
+            device,
+            &self.frame_layout,
+            &self.material_layout,
+            self.format,
+            samples,
+        );
+        self.prepass_pipelines = create_prepass_pipelines(
             device,
             &self.frame_layout,
             &self.material_layout,
@@ -2793,7 +2977,7 @@ impl MeshPass {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::timing::render("reflection probe face"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3006,7 +3190,9 @@ impl MeshPass {
                 .into_iter()
                 .fold(0.0, f32::max);
             let grow = if skin >= 0.0 { 2.0 } else { 1.0 };
-            (model.transform_point(centre), radius * stretch * grow)
+            // A swaying one reaches a little past its still bounds.
+            let reach = flags.sway.map_or(0.0, |s| s.height * 0.25 * (1.0 + s.bend));
+            (model.transform_point(centre), radius * stretch * grow + reach)
         });
         // The lights that reach it.
         let lights = match sphere {
@@ -3033,23 +3219,47 @@ impl MeshPass {
             // Unknown or skinned: never culled from shadows.
             _ => [0.0, 0.0, 0.0, f32::INFINITY],
         });
+        // The box only ever narrows the sphere: zero (unknown) leaves it.
+        let reach = flags.sway.map_or(0.0, |s| s.height * 0.25 * (1.0 + s.bend));
+        self.boxes.push(match self.meshes.get(mesh.0) {
+            Some(m) if skin < 0.0 => {
+                let e = world_extent(model, m.extent) + Vec3::new(reach, reach, reach);
+                [e.x, e.y, e.z, 0.0]
+            }
+            _ => [0.0; 4],
+        });
         let [x, y, z] = model.normal_matrix();
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        // How it moves in the wind: a grass-like `wind` amount, or (as a
+        // negative number) which entry of the frame's sway table it uses.
+        // Shadow-only levels of detail stand still, so far shadows cache.
+        // A plant that can't sway (only in shadows, or the table is full)
+        // stands still altogether, pushed aside or not.
+        let mut wind = f32::from(flags.wind.min(100)) / 100.0;
+        let mut bends = flags.bends;
+        if let Some(s) = flags.sway {
+            if !flags.shadow_only && self.sways.len() < MAX_SWAYS {
+                self.sways.push(GpuSway::new(&s));
+                wind = -(self.sways.len() as f32);
+            } else {
+                bends = false;
+            }
+        }
         self.instances.push(MeshInstance {
             model: model.cols,
             normal: [
                 [x[0], x[1], x[2], camera as f32],
                 // 2: casts, but only into shadow maps.
-                [y[0], y[1], y[2], flag(flags.cast_shadows) * if flags.shadow_only { 2.0 } else { 1.0 }],
+                [
+                    y[0],
+                    y[1],
+                    y[2],
+                    flag(flags.cast_shadows) * if flags.shadow_only { 2.0 } else { 1.0 },
+                ],
                 [z[0], z[1], z[2], flag(flags.receive_shadows)],
             ],
             color: tint.to_linear(),
-            skin: [
-                skin,
-                f32::from(flags.wind.min(100)) / 100.0,
-                if flags.bends { 1.0 } else { 0.0 },
-                0.0,
-            ],
+            skin: [skin, wind, if bends { 1.0 } else { 0.0 }, 0.0],
         });
         self.instances.len() as u32 - 1
     }
@@ -3072,6 +3282,9 @@ impl MeshPass {
             instance.skin[3] = i as f32;
         }
         queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.instances));
+        if !self.sways.is_empty() {
+            queue.write_buffer(&self.sways_buffer, 0, bytemuck::cast_slice(&self.sways));
+        }
         if !self.joint_data.is_empty() {
             queue.write_buffer(&self.joints_buffer, 0, bytemuck::cast_slice(&self.joint_data));
         }
@@ -3217,11 +3430,14 @@ impl MeshPass {
                 }
             }
         }
-        for (s, buffer) in self.shadow.iter().zip(&self.shadow_buffers) {
-            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&s.view_projection.cols));
+        // Only the nearest cascade shows swaying plants' shadows moving:
+        // the rest (and spot lights' maps) draw them still, and stay cached.
+        for (i, (s, buffer)) in self.shadow.iter().zip(&self.shadow_buffers).enumerate() {
+            let view = ShadowCasterView::new(s.view_projection, i == 0);
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&view));
         }
         for (m, buffer) in self.spot_shadows.iter().zip(&self.shadow_buffers[MAX_CASCADES..]) {
-            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&m.cols));
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&ShadowCasterView::new(*m, false)));
         }
         uniform.cameras[..self.cameras.len()].copy_from_slice(&self.cameras);
         if !self.lights.is_empty() {
@@ -3330,7 +3546,7 @@ impl MeshPass {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::render("decal pass"),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -3369,12 +3585,17 @@ impl MeshPass {
 
     /// Decides which shadow maps need drawing this frame: those whose view,
     /// casters or meshes changed since they were last drawn. Casters that
-    /// move every frame on their own (swaying in the wind, skinned) mean
-    /// every map is drawn.
+    /// move every frame on their own (grass swaying in the wind, skinned)
+    /// mean every map is drawn; plants swaying about a pivot
+    /// ([`MeshFlags::sway`]) move in the nearest cascade only, which is
+    /// drawn every frame while there are any, and stand still in the rest.
     pub(crate) fn plan_shadow_cache(&mut self, draws: &[MeshDraw]) {
+        let casts = |i: &MeshInstance| i.normal[1][3] != 0.0;
         let moving = self.instances.iter().any(|i| {
-            i.normal[1][3] != 0.0 && (i.skin[0] >= 0.0 || i.skin[1] > 0.0 || i.skin[2] > 0.0)
+            casts(i)
+                && (i.skin[0] >= 0.0 || i.skin[1] > 0.0 || (i.skin[2] > 0.0 && i.skin[1] >= 0.0))
         });
+        let swaying = self.instances.iter().any(|i| casts(i) && i.skin[1] < 0.0);
         let mut casters = Hash64::default();
         if !moving {
             casters.u64(self.mesh_generation);
@@ -3398,6 +3619,13 @@ impl MeshPass {
                     // cameras see it (shadow-only casters cast the same).
                     let mut instance = *instance;
                     instance.normal[1][3] = 1.0;
+                    // Cached maps draw swaying plants still: whether it
+                    // sways (it doesn't in shadows only), which sway it
+                    // reads, and whether it's pushed don't change them.
+                    if instance.skin[1] < 0.0 {
+                        instance.skin[1] = 0.0;
+                        instance.skin[2] = 0.0;
+                    }
                     let bytes: &[u8] = bytemuck::bytes_of(&instance);
                     h.bytes(&bytes[..bytes.len() - 4]);
                     sum = sum.wrapping_add(h.finish());
@@ -3422,6 +3650,8 @@ impl MeshPass {
                 continue;
             };
             let reuse = match self.cascade_cache[i] {
+                // Swaying plants move in the nearest cascade.
+                _ if i == 0 && swaying => false,
                 Some((old, s)) if !moving && !self.instances.is_empty() && s == signature => {
                     let needed = if i == 0 { view.radius } else { view.radius / CASCADE_PADDING };
                     (view.centre - old.centre).length() + needed <= old.radius
@@ -3493,8 +3723,8 @@ impl MeshPass {
                 (d.start, d.end, indices.start, indices.end - indices.start)
             })
             .collect();
-        let camera = (self.cameras.len() == 1)
-            .then(|| (Mat4 { cols: self.cameras[0].view_projection }, 0));
+        let camera =
+            (self.cameras.len() == 1).then(|| (Mat4 { cols: self.cameras[0].view_projection }, 0));
         let mut runs: Vec<u32> = opaque.iter().map(|d| d.run).collect();
         runs.dedup();
         runs.sort_unstable();
@@ -3516,6 +3746,7 @@ impl MeshPass {
             encoder,
             &self.buffer,
             &self.spheres,
+            &self.boxes,
             &ranges,
             camera,
             &shadows,
@@ -3541,14 +3772,11 @@ impl MeshPass {
             return draws.iter().filter(|d| !self.is_transparent(d)).collect();
         };
         let mut rest = Vec::new();
+        let mut cutouts = Vec::new();
         pass.set_vertex_buffer(1, gpu.dst.slice(..));
-        for d in draws.iter().filter(|d| !self.is_transparent(d)) {
-            let Some(id) = gpu.draw_id(d.start).filter(|_| d.start < d.end) else {
-                rest.push(d);
-                continue;
-            };
+        let indirect = |pass: &mut wgpu::RenderPass, d: &MeshDraw, id: u32, pipeline| {
             let (mesh, material) = (&self.meshes[d.mesh.0], &self.materials[d.material.0]);
-            pass.set_pipeline(&self.pipelines[pipeline_index(&material.material)]);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(1, &material.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -3557,6 +3785,29 @@ impl MeshPass {
             s.draw_calls += 1;
             s.gpu_draws += 1;
             self.stats.set(s);
+        };
+        for d in draws.iter().filter(|d| !self.is_transparent(d)) {
+            let Some(id) = gpu.draw_id(d.start).filter(|_| d.start < d.end) else {
+                rest.push(d);
+                continue;
+            };
+            let material = &self.materials[d.material.0].material;
+            if is_cutout(material) {
+                cutouts.push((d, id));
+                continue;
+            }
+            indirect(pass, d, id, &self.pipelines[pipeline_index(material)]);
+        }
+        // Cut-outs after the solid meshes: every one's depth, then their
+        // shading, which only draws the pixels still in sight.
+        for &(d, id) in &cutouts {
+            let material = &self.materials[d.material.0].material;
+            let pipeline = &self.prepass_pipelines[usize::from(material.double_sided)];
+            indirect(pass, d, id, pipeline);
+        }
+        for &(d, id) in &cutouts {
+            let material = &self.materials[d.material.0].material;
+            indirect(pass, d, id, &self.pipelines[pipeline_index(material)]);
         }
         pass.set_vertex_buffer(1, self.buffer.slice(..));
         rest
@@ -3565,9 +3816,7 @@ impl MeshPass {
     /// Whether this run is drawn in two phases, with occlusion culling.
     fn occlusion_run(&self, draws: &[MeshDraw]) -> bool {
         let run = draws.iter().find(|d| d.start < d.end).map(|d| d.run);
-        self.gpu
-            .as_ref()
-            .is_some_and(|g| g.active && run.is_some() && g.hiz_run == run)
+        self.gpu.as_ref().is_some_and(|g| g.active && run.is_some() && g.hiz_run == run)
     }
 
     /// Occlusion culling's phase two for a run phase one has drawn: builds
@@ -3622,7 +3871,7 @@ impl MeshPass {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: crate::timing::render("shadow pass"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3640,36 +3889,49 @@ impl MeshPass {
             } else {
                 self.spot_shadows.get(cascade - MAX_CASCADES).copied()
             };
-            let all_on_gpu = self
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.active && g.shadow_slot(cascade).is_some());
+            let all_on_gpu =
+                self.gpu.as_ref().is_some_and(|g| g.active && g.shadow_slot(cascade).is_some());
             let min_radius = self.min_caster_radius(cascade);
             let casts: Vec<bool> = if all_on_gpu {
                 Vec::new()
             } else {
                 self.instances
-                .iter()
-                .zip(&self.spheres)
-                .map(|(instance, s)| {
-                    instance.normal[1][3] != 0.0
-                        && s[3] >= min_radius
-                        && (s[3].is_infinite()
-                            || view.is_none_or(|vp| {
-                                sphere_in_view_far(&vp, Vec3::new(s[0], s[1], s[2]), s[3])
-                            }))
-                })
-                .collect()
+                    .iter()
+                    .zip(&self.spheres)
+                    .map(|(instance, s)| {
+                        instance.normal[1][3] != 0.0
+                            && s[3] >= min_radius
+                            && (s[3].is_infinite()
+                                || view.is_none_or(|vp| {
+                                    sphere_in_view_far(&vp, Vec3::new(s[0], s[1], s[2]), s[3])
+                                }))
+                    })
+                    .collect()
             };
             let gpu = self
                 .gpu
                 .as_ref()
                 .filter(|g| g.active)
                 .and_then(|g| g.shadow_slot(cascade).map(|slot| (g, slot)));
+            // Cut-outs cast through their alpha test, the rest depth alone.
+            let mut clipping = false;
             for d in draws {
-                let m = &self.materials[d.material.0].material;
+                let material = &self.materials[d.material.0];
+                let m = &material.material;
                 if m.transparent || m.additive {
                     continue;
+                }
+                let cutout = is_cutout(m);
+                if cutout != clipping {
+                    clipping = cutout;
+                    pass.set_pipeline(if cutout {
+                        &self.shadow_clip_pipeline
+                    } else {
+                        &self.shadow_pipeline
+                    });
+                }
+                if cutout {
+                    pass.set_bind_group(1, &material.bind_group, &[]);
                 }
                 let mesh = &self.meshes[d.mesh.0];
                 if let Some((g, slot)) = gpu
@@ -3887,7 +4149,7 @@ impl MeshPass {
                 depth_ops: None,
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::render("ocean pass"),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -3928,7 +4190,7 @@ impl MeshPass {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::timing::render("ocean resolve"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3977,7 +4239,7 @@ impl MeshPass {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::render("underwater pass"),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -4056,7 +4318,7 @@ impl MeshPass {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: crate::timing::render("mesh pass (pixelated)"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4087,7 +4349,7 @@ impl MeshPass {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: crate::timing::render("mesh pass (antialiased)"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4112,7 +4374,7 @@ impl MeshPass {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::render("mesh pass"),
             occlusion_query_set: None,
             multiview_mask: None,
         })
@@ -4154,7 +4416,7 @@ impl MeshPass {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: crate::timing::render("mesh pass, after ambient occlusion"),
             occlusion_query_set: None,
             multiview_mask: None,
         })
@@ -4237,11 +4499,18 @@ impl MeshPass {
 
     fn draw(&self, pass: &mut wgpu::RenderPass, d: &MeshDraw, instances: std::ops::Range<u32>) {
         let (mesh, material) = (&self.meshes[d.mesh.0], &self.materials[d.material.0]);
-        pass.set_pipeline(&self.pipelines[pipeline_index(&material.material)]);
         pass.set_bind_group(1, &material.bind_group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         let mut s = self.stats.get();
+        if is_cutout(&material.material) {
+            // Its shading only draws where its prepass left the depth.
+            let double = usize::from(material.material.double_sided);
+            pass.set_pipeline(&self.prepass_pipelines[double]);
+            pass.draw_indexed(self.indices_of(d), 0, instances.clone());
+            s.draw_calls += 1;
+        }
+        pass.set_pipeline(&self.pipelines[pipeline_index(&material.material)]);
         s.draw_calls += 1;
         s.instances_drawn += instances.end - instances.start;
         self.stats.set(s);
@@ -4295,6 +4564,9 @@ impl MeshPass {
         if self.spheres.len() == n {
             self.spheres = full.iter().map(|&o| self.spheres[o as usize]).collect();
         }
+        if self.boxes.len() == n {
+            self.boxes = full.iter().map(|&o| self.boxes[o as usize]).collect();
+        }
     }
 
     /// What was drawn since the last call.
@@ -4324,7 +4596,9 @@ impl MeshPass {
         self.instances.clear();
         self.visible.clear();
         self.spheres.clear();
+        self.boxes.clear();
         self.joint_data.clear();
+        self.sways.clear();
         self.instance_lights.clear();
         self.cameras.clear();
         self.lights.clear();
@@ -4383,6 +4657,7 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, data: &MeshData) -> GpuMesh {
     let bounds = bounding_sphere(&data.vertices);
+    let (_, extent) = bounding_box(&data.vertices);
     let tangents = data.tangents();
     let vertices: Vec<GpuVertex> = data
         .vertices
@@ -4432,6 +4707,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, data: &MeshData) -> GpuMes
             wgpu::BufferUsages::INDEX,
         ),
         bounds,
+        extent,
         submeshes: {
             let count = data.indices.len() as u32;
             let parts: Vec<_> =
@@ -4561,9 +4837,39 @@ pub(crate) fn mesh_shader() -> String {
     format!("{}{}", crate::shaders::MESH, crate::shaders::WIND)
 }
 
+/// The mesh shader without its alpha test, for opaque meshes: a shader
+/// that may discard stops the GPU skipping pixels hidden behind others
+/// (Apple's and other tiled GPUs' hidden surface removal, everyone's early
+/// depth test), whether or not its material ever does.
+fn solid_mesh_shader() -> String {
+    let shader = mesh_shader();
+    let (Some(begin), Some(end)) = (shader.find("// CLIP BEGIN"), shader.find("// CLIP END"))
+    else {
+        return shader;
+    };
+    format!("{}{}", &shader[..begin], &shader[end..])
+}
+
+/// Which of the mesh shaders' forms a pipeline draws with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    /// The full shader, alpha test and all (transparent meshes, captures).
+    Clipping,
+    /// No alpha test: opaque meshes.
+    Solid,
+    /// A cut-out shaded where its prepass left the depth: no alpha test,
+    /// equal depth, no depth writes.
+    CutoutShade,
+    /// A cut-out's depth prepass: the alpha test alone, no colour.
+    CutoutDepth,
+}
+
+/// The shadow casters' pipeline; with `material` (its layout), cut-outs':
+/// their alpha tested, the rest depth alone.
 fn create_shadow_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    material: Option<&wgpu::BindGroupLayout>,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shadow caster shader"),
@@ -4571,60 +4877,70 @@ fn create_shadow_pipeline(
             format!("{}{}", crate::shaders::SHADOW_CASTER, crate::shaders::WIND).into(),
         ),
     });
+    // Only the fields the caster reads, at their real offsets; a cut-out's
+    // also its texture coordinates and tint, for its alpha.
+    let attribute = |format, offset: usize, shader_location| wgpu::VertexAttribute {
+        format,
+        offset: offset as u64,
+        shader_location,
+    };
+    use wgpu::VertexFormat as F;
+    let mut vertex = vec![
+        attribute(F::Float32x3, std::mem::offset_of!(GpuVertex, position), 0),
+        // Vertex colours: a plant's painted sway mask.
+        attribute(F::Float32x4, std::mem::offset_of!(GpuVertex, color), 4),
+        attribute(F::Uint16x4, std::mem::offset_of!(GpuVertex, joints), 13),
+        attribute(F::Float32x4, std::mem::offset_of!(GpuVertex, weights), 14),
+    ];
+    let normal = std::mem::offset_of!(MeshInstance, normal) as u64;
+    let mut instance = vec![
+        instance_attribute(5, 0),
+        instance_attribute(6, 16),
+        instance_attribute(7, 32),
+        instance_attribute(8, 48),
+        instance_attribute(9, normal),
+        instance_attribute(10, normal + 16),
+        instance_attribute(15, std::mem::offset_of!(MeshInstance, skin) as u64),
+    ];
+    if material.is_some() {
+        vertex.push(attribute(F::Float32x2, std::mem::offset_of!(GpuVertex, uv), 2));
+        instance.push(instance_attribute(12, std::mem::offset_of!(MeshInstance, color) as u64));
+    }
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("shadow caster layout"),
-        bind_group_layouts: &[Some(layout)],
+        bind_group_layouts: &[Some(layout), material],
         ..Default::default()
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("shadow caster pipeline"),
+        label: Some(if material.is_some() {
+            "shadow caster pipeline (cut-out)"
+        } else {
+            "shadow caster pipeline"
+        }),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if material.is_some() { "vs_clip" } else { "vs_main" }),
             compilation_options: Default::default(),
             buffers: &[
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    // Only the fields the caster reads, at their real offsets.
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: std::mem::offset_of!(GpuVertex, position) as u64,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Uint16x4,
-                            offset: std::mem::offset_of!(GpuVertex, joints) as u64,
-                            shader_location: 13,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: std::mem::offset_of!(GpuVertex, weights) as u64,
-                            shader_location: 14,
-                        },
-                    ],
+                    attributes: &vertex,
                 }),
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<MeshInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        instance_attribute(5, 0),
-                        instance_attribute(6, 16),
-                        instance_attribute(7, 32),
-                        instance_attribute(8, 48),
-                        instance_attribute(9, std::mem::offset_of!(MeshInstance, normal) as u64),
-                        instance_attribute(
-                            10,
-                            std::mem::offset_of!(MeshInstance, normal) as u64 + 16,
-                        ),
-                        instance_attribute(15, std::mem::offset_of!(MeshInstance, skin) as u64),
-                    ],
+                    attributes: &instance,
                 }),
             ],
         },
-        fragment: None,
+        fragment: material.map(|_| wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_clip"),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
         // Both faces cast, so thin and open meshes still throw shadows.
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -4646,19 +4962,50 @@ fn create_pipelines(
     material_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     samples: u32,
-) -> [wgpu::RenderPipeline; 8] {
-    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+) -> [wgpu::RenderPipeline; PIPELINES] {
+    std::array::from_fn(|i| {
         let (double_sided, transparent, additive) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        let variant = if i >= 8 {
+            Variant::CutoutShade
+        } else if transparent {
+            Variant::Clipping
+        } else {
+            Variant::Solid
+        };
         create_pipeline(
             device,
             frame_layout,
             material_layout,
             format,
             double_sided,
-            transparent,
-            additive,
+            transparent && i < 8,
+            additive && i < 8,
             samples,
             None,
+            variant,
+        )
+    })
+}
+
+fn create_prepass_pipelines(
+    device: &wgpu::Device,
+    frame_layout: &wgpu::BindGroupLayout,
+    material_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    samples: u32,
+) -> [wgpu::RenderPipeline; 2] {
+    [false, true].map(|double_sided| {
+        create_pipeline(
+            device,
+            frame_layout,
+            material_layout,
+            format,
+            double_sided,
+            false,
+            false,
+            samples,
+            None,
+            Variant::CutoutDepth,
         )
     })
 }
@@ -4774,6 +5121,7 @@ fn create_pipeline(
     additive: bool,
     samples: u32,
     capture_layout: Option<&wgpu::BindGroupLayout>,
+    variant: Variant,
 ) -> wgpu::RenderPipeline {
     let add = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -4785,9 +5133,15 @@ fn create_pipeline(
     } else {
         transparent.then_some(wgpu::BlendState::ALPHA_BLENDING)
     };
+    // Cut-outs' prepass and shading share one module, so both place their
+    // vertices with the same compiled code.
+    let source = match variant {
+        Variant::Clipping => mesh_shader(),
+        _ => solid_mesh_shader(),
+    };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("mesh shader"),
-        source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("mesh layout"),
@@ -4824,12 +5178,16 @@ fn create_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(if variant == Variant::CutoutDepth { "fs_clip" } else { "fs_main" }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: if variant == Variant::CutoutDepth {
+                    wgpu::ColorWrites::empty()
+                } else {
+                    wgpu::ColorWrites::ALL
+                },
             })],
         }),
         primitive: wgpu::PrimitiveState {
@@ -4840,9 +5198,14 @@ fn create_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             // Transparent surfaces are tested against what's in front but
-            // don't hide what's drawn after them.
-            depth_write_enabled: Some(!transparent),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            // don't hide what's drawn after them. A cut-out's shading
+            // finds its depth already written by its prepass.
+            depth_write_enabled: Some(!transparent && variant != Variant::CutoutShade),
+            depth_compare: Some(if variant == Variant::CutoutShade {
+                wgpu::CompareFunction::Equal
+            } else {
+                wgpu::CompareFunction::Less
+            }),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -5111,6 +5474,12 @@ mod tests {
         let both = MeshMaterial { double_sided: true, transparent: true, ..opaque };
         assert_eq!(pipeline_index(&opaque), 0);
         assert_eq!(pipeline_index(&both), 3);
+        let leaves = MeshMaterial { alpha_clip: 0.5, double_sided: true, ..opaque };
+        assert_eq!(pipeline_index(&leaves), 9);
+        // A transparent material keeps its alpha test in its own shader.
+        let glass = MeshMaterial { transparent: true, ..leaves };
+        assert_eq!(pipeline_index(&glass), 3);
+        assert!(pipeline_index(&leaves) < PIPELINES);
     }
 
     /// The size naga lays a WGSL struct out at in `source`.
@@ -5134,12 +5503,66 @@ mod tests {
     }
 
     #[test]
+    fn solid_meshes_draw_with_a_shader_that_never_discards() {
+        let full = mesh_shader();
+        let solid = solid_mesh_shader();
+        let fs_main = |s: &str| {
+            let at = s.find("fn fs_main").expect("fs_main");
+            s[at..].split("\n}\n").next().unwrap_or_default().to_owned()
+        };
+        assert!(fs_main(&full).contains("discard"));
+        assert!(!fs_main(&solid).contains("discard"));
+        // Its cut-outs' depth prepass keeps the alpha test.
+        assert!(solid.contains("fn fs_clip"));
+        wgsl_size(&solid, "Material");
+    }
+
+    #[test]
+    fn a_rotated_box_reaches_as_far_as_its_corners() {
+        let extent = Vec3::new(1.0, 4.0, 1.0);
+        let still = world_extent(&Mat4::IDENTITY, extent);
+        assert!((still - extent).length() < 1e-6);
+        // A tall box tipped 90 degrees about z lies along x.
+        let tipped = Mat4::rotation_z(std::f32::consts::FRAC_PI_2);
+        let e = world_extent(&tipped, extent);
+        assert!((e - Vec3::new(4.0, 1.0, 1.0)).length() < 1e-5, "{e:?}");
+        // Half-way round, its box grows to hold the corners.
+        let e = world_extent(&Mat4::rotation_z(std::f32::consts::FRAC_PI_4), extent);
+        let reach = (1.0 + 4.0) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((e.x - reach).abs() < 1e-5 && (e.y - reach).abs() < 1e-5);
+    }
+
+    #[test]
     fn uniforms_match_their_wgsl_structs() {
         let mesh = mesh_shader();
         assert_eq!(wgsl_size(&mesh, "Frame") as usize, std::mem::size_of::<FrameUniform>());
         assert_eq!(wgsl_size(&mesh, "Wind") as usize, std::mem::size_of::<WindUniform>());
         let shadow = format!("{}{}", crate::shaders::SHADOW_CASTER, crate::shaders::WIND);
         assert_eq!(wgsl_size(&shadow, "Wind") as usize, std::mem::size_of::<WindUniform>());
+        assert_eq!(wgsl_size(&mesh, "Sway") as usize, std::mem::size_of::<GpuSway>());
+        assert_eq!(wgsl_size(&shadow, "Sway") as usize, std::mem::size_of::<GpuSway>());
+        assert!(wgsl_size(&shadow, "Material") <= wgsl_size(&mesh, "Material"));
+        let view = wgsl_size(&shadow, "CasterView") as usize;
+        assert_eq!(view, std::mem::size_of::<ShadowCasterView>());
+    }
+
+    #[test]
+    fn a_sway_packs_its_mask_and_phase_together() {
+        let sway = |mask, phase| Sway { mask, phase, ..Sway::default() };
+        let packed = |s: Sway| GpuSway::new(&s).motion[3];
+        assert_eq!(packed(sway(SwayMask::Auto, 0.25)), 0.25);
+        assert_eq!(packed(sway(SwayMask::VertexColor(2), 0.5)), 3.5);
+        assert_eq!(packed(sway(SwayMask::VertexColor(9), 0.0)), 4.0, "alpha at most");
+        assert_eq!(packed(sway(SwayMask::Rigid, 1.75)), 5.75, "a phase wraps round");
+        let g = GpuSway::new(&Sway {
+            pivot: Vec3::new(1.0, 2.0, 3.0),
+            height: 0.0,
+            stiffness: 3.0,
+            bend: -1.0,
+            ..Sway::default()
+        });
+        assert_eq!(g.pivot, [1.0, 2.0, 3.0, 1e-3], "never zero tall");
+        assert_eq!((g.motion[0], g.motion[2]), (0.0, 1.0));
     }
 
     #[test]

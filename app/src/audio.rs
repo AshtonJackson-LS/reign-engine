@@ -152,6 +152,7 @@ impl Audio {
                         output.theme_playing(false);
                     }
                 }
+                Event::Quit | Event::SceneEntered { .. } => {}
             }
         }
         self.loops.sync(&world.scene, world.scenes_entered(), &mut fx);

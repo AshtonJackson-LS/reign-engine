@@ -664,7 +664,7 @@ impl CloudPass {
                     }),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::timing::render("cloud march"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

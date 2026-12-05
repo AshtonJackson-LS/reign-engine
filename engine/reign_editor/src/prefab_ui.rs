@@ -4,15 +4,18 @@
 //!
 //! **Prefab Mode** edits a prefab on its own: the open scene is set aside
 //! (with its undo history and selection) and the prefab's objects take its
-//! place in the Hierarchy and Inspector. The Game view shows the prefab's
-//! objects on a canvas. Ctrl+S saves the prefab; **Back to scene** brings
-//! the scene back and re-stamps its instances.
+//! place in the Hierarchy and Inspector. The Scene view draws the prefab's
+//! objects through the renderer, with the normal Scene tools, under a bar
+//! with **< Scene** (brings the scene back and re-stamps its instances),
+//! **Save** (also Ctrl+S) and **Auto Save**. Prefab Mode has its own
+//! Scene-view camera, framed on the prefab; the scene's comes back after.
 
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{RichText, Ui};
 use reign_assets::prefab::{self, PrefabInstance, PrefabLookup};
 use reign_assets::{AssetDb, Guid, Handle, Prefab};
 use reign_scene::{ObjectId, Scene};
 
+use crate::SceneView;
 use crate::history::History;
 
 /// What the open scene was before Prefab Mode took its place.
@@ -23,6 +26,8 @@ pub(crate) struct PrefabMode {
     pub history: History,
     pub saved: Option<u64>,
     pub selected: Option<ObjectId>,
+    /// The scene's Scene-view camera, put back on leaving.
+    pub view: SavedView,
 }
 
 /// The prefab instance an object belongs to (itself or the nearest
@@ -155,76 +160,118 @@ pub(crate) fn save_text(scene: &Scene, lookup: &dyn PrefabLookup) -> Result<Stri
     prefab::prefab_from(scene, root, lookup)
 }
 
-/// The Game view in Prefab Mode: the prefab's objects drawn as their click
-/// boxes around the root, names beside them. Click to select.
-pub(crate) fn canvas(ui: &mut Ui, scene: &Scene, name: &str, selected: &mut Option<ObjectId>) {
-    let space = ui.available_rect_before_wrap();
-    let (rect, response) = ui.allocate_exact_size(space.size(), Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(38, 42, 52));
-    let scale = 4.0;
-    let origin = Pos2::new(rect.center().x, rect.center().y + rect.height() * 0.2);
-    // A ground line at the root's origin and a grid every 16 px.
-    for i in -12..=12 {
-        let x = origin.x + i as f32 * 16.0 * scale;
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.0, Color32::from_rgb(48, 52, 64)),
-        );
-    }
-    painter.line_segment(
-        [Pos2::new(rect.left(), origin.y), Pos2::new(rect.right(), origin.y)],
-        Stroke::new(1.0, Color32::from_rgb(90, 100, 120)),
-    );
-    let mut hit = None;
-    for id in scene.walk() {
-        let at = scene.world_position(id);
-        let b = scene.bounds(id).unwrap_or(reign_scene::Bounds::new(-8, -8, 16, 16));
-        let min =
-            origin + Vec2::new(at.x.to_f32() + b.x as f32, at.y.to_f32() + b.y as f32) * scale;
-        let r = Rect::from_min_size(min, Vec2::new(b.w as f32, b.h as f32) * scale);
-        let chosen = *selected == Some(id);
-        let colour = if chosen { Color32::from_rgb(255, 200, 80) } else { Color32::LIGHT_BLUE };
-        painter.rect_stroke(
-            r,
-            1.0,
-            Stroke::new(if chosen { 2.0 } else { 1.0 }, colour),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            r.left_top() + Vec2::new(2.0, -2.0),
-            egui::Align2::LEFT_BOTTOM,
-            scene.name(id).unwrap_or("?"),
-            egui::FontId::proportional(12.0),
-            colour,
-        );
-        if response.clicked() && response.interact_pointer_pos().is_some_and(|p| r.contains(p)) {
-            hit = Some(id);
-        }
-    }
-    if response.clicked() {
-        *selected = hit;
-    }
-    painter.text(
-        rect.left_top() + Vec2::new(8.0, 8.0),
-        egui::Align2::LEFT_TOP,
-        format!("Prefab Mode: {name}"),
-        egui::FontId::proportional(14.0),
-        Color32::WHITE,
-    );
+/// The scene's Scene-view camera and 2D/3D mode, kept while Prefab Mode
+/// looks at the prefab through a camera of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SavedView {
+    pub camera: Option<SceneView>,
+    pub three_d: bool,
 }
 
-/// The breadcrumb over the Hierarchy in Prefab Mode. True when asked to go
-/// back to the scene.
-pub(crate) fn breadcrumb(ui: &mut Ui, name: &str, dirty: bool) -> (bool, bool) {
-    let (mut back, mut save) = (false, false);
-    ui.horizontal(|ui| {
-        back = ui.button("< Scene").on_hover_text("Back to the scene").clicked();
-        ui.label(RichText::new(format!("Prefab: {name}{}", if dirty { "*" } else { "" })).strong());
-        save = ui.button("Save").on_hover_text("Save the prefab (Ctrl+S)").clicked();
-    });
-    ui.separator();
-    (back, save)
+impl SavedView {
+    /// Puts this view in the Scene view's place (`camera`, `three_d`) and
+    /// returns the one it replaced: entering Prefab Mode keeps the scene's,
+    /// leaving puts it back.
+    pub(crate) fn swap_into(self, camera: &mut Option<SceneView>, three_d: &mut bool) -> Self {
+        let was = SavedView { camera: camera.take(), three_d: *three_d };
+        *camera = self.camera;
+        *three_d = self.three_d;
+        was
+    }
+}
+
+/// A camera framed on the prefab: the 2D view round every object's box
+/// (`boxes`, world pixels `(x, y, w, h)`), the 3D orbit round every 3D
+/// object's sphere (`spheres`, centre and radius). The second value is
+/// whether to look in 3D: when the prefab has 3D objects.
+pub(crate) fn framed(
+    boxes: &[(f32, f32, f32, f32)],
+    spheres: &[([f32; 3], f32)],
+) -> (SceneView, bool) {
+    let mut view = SceneView::new((0.0, 0.0));
+    if let Some(first) = boxes.first() {
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (first.0, first.1, first.0 + first.2, first.1 + first.3);
+        for &(x, y, w, h) in &boxes[1..] {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+        }
+        view.focus((x0, y0, x1 - x0, y1 - y0));
+    } else {
+        // Nothing to frame: the root's origin in the middle.
+        let (w, h) = view.size();
+        view.origin = (-w / 2.0, -h / 2.0);
+    }
+    if let Some(&(first, r)) = spheres.first() {
+        let mut lo = first.map(|v| v - r);
+        let mut hi = first.map(|v| v + r);
+        for &(c, r) in &spheres[1..] {
+            for i in 0..3 {
+                lo[i] = lo[i].min(c[i] - r);
+                hi[i] = hi[i].max(c[i] + r);
+            }
+        }
+        let centre = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
+        let half = [0, 1, 2].map(|i| (hi[i] - lo[i]) / 2.0);
+        let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+        view.orbit.focus(centre, radius);
+    }
+    (view, !spheres.is_empty())
+}
+
+/// Whether Auto Save should write the prefab now: it's on, there's an
+/// unsaved change, and the edit is finished (no drag held, no text field
+/// being typed in, so a drag or a name is one write, not one a frame).
+pub(crate) fn auto_save_due(
+    auto_save: bool,
+    dirty: bool,
+    pointer_down: bool,
+    typing: bool,
+) -> bool {
+    auto_save && dirty && !pointer_down && !typing
+}
+
+/// Puts `id`, a new object at the top of the prefab's tree, under the
+/// prefab's root, keeping where it is: a prefab saves one root, so another
+/// root would be lost on save.
+pub(crate) fn adopt(scene: &mut Scene, id: ObjectId) {
+    let Some(&root) = scene.roots().first() else { return };
+    if id != root && scene.parent(id).is_none() {
+        scene.set_parent_keep_world(id, Some(root), None);
+    }
+}
+
+/// What the Prefab Mode bar's buttons asked for.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HeaderClicks {
+    pub back: bool,
+    pub save: bool,
+}
+
+/// The bar over the Scene tab in Prefab Mode: back to the scene, the
+/// prefab's name (with `*` while unsaved), Save and the Auto Save switch.
+pub(crate) fn header(ui: &mut Ui, name: &str, dirty: bool, auto_save: &mut bool) -> HeaderClicks {
+    let mut clicks = HeaderClicks::default();
+    egui::Frame::NONE
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                clicks.back = ui.button("< Scene").on_hover_text("Back to the scene").clicked();
+                ui.label(
+                    RichText::new(format!("Prefab: {name}{}", if dirty { " *" } else { "" }))
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(auto_save, "Auto Save")
+                        .on_hover_text("Save the prefab after each change");
+                    clicks.save = ui
+                        .add_enabled(dirty, egui::Button::new("Save"))
+                        .on_hover_text("Save the prefab (Ctrl+S)")
+                        .clicked();
+                });
+            });
+        });
+    clicks
 }
 
 #[cfg(test)]
@@ -276,5 +323,78 @@ mod tests {
         let r = opened.roots()[0];
         assert!(!opened.has::<PrefabInstance>(r));
         assert!(save_text(&opened, &new).unwrap().contains("max: 50"));
+    }
+
+    #[test]
+    fn prefab_mode_frames_every_object_and_looks_in_3d_only_for_3d_prefabs() {
+        // Two boxes: the view holds both, centred on them.
+        let (view, three_d) = framed(&[(0.0, 0.0, 16.0, 16.0), (100.0, 40.0, 20.0, 20.0)], &[]);
+        assert!(!three_d);
+        let (w, h) = view.size();
+        let centre = (view.origin.0 + w / 2.0, view.origin.1 + h / 2.0);
+        assert!((centre.0 - 60.0).abs() < 0.01 && (centre.1 - 30.0).abs() < 0.01, "{centre:?}");
+        assert!(w >= 120.0 && h >= 60.0, "fits both: {w}x{h}");
+        // Nothing to frame: the origin in the middle, at 100%.
+        let (empty, _) = framed(&[], &[]);
+        assert_eq!(empty.zoom, 1.0);
+        let (w, h) = empty.size();
+        assert_eq!((empty.origin.0 + w / 2.0, empty.origin.1 + h / 2.0), (0.0, 0.0));
+        // 3D objects: the orbit circles the middle of their spheres.
+        let (view, three_d) = framed(&[], &[([0.0, 0.0, 0.0], 1.0), ([4.0, 0.0, 0.0], 1.0)]);
+        assert!(three_d);
+        assert_eq!(view.orbit.target, [2.0, 0.0, 0.0]);
+        assert!(view.orbit.distance > 3.0, "backed off to fit: {}", view.orbit.distance);
+    }
+
+    #[test]
+    fn auto_save_waits_for_a_finished_change() {
+        assert!(auto_save_due(true, true, false, false));
+        assert!(!auto_save_due(false, true, false, false), "switched off");
+        assert!(!auto_save_due(true, false, false, false), "nothing to save");
+        assert!(!auto_save_due(true, true, true, false), "mid-drag");
+        assert!(!auto_save_due(true, true, false, true), "typing a name");
+    }
+
+    #[test]
+    fn new_objects_in_a_prefab_go_under_its_root() {
+        let mut scene = Scene::new();
+        let root = scene.spawn("Root");
+        scene.set_world_position(root, reign_core::FxVec2::from_px(10, 0));
+        let loose = scene.spawn("Loose");
+        scene.set_world_position(loose, reign_core::FxVec2::from_px(30, 5));
+        adopt(&mut scene, loose);
+        assert_eq!(scene.roots(), &[root]);
+        assert_eq!(scene.parent(loose), Some(root));
+        assert_eq!(scene.world_position(loose), reign_core::FxVec2::from_px(30, 5), "stays put");
+        adopt(&mut scene, root);
+        assert_eq!(scene.roots(), &[root], "the root stays the root");
+    }
+
+    #[test]
+    fn leaving_prefab_mode_puts_the_scene_camera_back() {
+        let mut scene_cam = SceneView::new((5.0, 6.0));
+        scene_cam.zoom = 2.0;
+        let (mut camera, mut three_d) = (Some(scene_cam), false);
+        // Entering: the prefab's own camera, in 3D; the scene's is kept.
+        let (prefab_cam, _) = framed(&[(0.0, 0.0, 16.0, 16.0)], &[]);
+        let kept = SavedView { camera: Some(prefab_cam), three_d: true }
+            .swap_into(&mut camera, &mut three_d);
+        assert!(three_d);
+        assert_eq!(camera.map(|c| c.origin), Some(prefab_cam.origin));
+        // Moving round the prefab doesn't touch the kept camera.
+        if let Some(c) = &mut camera {
+            c.origin = (999.0, 999.0);
+        }
+        // Leaving: the scene's camera and 2D mode exactly as they were.
+        kept.swap_into(&mut camera, &mut three_d);
+        assert!(!three_d);
+        let back = camera.expect("the scene's camera");
+        assert_eq!((back.origin, back.zoom), ((5.0, 6.0), 2.0));
+        // A scene that never had a camera gets none back (it's seeded anew).
+        let (mut camera, mut three_d) = (None, false);
+        let kept = SavedView { camera: Some(prefab_cam), three_d: false }
+            .swap_into(&mut camera, &mut three_d);
+        kept.swap_into(&mut camera, &mut three_d);
+        assert!(camera.is_none());
     }
 }
