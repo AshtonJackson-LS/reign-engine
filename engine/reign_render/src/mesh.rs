@@ -3671,9 +3671,7 @@ impl MeshPass {
         // Spot lights' maps: by their view.
         let views: Vec<(usize, Mat4)> =
             self.spot_shadows.iter().enumerate().map(|(i, m)| (MAX_CASCADES + i, *m)).collect();
-        for map in MAX_CASCADES..MAX_CASCADES + LIGHT_SHADOW_MAPS {
-            self.shadow_redraw[map] = true;
-        }
+        self.shadow_redraw[MAX_CASCADES..MAX_CASCADES + LIGHT_SHADOW_MAPS].fill(true);
         for (map, vp) in views {
             if moving || self.instances.is_empty() {
                 self.shadow_signatures[map] = None;

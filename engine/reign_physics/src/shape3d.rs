@@ -364,8 +364,8 @@ type BoxParts = (P3, Basis, P3);
 /// The axis of a box most along `n`, how much (0 to one) and which way.
 fn facing(axes: Basis, n: P3) -> (usize, P, P) {
     let mut best = (0, -1, ONE);
-    for i in 0..3 {
-        let d = axes.0[i].dot(n);
+    for (i, axis) in axes.0.iter().enumerate() {
+        let d = axis.dot(n);
         if d.abs() > best.1 {
             best = (i, d.abs(), if d < 0 { -ONE } else { ONE });
         }
@@ -444,9 +444,9 @@ fn box_points(a: BoxParts, b: BoxParts, t: Touch, margin: P) -> Vec<ContactPoint
         // Nothing left after clipping (a sliver): the deepest corner.
         let (c, axes, half) = b;
         let mut corner = c;
-        for i in 0..3 {
-            let s = if axes.0[i].dot(n) > 0 { -ONE } else { ONE };
-            corner += axes.0[i] * mul(half.get(i), s);
+        for (i, &axis) in axes.0.iter().enumerate() {
+            let s = if axis.dot(n) > 0 { -ONE } else { ONE };
+            corner += axis * mul(half.get(i), s);
         }
         out.push(ContactPoint { point: corner + n * (t.depth / 2), normal: n, depth: t.depth });
     }
