@@ -181,7 +181,9 @@ A scene is RON. Objects are listed parents before children.
   top-left corner. `align` is `Left`, `Center` or `Right`. `effect: Shadow`
   or `effect: Outline` (in `effect_color`, black by default) keeps it
   readable over busy backgrounds.
-- UI: a `Canvas` object (`render_mode: ScreenOverlay` covers the window)
+- UI: a `Canvas` object (`render_mode: ScreenOverlay` covers the window,
+  scaled so its `reference` of 640x360 fits it; on an ultrawide the extra
+  width goes to the sides, so anchor HUD elements to the edges)
   holds elements, each with a `RectTransform` (`anchor_min`, `anchor_max`,
   `pivot`: fractions; `position`, `size`: canvas pixels from the anchors)
   and any of `UiImage` (`sheet`, `sprite`, `color`, 9-slice `slice: (8, 8,

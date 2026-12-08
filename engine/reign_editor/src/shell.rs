@@ -3246,6 +3246,12 @@ mod view_scale_tests {
         // Ultrawide: the height fits 4x exactly, so the sides have bars
         // either way; it stays crisp.
         assert_eq!(game_view_scale((3440, 1440), true), (4, false));
+        assert_eq!(game_view_scale((2560, 1080), true), (3, false));
+        assert_eq!(game_view_scale((5120, 1440), true), (4, false));
+        // An ultrawide Game tab that no whole scale fits: the next one up,
+        // shrunk onto its height (1920x1080 into 1000 tall).
+        assert_eq!(game_view_scale((3000, 1000), true), (3, true));
+        assert_eq!(game_view_scale((3000, 1000), false), (2, false));
         // Smaller than the view: unchanged.
         assert_eq!(game_view_scale((300, 200), true), (1, false));
     }
