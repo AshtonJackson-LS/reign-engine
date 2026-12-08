@@ -22,11 +22,23 @@ pub(crate) enum Aspect {
     Wide,
     /// A 4:3 window as big as the tab allows, letterboxed by the game.
     Standard,
+    /// A 21:9 ultrawide window (2560x1080, 3440x1440) as big as the tab
+    /// allows, pillarboxed by the game.
+    Ultrawide,
+    /// A 32:9 super-ultrawide window (5120x1440) as big as the tab allows,
+    /// pillarboxed by the game.
+    SuperUltrawide,
 }
 
 /// The aspects in the strip's menu.
-pub(crate) const ASPECTS: [Aspect; 4] =
-    [Aspect::Free, Aspect::Window, Aspect::Wide, Aspect::Standard];
+pub(crate) const ASPECTS: [Aspect; 6] = [
+    Aspect::Free,
+    Aspect::Window,
+    Aspect::Wide,
+    Aspect::Standard,
+    Aspect::Ultrawide,
+    Aspect::SuperUltrawide,
+];
 
 impl Aspect {
     /// The menu's name for it, given the project's window size.
@@ -37,6 +49,8 @@ impl Aspect {
             (Aspect::Window, None) => "Game window".into(),
             (Aspect::Wide, _) => "16:9".into(),
             (Aspect::Standard, _) => "4:3".into(),
+            (Aspect::Ultrawide, _) => "21:9".into(),
+            (Aspect::SuperUltrawide, _) => "32:9".into(),
         }
     }
 }
@@ -82,6 +96,8 @@ pub(crate) fn frame_size(
         }
         (Aspect::Wide, _) => (fit(space, 16, 9), false),
         (Aspect::Standard, _) => (fit(space, 4, 3), false),
+        (Aspect::Ultrawide, _) => (fit(space, 21, 9), false),
+        (Aspect::SuperUltrawide, _) => (fit(space, 32, 9), false),
         (Aspect::Free | Aspect::Window, _) => {
             let (scale, smooth) = whole_scale(space);
             ((VIEW_WIDTH * scale, VIEW_HEIGHT * scale), smooth)
@@ -176,6 +192,20 @@ mod tests {
         assert_eq!((x, w), (0.0, 1.0));
         assert_eq!((y, h), (120.0 / 960.0, 720.0 / 960.0));
         assert_eq!(view_in_frame((1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn ultrawide_frames_pillarbox_the_view() {
+        // 21:9 and 32:9 frames, as big as a 1800x900 tab allows.
+        let frame = |a| frame_size(a, (1800, 900), None, whole).0;
+        assert_eq!(frame(Aspect::Ultrawide), (1800, 771));
+        assert_eq!(frame(Aspect::SuperUltrawide), (1800, 506));
+        // The view sits in the middle third (21:9) or half (32:9), full
+        // height, as the game's window shows it.
+        let [x, y, w, h] = view_in_frame((3440, 1440));
+        assert_eq!((y, h), (0.0, 1.0));
+        assert_eq!((x, w), (440.0 / 3440.0, 2560.0 / 3440.0));
+        assert_eq!(view_in_frame((5120, 1440)), [0.25, 0.0, 0.5, 1.0]);
     }
 
     #[test]
