@@ -697,6 +697,120 @@ pub struct Simulation {
     pub clicks: Vec<Click>,
     /// The screen the UI is laid out on for the clicks, in pixels.
     pub screen: (u32, u32),
+    /// The other seats' input, from seat 1 (see [`crate::seat`]). Empty
+    /// plays one player.
+    pub seats: Vec<Vec<Hold>>,
+    /// Play the seats online instead: one world per seat, talking over an
+    /// in-process network with this much lag (see [`crate::net`]).
+    pub net: Option<NetTest>,
+    /// Roll back this many ticks every tick and check the replay matches.
+    pub sync_test: Option<usize>,
+    /// Draw a frame every so many ticks into a folder, for a video.
+    pub record: Option<Record>,
+}
+
+/// `--record`: frames of a `--simulate` run, as PNGs numbered from 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub dir: PathBuf,
+    /// A frame every this many ticks: 2 is 60 frames a second.
+    pub every: u64,
+    /// The first tick drawn: what comes before only sets the shot up.
+    pub from: u64,
+    pub size: (u32, u32),
+    pub background: [u8; 3],
+}
+
+/// Draws a run's frames as it plays, on one renderer, with the effects on
+/// the game's clock rather than the real one.
+struct Recorder {
+    record: Record,
+    renderer: reign::render::Renderer,
+    sprites: crate::view::Sprites,
+    frames: u64,
+}
+
+impl Recorder {
+    fn new(record: &Record) -> Result<Recorder, String> {
+        use reign::render::wgpu::TextureFormat;
+        let renderer = pollster::block_on(reign::render::Renderer::headless(record.size, TextureFormat::Rgba8UnormSrgb))
+            .map_err(|e| format!("no GPU to draw with: {e}"))?;
+        std::fs::create_dir_all(&record.dir).map_err(|e| format!("{}: {e}", record.dir.display()))?;
+        Ok(Recorder { record: record.clone(), renderer, sprites: crate::view::Sprites::default(), frames: 0 })
+    }
+
+    fn frame(&mut self, db: &AssetDb, world: &World, tick: u64) -> Result<(), String> {
+        if tick < self.record.from || (tick + 1) % self.record.every.max(1) != 0 {
+            return Ok(());
+        }
+        let step = self.record.every.max(1) as f32 / TICKS_PER_SECOND as f32;
+        let seconds = (tick + 1) as f32 / TICKS_PER_SECOND as f32;
+        let background = crate::view::background(self.record.background);
+        self.sprites.record_clock(seconds, step);
+        self.sprites.note_scene(world.scenes_entered());
+        self.sprites.draw_game(&mut self.renderer, &world.scene, Some(db), background);
+        if self.sprites.lods_pending() {
+            self.sprites.take_lods(&mut self.renderer, true);
+            self.sprites.draw_game(&mut self.renderer, &world.scene, Some(db), background);
+        }
+        let mut pixels = self.renderer.read_offscreen().ok_or("the frame couldn't be read back")?;
+        for alpha in pixels.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
+        }
+        let path = self.record.dir.join(format!("frame_{:05}.png", self.frames));
+        write_png(&path, self.record.size, &pixels)?;
+        self.frames += 1;
+        Ok(())
+    }
+}
+
+/// The network `--net-test` plays over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetTest {
+    pub latency_ms: u64,
+    pub jitter_ms: u64,
+    pub loss_percent: u32,
+}
+
+/// `--seats`, `--seat-input`, `--net-test` and `--sync-test`, as typed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Multi {
+    pub seats: Option<usize>,
+    /// `(seat, spec)` for each `--seat-input SEAT:SPEC`.
+    pub seat_input: Vec<(usize, String)>,
+    pub net: Option<NetTest>,
+    pub sync_test: Option<usize>,
+    /// Draw `--screenshot` as this seat's player sees it.
+    pub view_seat: Option<u8>,
+    /// `--record DIR` and `--record-every TICKS`.
+    pub record: Option<(PathBuf, u64)>,
+    /// `--record-from TICK`.
+    pub record_from: u64,
+}
+
+impl NetTest {
+    /// Reads `LATENCY[:JITTER[:LOSS]]`: milliseconds, milliseconds, percent.
+    pub fn parse(spec: &str) -> Option<NetTest> {
+        let mut parts = spec.split(':').map(|p| p.trim().parse::<u64>());
+        let latency_ms = parts.next()?.ok()?;
+        let jitter_ms = parts.next().transpose().ok()?.unwrap_or(0);
+        let loss_percent = parts.next().transpose().ok()?.unwrap_or(0).min(100) as u32;
+        Some(NetTest { latency_ms, jitter_ms, loss_percent })
+    }
+}
+
+/// The input of `seat` on `tick` from its held actions.
+fn held_frame(holds: &[Hold], tick: u64) -> InputFrame {
+    let mut frame = InputFrame::default();
+    let (mut dx, mut dy) = (0, 0);
+    for hold in holds.iter().filter(|h| h.from <= tick && tick <= h.to) {
+        match hold.look {
+            Some((x, y)) => (dx, dy) = (dx + x, dy + y),
+            None => frame.set(hold.button, true),
+        }
+    }
+    frame.set_look(dx, dy);
+    frame
 }
 
 /// Every object (or just the watched ones) as JSON: where it is in the
@@ -774,6 +888,16 @@ fn simulate_world(
     let mut pointer = crate::ui::host::PointerHost::default();
     let mut ui_events = Vec::new();
     let mut scenes = Vec::new();
+    let mut recorder = match &sim.record {
+        Some(r) => match Recorder::new(r) {
+            Ok(rec) => Some(rec),
+            Err(e) => {
+                log::error!("--record: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let screen = if sim.screen.0 == 0 {
         (reign::render::VIEW_WIDTH, reign::render::VIEW_HEIGHT)
     } else {
@@ -799,7 +923,10 @@ fn simulate_world(
             }
         }
         frame.set_look(dx, dy);
-        for event in runtime::tick(&mut world, frame, &behaviours, &schedule, &registry, Some(db)) {
+        let mut frames = vec![frame];
+        frames.extend(sim.seats.iter().map(|holds| held_frame(holds, tick)));
+        let ticked = runtime::tick_seats(&mut world, &frames, &behaviours, &schedule, &registry, Some(db));
+        for event in ticked {
             let mut entry = vec![("tick", Json::Int(tick.into()))];
             match event {
                 Event::Sound { clip, pan, .. } => {
@@ -849,6 +976,12 @@ fn simulate_world(
                 ("value", Json::Int((*value).into())),
             ]));
         }
+        if let Some(rec) = recorder.as_mut()
+            && let Err(e) = rec.frame(db, &world, tick)
+        {
+            log::error!("--record: {e}");
+            recorder = None;
+        }
         if let Some(every) = sim.every.filter(|e| *e > 0)
             && (tick + 1) % every == 0
             && tick + 1 < sim.ticks
@@ -894,6 +1027,222 @@ fn simulate_world(
     }
     out.push(("end", snapshot(&mut world, &sim.watch)));
     (Json::Map(out), world)
+}
+
+/// Each seat's held actions, `seats` of them.
+fn seat_holds(sim: &Simulation, seats: usize) -> Vec<Vec<Hold>> {
+    let mut holds = vec![sim.input.clone()];
+    holds.extend(sim.seats.iter().cloned());
+    holds.resize(seats.max(holds.len()), Vec::new());
+    holds
+}
+
+fn net_runner(db: &'static AssetDb, scripts: &Scripts) -> std::rc::Rc<crate::net::Runner> {
+    std::rc::Rc::new(crate::net::Runner {
+        behaviours: player::behaviours(scripts),
+        schedule: schedule(),
+        registry: player::registry(scripts),
+        assets: Some(db),
+    })
+}
+
+/// `--net-test`: every seat plays on its own world, as separate machines
+/// would, over an in-process network with lag, in real time. Reports each
+/// peer's rollbacks and desyncs (peers compare checksums every
+/// [`reign::net::DESYNC_INTERVAL`] ticks), and the first peer's objects.
+fn net_test(
+    db: &'static AssetDb,
+    scene: Scene,
+    scene_path: &str,
+    scripts: &Scripts,
+    sim: &Simulation,
+    test: NetTest,
+) -> Result<(Json, World), String> {
+    use reign::net::Seat;
+    use reign::net::sim_net::{Conditions, SimNetwork};
+    use std::time::{Duration, Instant};
+
+    let seats = (1 + sim.seats.len()).max(2);
+    let holds = seat_holds(sim, seats);
+    let network = SimNetwork::new(
+        Conditions {
+            latency: Duration::from_millis(test.latency_ms),
+            jitter: Duration::from_millis(test.jitter_ms),
+            loss_percent: test.loss_percent,
+        },
+        1,
+    );
+    let mut peers = Vec::new();
+    for me in 0..seats {
+        let order: Vec<Seat> = (0..seats)
+            .map(|s| if s == me { Seat::Local } else { Seat::Remote(SimNetwork::addr(s as u16)) })
+            .collect();
+        let session = reign::net::start::<crate::net::NetSim>(network.socket(me as u16), &order)
+            .map_err(|e| e.to_string())?;
+        let world = crate::net::NetSim::new(World::new(scene.clone()), net_runner(db, scripts));
+        peers.push(crate::net::NetPlay::new(session, world, me));
+    }
+    let start = Instant::now();
+    // Enough real time for the ticks, slow debug builds and connecting.
+    let limit = Duration::from_secs_f64(sim.ticks as f64 / TICKS_PER_SECOND as f64 * 4.0 + 20.0);
+    let mut clock = 0u64;
+    let mut busy = Duration::ZERO;
+    let mut timed_out = false;
+    let mut events = Vec::new();
+    loop {
+        let due = (start.elapsed().as_secs_f64() * TICKS_PER_SECOND as f64) as u64;
+        while clock < due {
+            let began = Instant::now();
+            for peer in &mut peers {
+                let tick = peer.session.current_frame().max(0) as u64;
+                let played = peer.tick(held_frame(&holds[peer.seat], tick));
+                if peer.seat == 0 {
+                    events.extend(played.into_iter().map(|e| (tick, e)));
+                }
+            }
+            busy += began.elapsed();
+            clock += 1;
+            // Fallen far behind real time (a slow build): don't try to
+            // catch up all at once.
+            if due - clock > 60 {
+                clock = due;
+            }
+        }
+        let done = peers.iter().all(|p| p.session.confirmed_frame() >= sim.ticks as i32);
+        if done {
+            break;
+        }
+        if start.elapsed() > limit {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let report = peers
+        .iter()
+        .map(|p| {
+            let s = p.stats;
+            let mut entry = vec![
+                ("seat", Json::Int(p.seat as i128)),
+                ("tick", Json::Int(p.session.current_frame().into())),
+                ("confirmed", Json::Int(p.session.confirmed_frame().into())),
+                ("rollbacks", Json::Int(s.rollbacks as i128)),
+                ("simulated", Json::Int(s.simulated as i128)),
+                ("waited", Json::Int(s.waited as i128)),
+                ("desyncs", Json::Int(s.desyncs as i128)),
+                ("ping_ms", Json::Int(s.ping_ms as i128)),
+                ("checksum", Json::str(format!("{:016x}", reign::net::Simulation::checksum(&p.sim)))),
+            ];
+            if let Some(at) = s.first_desync {
+                entry.push(("first_desync", Json::Int(at as i128)));
+            }
+            Json::Map(entry)
+        })
+        .collect();
+    let desynced = peers.iter().any(|p| p.stats.desyncs > 0);
+    let connected = peers.iter().all(|p| p.stats.connected);
+    let host_ticks = clock.max(1);
+    let name =
+        |guid: reign::assets::Guid| Json::str(db.path(guid).unwrap_or_else(|| guid.to_string()));
+    let sounds: Vec<Json> = events
+        .into_iter()
+        .filter_map(|(tick, e)| match e {
+            Event::Sound { clip, .. } | Event::Sound3D { clip, .. } => Some(Json::Map(vec![
+                ("tick", Json::Int(tick as i128)),
+                ("sound", name(clip)),
+            ])),
+            Event::SceneEntered { path, .. } => Some(Json::Map(vec![
+                ("tick", Json::Int(tick as i128)),
+                ("entered", Json::str(path)),
+            ])),
+            _ => None,
+        })
+        .collect();
+    let mut first = peers.swap_remove(0);
+    let mut out = vec![
+        ("scene", Json::str(scene_path)),
+        ("ticks", Json::Int(sim.ticks as i128)),
+        ("ok", Json::Bool(connected && !desynced && !timed_out)),
+        ("connected", Json::Bool(connected)),
+        ("desynced", Json::Bool(desynced)),
+        ("timed_out", Json::Bool(timed_out)),
+        (
+            "network",
+            Json::Map(vec![
+                ("latency_ms", Json::Int(test.latency_ms as i128)),
+                ("jitter_ms", Json::Int(test.jitter_ms as i128)),
+                ("loss_percent", Json::Int(test.loss_percent.into())),
+            ]),
+        ),
+        (
+            "ms_per_tick_all_peers",
+            Json::Number(format!("{:.3}", busy.as_secs_f64() * 1000.0 / host_ticks as f64)),
+        ),
+        ("peers", Json::List(report)),
+    ];
+    if !sounds.is_empty() {
+        out.push(("seat0_events", Json::List(sounds)));
+    }
+    out.push(("end", snapshot(&mut first.sim.world, &sim.watch)));
+    Ok((Json::Map(out), first.sim.world))
+}
+
+/// `--sync-test`: rolls back `distance` ticks every tick and plays them
+/// again, failing on the first tick whose replay differs. Proves the world
+/// survives rollback (everything it remembers is in its state).
+fn sync_test(
+    db: &'static AssetDb,
+    scene: Scene,
+    scene_path: &str,
+    scripts: &Scripts,
+    sim: &Simulation,
+    distance: usize,
+) -> Result<(Json, World), String> {
+    let seats = 1 + sim.seats.len();
+    let holds = seat_holds(sim, seats);
+    let mut session = reign::net::sync_test::<crate::net::NetSim>(seats, distance.max(1))
+        .map_err(|e| e.to_string())?;
+    let mut world = crate::net::NetSim::new(World::new(scene), net_runner(db, scripts));
+    let began = std::time::Instant::now();
+    let mut mismatch = None;
+    for tick in 0..sim.ticks {
+        for (seat, holds) in holds.iter().enumerate() {
+            session.add_local_input(seat, held_frame(holds, tick).pack()).map_err(|e| e.to_string())?;
+        }
+        match session.advance_frame() {
+            Ok(requests) => {
+                reign::net::fulfil(&mut world, requests);
+            }
+            Err(reign::net::GgrsError::MismatchedChecksum { current_frame, mismatched_frames }) => {
+                mismatch = Some((current_frame, mismatched_frames));
+                break;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut out = vec![
+        ("scene", Json::str(scene_path)),
+        ("ticks", Json::Int(sim.ticks as i128)),
+        ("seats", Json::Int(seats as i128)),
+        ("check_distance", Json::Int(distance as i128)),
+        ("ok", Json::Bool(mismatch.is_none())),
+        (
+            "ms_per_tick",
+            Json::Number(format!(
+                "{:.3}",
+                began.elapsed().as_secs_f64() * 1000.0 / sim.ticks.max(1) as f64
+            )),
+        ),
+    ];
+    if let Some((at, frames)) = mismatch {
+        out.push(("mismatch_at", Json::Int(at.into())));
+        out.push((
+            "mismatched_ticks",
+            Json::List(frames.into_iter().map(|f| Json::Int(f.into())).collect()),
+        ));
+    }
+    out.push(("end", snapshot(&mut world.world, &sim.watch)));
+    Ok((Json::Map(out), world.world))
 }
 
 /// A frame to draw after `--simulate`: where to write it and how big.
@@ -1139,6 +1488,8 @@ pub enum Command {
         watch: Vec<String>,
         screenshot: Option<Screenshot>,
         bench: Option<Bench>,
+        /// More than one player, online or rollback tests.
+        multi: Multi,
     },
     /// Type-checks the project's code.
     CheckCode,
@@ -1348,7 +1699,18 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 1
             }
         },
-        Command::Simulate { ticks, scene, input, click, size, every, watch, screenshot, bench } => {
+        Command::Simulate {
+            ticks,
+            scene,
+            input,
+            click,
+            size,
+            every,
+            watch,
+            screenshot,
+            bench,
+            multi,
+        } => {
             let fail = |message: String| {
                 let error =
                     Json::Map(vec![("ok", Json::Bool(false)), ("error", Json::Str(message))]);
@@ -1379,6 +1741,20 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
             };
             let settings = Settings::read(root);
             let screen = size.unwrap_or((settings.window.width, settings.window.height));
+            let seat_count = multi
+                .seats
+                .unwrap_or(0)
+                .max(1 + multi.seat_input.iter().map(|(s, _)| *s).max().unwrap_or(0));
+            let mut seats = vec![Vec::new(); seat_count.saturating_sub(1)];
+            for (seat, spec) in &multi.seat_input {
+                if *seat == 0 {
+                    return fail("--seat-input 0:... is --input".to_owned());
+                }
+                match parse_input(spec, &map) {
+                    Ok(h) => seats[seat - 1].extend(h),
+                    Err(e) => return fail(format!("--seat-input {seat}: {e}")),
+                }
+            }
             let sim = Simulation {
                 scene: Some(path.clone()),
                 ticks,
@@ -1387,8 +1763,29 @@ pub fn run(command: Command, db: &'static AssetDb, scripts: &Scripts, root: &Pat
                 watch,
                 clicks,
                 screen,
+                seats,
+                net: multi.net,
+                sync_test: multi.sync_test,
+                record: multi.record.as_ref().map(|(dir, every)| Record {
+                    dir: dir.clone(),
+                    every: (*every).max(1),
+                    from: multi.record_from,
+                    size: size.unwrap_or((settings.window.width, settings.window.height)),
+                    background: settings.background,
+                }),
             };
-            let (mut report, world) = simulate_world(db, loaded, &path, scripts, &sim);
+            if let Some(seat) = multi.view_seat {
+                crate::seat::set_local_seat(seat);
+            }
+            let ran = match (sim.net, sim.sync_test) {
+                (Some(test), _) => net_test(db, loaded, &path, scripts, &sim, test),
+                (None, Some(distance)) => sync_test(db, loaded, &path, scripts, &sim, distance),
+                (None, None) => Ok(simulate_world(db, loaded, &path, scripts, &sim)),
+            };
+            let (mut report, world) = match ran {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
             if let Some(shot) = screenshot {
                 let settings = Settings::read(root);
                 let size = shot.size.unwrap_or((settings.window.width, settings.window.height));
@@ -1725,6 +2122,7 @@ mod tests {
             watch: Vec::new(),
             screenshot: Some(Screenshot { path: path.clone(), size: Some((64, 36)) }),
             bench: None,
+            multi: Multi::default(),
         };
         assert_eq!(run(command, db, &Scripts::none(), &project.root), 0);
 
