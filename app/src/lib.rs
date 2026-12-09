@@ -52,11 +52,13 @@ mod particles;
 mod particles3d;
 pub mod physics;
 pub mod physics3d;
+pub mod net;
 mod player;
 mod project_settings;
 mod runtime;
 pub mod scene3d;
 pub mod scene_edit;
+pub mod seat;
 mod script3d;
 mod settings;
 mod starter;
@@ -150,6 +152,7 @@ pub mod prelude {
         Clouds, DayNightCycle, Foliage2D, FoliageBender, SwayPreset, WindMode, WindSway, WindZone,
     };
     pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
+    pub use crate::seat::{PlayerSeat, SeatShow, SeatView};
 }
 
 const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
@@ -159,6 +162,8 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
        reign-engine [PROJECT_DIR] --check-code
        reign-engine [PROJECT_DIR] --simulate TICKS [--scene ASSET_PATH] [--input SPEC] [--click SPEC] [--every TICKS]
                                   [--watch NAMES] [--screenshot FILE] [--size WIDTHxHEIGHT] [--bench FRAMES]
+                                  [--seats N] [--seat-input SEAT:SPEC]... [--net-test MS[:JITTER[:LOSS]] | --sync-test TICKS] [--view-seat N]
+                                  [--record DIR [--record-every TICKS] [--record-from TICK]]
        reign-engine [PROJECT_DIR] --bench FRAMES [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --screenshot FILE [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --new-scene ASSET_PATH
@@ -173,6 +178,16 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
   --click     pointer clicks on the UI: TARGET@TICK or TARGET@FROM-TO, comma separated; TARGET is
               an element's name (Play), a name and how far across it (Volume:80%) or a screen
               point in pixels (320:180), on a screen --size big (Play@60,Volume:80%@90-100)
+  --seats     play N players (seats 0 to N-1; see PlayerSeat): --input is seat 0's
+  --seat-input another seat's held actions, as --input (1:Right,Fire@30); implies --seats
+  --net-test  play every seat on its own world over a simulated network with this much latency
+              (ms), jitter (ms) and packet loss (%), with rollback, in real time; report rollbacks
+              and desyncs
+  --sync-test roll back TICKS ticks every tick and replay them; fail where a replay differs
+  --view-seat draw --screenshot (and --record) as that seat's player sees it (default 0)
+  --record    draw a frame every --record-every ticks (default 2: 60 a second) into a folder, as
+              frame_00000.png on, at --size, starting at --record-from's tick; the sounds in the
+              JSON line up by tick
   --every     also print the objects every that many ticks
   --watch     only these objects, by name, comma separated
   --screenshot draw the last tick (or, without --simulate, the scene as it starts) into a PNG,
@@ -207,6 +222,7 @@ pub fn run(scripts: Scripts) {
     let mut sim_click = None;
     let (mut screenshot, mut shot_size) = (None, None);
     let mut bench: Option<u32> = None;
+    let mut multi = headless::Multi::default();
     let (mut edits, mut dry_run) = (Vec::new(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -297,6 +313,72 @@ pub fn run(scripts: Scripts) {
                         }
                     },
                 });
+            }
+            "--seats" => {
+                let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("--seats needs a number of players\n{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.seats = Some(n.max(1));
+            }
+            "--seat-input" => {
+                let parsed = args.next().and_then(|v| {
+                    let (seat, spec) = v.split_once(':')?;
+                    Some((seat.trim().parse::<usize>().ok()?, spec.to_owned()))
+                });
+                let Some(seat_input) = parsed else {
+                    eprintln!("--seat-input needs SEAT:ACTIONS, such as 1:Right,Jump@30\n{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.seat_input.push(seat_input);
+            }
+            "--net-test" => {
+                let Some(test) = args.next().as_deref().and_then(headless::NetTest::parse) else {
+                    eprintln!("--net-test needs LATENCY_MS[:JITTER_MS[:LOSS_PERCENT]]\n{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.net = Some(test);
+            }
+            "--record" => {
+                let Some(dir) = args.next() else {
+                    eprintln!("--record needs a folder for the frames
+{USAGE}");
+                    std::process::exit(2);
+                };
+                let every = multi.record.as_ref().map_or(2, |r| r.1);
+                multi.record = Some((PathBuf::from(dir), every));
+            }
+            "--record-every" => {
+                let Some(n) = args.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("--record-every needs a number of ticks
+{USAGE}");
+                    std::process::exit(2);
+                };
+                let dir = multi.record.take().map(|r| r.0).unwrap_or_default();
+                multi.record = Some((dir, n.max(1)));
+            }
+            "--record-from" => {
+                let Some(n) = args.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("--record-from needs a tick
+{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.record_from = n;
+            }
+            "--view-seat" => {
+                let Some(n) = args.next().and_then(|s| s.parse::<u8>().ok()) else {
+                    eprintln!("--view-seat needs a seat number
+{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.view_seat = Some(n);
+            }
+            "--sync-test" => {
+                let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("--sync-test needs how many ticks to roll back\n{USAGE}");
+                    std::process::exit(2);
+                };
+                multi.sync_test = Some(n);
             }
             "--dry-run" => dry_run = true,
             "--screenshot" => {
@@ -411,6 +493,7 @@ pub fn run(scripts: Scripts) {
                 watch: sim_watch,
                 screenshot: screenshot.map(|path| headless::Screenshot { path, size: shot_size }),
                 bench: bench.map(|frames| headless::Bench { frames, size: shot_size }),
+                multi,
             },
         };
         std::process::exit(headless::run(command, db, &scripts, &project.root));
