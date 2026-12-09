@@ -197,6 +197,11 @@ pub fn pan_at(scene: &Scene, at: FxVec2) -> i8 {
 pub struct World {
     pub scene: Scene,
     input: InputBuffer,
+    /// Seats 1 and up's input when more than one player plays (seat 0's is
+    /// `input`): see [`crate::seat`].
+    seat_inputs: Vec<InputBuffer>,
+    /// Their input that arrived while frozen, as `held_input` is seat 0's.
+    held_seats: Vec<Option<InputFrame>>,
     rng: Rng,
     tick: u64,
     behaviours: BehaviourState,
@@ -232,7 +237,7 @@ pub struct World {
 }
 
 /// Adds `next` to `held`: buttons held in either, mouse motion summed.
-fn merge_input(held: InputFrame, next: InputFrame) -> InputFrame {
+pub(crate) fn merge_input(held: InputFrame, next: InputFrame) -> InputFrame {
     let mut merged = InputFrame::from_bits(held.bits() | next.bits());
     let ((ax, ay), (bx, by)) = (held.look(), next.look());
     merged.set_look(ax + bx, ay + by);
@@ -269,6 +274,8 @@ impl World {
         World {
             scene,
             input: InputBuffer::default(),
+            seat_inputs: Vec::new(),
+            held_seats: Vec::new(),
             rng: Rng::new(0x52_45_49_47_4e), // "REIGN"
             tick: 0,
             behaviours: BehaviourState::default(),
@@ -423,6 +430,39 @@ impl World {
         schedule: &Schedule<World>,
         assets: Option<&AssetDb>,
     ) -> Vec<Event> {
+        self.step_seats_with(&[input], behaviours, schedule, assets)
+    }
+
+    /// How many seats have played: 1 unless [`World::step_seats_with`]
+    /// was given more than one input.
+    pub fn seat_count(&self) -> usize {
+        1 + self.seat_inputs.len()
+    }
+
+    /// Seat `seat`'s input.
+    pub fn seat_input(&self, seat: usize) -> Option<&InputBuffer> {
+        if seat == 0 { Some(&self.input) } else { self.seat_inputs.get(seat - 1) }
+    }
+
+    fn seat_input_mut(&mut self, seat: usize) -> Option<&mut InputBuffer> {
+        if seat == 0 { Some(&mut self.input) } else { self.seat_inputs.get_mut(seat - 1) }
+    }
+
+    /// [`World::step_with`] for several players: one input per seat, in
+    /// seat order (see [`crate::seat`]).
+    pub fn step_seats_with(
+        &mut self,
+        inputs: &[InputFrame],
+        behaviours: &Behaviours<World>,
+        schedule: &Schedule<World>,
+        assets: Option<&AssetDb>,
+    ) -> Vec<Event> {
+        let input = inputs.first().copied().unwrap_or_default();
+        let rest = inputs.get(1..).unwrap_or(&[]);
+        if self.seat_inputs.len() < rest.len() {
+            self.seat_inputs.resize_with(rest.len(), InputBuffer::default);
+            self.held_seats.resize(rest.len(), None);
+        }
         // Hitstop: hold everything still, but keep the input for after.
         if self.hitstop > 0 {
             self.hitstop -= 1;
@@ -430,6 +470,12 @@ impl World {
                 Some(held) => merge_input(held, input),
                 None => input,
             });
+            for (held, &next) in self.held_seats.iter_mut().zip(rest) {
+                *held = Some(match *held {
+                    Some(h) => merge_input(h, next),
+                    None => next,
+                });
+            }
             self.tick += 1;
             return Vec::new();
         }
@@ -438,6 +484,13 @@ impl World {
             None => input,
         };
         self.input.push(input);
+        for (i, &next) in rest.iter().enumerate() {
+            let next = match self.held_seats[i].take() {
+                Some(held) => merge_input(held, next),
+                None => next,
+            };
+            self.seat_inputs[i].push(next);
+        }
         let events = if self.paused {
             paused_schedule().run(behaviours, self, assets)
         } else {
@@ -462,7 +515,7 @@ impl Game for World {
     }
 
     fn input(&mut self, player: usize) -> Option<&mut InputBuffer> {
-        (player == 0).then_some(&mut self.input)
+        self.seat_input_mut(player)
     }
 
     fn rng(&mut self) -> &mut Rng {
@@ -612,8 +665,20 @@ pub fn tick(
     registry: &ComponentRegistry,
     assets: Option<&AssetDb>,
 ) -> Vec<Event> {
+    tick_seats(world, &[input], behaviours, schedule, registry, assets)
+}
+
+/// [`tick`] with one input per seat (see [`crate::seat`]).
+pub fn tick_seats(
+    world: &mut World,
+    inputs: &[InputFrame],
+    behaviours: &Behaviours<World>,
+    schedule: &Schedule<World>,
+    registry: &ComponentRegistry,
+    assets: Option<&AssetDb>,
+) -> Vec<Event> {
     world.use_registry(registry);
-    let mut events = world.step_with(input, behaviours, schedule, assets);
+    let mut events = world.step_seats_with(inputs, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
         let loaded = match assets {
             Some(db) => crate::player::load_scene(db, registry, &path),
@@ -634,6 +699,12 @@ pub fn tick(
         }
     }
     events
+}
+
+/// The seat whose input the running Behaviour reads: its object's (see
+/// [`crate::seat`]), or 0.
+fn acting_seat(ctx: &Ctx) -> usize {
+    ctx.current().and_then(|id| crate::seat::seat_of(&ctx.game.scene, id)).unwrap_or(0) as usize
 }
 
 /// Says something once, however many ticks ask.
@@ -832,6 +903,18 @@ pub trait CtxExt {
     fn buffered(&self, button: Button, ticks: u16) -> bool;
     /// Uses up a buffered press, so one press does one thing.
     fn consume(&mut self, button: Button);
+    /// The seat (player) the running Behaviour's object belongs to: its
+    /// own or an ancestor's [`crate::seat::PlayerSeat`], or 0. Input calls
+    /// read this seat's input.
+    fn seat(&self) -> u8;
+    /// The seat an object belongs to, if any.
+    fn seat_of(&self, id: ObjectId) -> Option<u8>;
+    /// How many seats are playing (1 in single player).
+    fn seat_count(&self) -> u8;
+    /// Whether seat `seat` holds an action, wherever this runs.
+    fn seat_action(&self, seat: u8, name: &str) -> bool;
+    /// Whether seat `seat` pressed an action this tick.
+    fn seat_action_pressed(&self, seat: u8, name: &str) -> bool;
     /// Whether a named input action (from `assets/input.ron`) is held.
     fn action(&self, name: &str) -> bool;
     /// Whether a named action went down this tick.
@@ -856,7 +939,8 @@ pub trait CtxExt {
     /// kills. Nothing moves, animates or runs scripts; what's drawn holds
     /// still and sounds play on. Input isn't lost: a press or mouse motion
     /// during the freeze arrives on the first tick after. Asking during a
-    /// freeze already set keeps the longer of the two.
+    /// freeze already set keeps the longer of the two. With more than one
+    /// seat it does nothing: it would freeze everyone.
     fn hitstop(&mut self, ticks: u16);
     /// Pauses the game (`true`) or carries on. While paused only new
     /// objects' `start`, the UI, messages, `late_update` and queued
@@ -1188,19 +1272,44 @@ impl CtxExt for Ctx<'_> {
     }
 
     fn held(&self, button: Button) -> bool {
-        self.game.input.frame().held(button)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.frame().held(button))
     }
 
     fn pressed(&self, button: Button) -> bool {
-        self.game.input.just_pressed(button)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.just_pressed(button))
     }
 
     fn buffered(&self, button: Button, ticks: u16) -> bool {
-        self.game.input.buffered(button, ticks)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.buffered(button, ticks))
     }
 
     fn consume(&mut self, button: Button) {
-        self.game.input.consume(button);
+        let seat = acting_seat(self);
+        if let Some(i) = self.game.seat_input_mut(seat) {
+            i.consume(button);
+        }
+    }
+
+    fn seat(&self) -> u8 {
+        acting_seat(self) as u8
+    }
+
+    fn seat_of(&self, id: ObjectId) -> Option<u8> {
+        crate::seat::seat_of(&self.game.scene, id)
+    }
+
+    fn seat_count(&self) -> u8 {
+        self.game.seat_count() as u8
+    }
+
+    fn seat_action(&self, seat: u8, name: &str) -> bool {
+        let button = crate::input::button(name);
+        self.game.seat_input(seat as usize).is_some_and(|i| button.is_some_and(|b| i.frame().held(b)))
+    }
+
+    fn seat_action_pressed(&self, seat: u8, name: &str) -> bool {
+        let button = crate::input::button(name);
+        self.game.seat_input(seat as usize).is_some_and(|i| button.is_some_and(|b| i.just_pressed(b)))
     }
 
     fn action(&self, name: &str) -> bool {
@@ -1222,24 +1331,35 @@ impl CtxExt for Ctx<'_> {
     }
 
     fn axis_x(&self) -> i32 {
-        self.game.input.frame().axis_x()
+        self.game.seat_input(acting_seat(self)).map_or(0, |i| i.frame().axis_x())
     }
 
     fn axis_y(&self) -> i32 {
-        let f = self.game.input.frame();
-        f.held(Button::Down) as i32 - f.held(Button::Up) as i32
+        self.game.seat_input(acting_seat(self)).map_or(0, |i| {
+            let f = i.frame();
+            f.held(Button::Down) as i32 - f.held(Button::Up) as i32
+        })
     }
 
     fn mouse_delta(&self) -> FxVec2 {
-        let (x, y) = self.game.input.frame().look();
+        let (x, y) = self.game.seat_input(acting_seat(self)).map_or((0, 0), |i| i.frame().look());
         FxVec2::from_px(x, y)
     }
 
     fn hitstop(&mut self, ticks: u16) {
+        // With more than one player, one player's hit would freeze the
+        // others' game too.
+        if self.game.seat_count() > 1 {
+            return;
+        }
         self.game.hitstop = self.game.hitstop.max(ticks);
     }
 
     fn set_paused(&mut self, paused: bool) {
+        // Nor can one player stop the world for everyone.
+        if self.game.seat_count() > 1 && paused {
+            return;
+        }
         self.game.paused = paused;
     }
 
@@ -1415,12 +1535,29 @@ impl CtxExt for Ctx<'_> {
 
     fn find(&self, name: &str) -> Option<ObjectId> {
         let scene = &self.game.scene;
-        scene.walk().into_iter().find(|id| scene.name(*id) == Some(name))
+        let all = scene.walk();
+        // From an object of a seat, that seat's own objects first.
+        if let Some(root) = self.current().and_then(|c| crate::seat::seat_root(scene, c))
+            && let Some(id) = all
+                .iter()
+                .copied()
+                .find(|&id| scene.name(id) == Some(name) && crate::seat::is_under(scene, id, root))
+        {
+            return Some(id);
+        }
+        all.into_iter().find(|id| scene.name(*id) == Some(name))
     }
 
     fn find_with_tag(&self, tag: &str) -> Option<ObjectId> {
         let scene = &self.game.scene;
-        scene.walk().into_iter().find(|id| self.has_tag(*id, tag))
+        let all = scene.walk();
+        if let Some(root) = self.current().and_then(|c| crate::seat::seat_root(scene, c))
+            && let Some(id) =
+                all.iter().copied().find(|&id| self.has_tag(id, tag) && crate::seat::is_under(scene, id, root))
+        {
+            return Some(id);
+        }
+        all.into_iter().find(|id| self.has_tag(*id, tag))
     }
 
     fn find_all_with_tag(&self, tag: &str) -> Vec<ObjectId> {

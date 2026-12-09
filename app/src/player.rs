@@ -9,13 +9,14 @@
 //! plays the project it's built from.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use reign::app::winit::event::{ElementState, WindowEvent};
 use reign::app::winit::keyboard::{KeyCode, PhysicalKey};
 use reign::app::{App, AppConfig, Ctx, TickCtx};
 use reign::assets::{AssetDb, AssetKind, Prefabs, SceneAsset, prefab};
-use reign::behaviour::{Behaviours, Schedule};
+use reign::behaviour::Behaviours;
 use reign::render::Renderer;
 use reign::scene::{ComponentRegistry, Scene};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ use crate::DB;
 use crate::audio::Audio;
 use crate::components::register_builtins;
 use crate::editor::{PROJECT_FILE, Project};
+use crate::net::{NetArgs, NetPlay, NetSim, Runner};
 use crate::runtime::{self, Keyboard, Scripts, World, schedule};
 use crate::settings::{Settings, Window};
 use crate::view::Sprites;
@@ -145,10 +147,8 @@ fn project_around(exe: &Path) -> Option<PathBuf> {
 
 /// The running game.
 pub struct Player {
-    world: World,
-    registry: ComponentRegistry,
-    behaviours: Behaviours<World>,
-    schedule: Schedule<World>,
+    play: Play,
+    runner: Rc<Runner>,
     keyboard: Keyboard,
     audio: Audio,
     sprites: Sprites,
@@ -160,13 +160,56 @@ pub struct Player {
     wanted_lock: bool,
 }
 
+/// Who the world is played by.
+enum Play {
+    /// This machine alone.
+    Local(World),
+    /// Online, with rollback (see [`crate::net`]).
+    Net(Box<NetPlay>),
+}
+
 impl Player {
-    pub fn new(scripts: &Scripts, scene: Scene, background: [u8; 3]) -> Self {
-        Player {
-            world: World::new(scene),
-            registry: registry(scripts),
+    /// The game, online when `net` says where this machine sits.
+    pub fn new(
+        scripts: &Scripts,
+        scene: Scene,
+        background: [u8; 3],
+        net: Option<NetArgs>,
+    ) -> Self {
+        let runner = Rc::new(Runner {
             behaviours: behaviours(scripts),
             schedule: schedule(),
+            registry: registry(scripts),
+            assets: DB.get(),
+        });
+        let world = World::new(scene);
+        let play = match net {
+            None => Play::Local(world),
+            Some(args) => {
+                crate::seat::set_local_seat(args.seat as u8);
+                let session = match reign::net::connect::<NetSim>(args.port, &args.seats()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("can't start the online session: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                log::info!(
+                    "seat {} on UDP port {}, waiting for {:?}",
+                    args.seat,
+                    args.port,
+                    args.peers
+                );
+                Play::Net(Box::new(NetPlay::new(
+                    session,
+                    NetSim::new(world, runner.clone()),
+                    args.seat,
+                )))
+            }
+        };
+        Player {
+            play,
+            runner,
             keyboard: Keyboard::default(),
             audio: Audio::default(),
             sprites: Sprites::default(),
@@ -175,28 +218,51 @@ impl Player {
             wanted_lock: false,
         }
     }
+
+    fn world(&self) -> &World {
+        match &self.play {
+            Play::Local(world) => world,
+            Play::Net(net) => net.world(),
+        }
+    }
 }
 
 impl App for Player {
     fn tick(&mut self, ctx: &mut TickCtx) {
-        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene);
-        let events = runtime::tick(
-            &mut self.world,
-            input,
-            &self.behaviours,
-            &self.schedule,
-            &self.registry,
-            DB.get(),
-        );
+        let scene = match &self.play {
+            Play::Local(world) => &world.scene,
+            Play::Net(net) => &net.world().scene,
+        };
+        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), scene);
+        let r = &*self.runner;
+        let events = match &mut self.play {
+            Play::Local(world) => runtime::tick(
+                world,
+                input,
+                &r.behaviours,
+                &r.schedule,
+                &r.registry,
+                DB.get(),
+            ),
+            Play::Net(net) => net.tick(input),
+        };
         if events.contains(&runtime::Event::Quit) {
             ctx.exit();
         }
-        self.audio.play(events, &self.world, DB.get());
+        let world = match &self.play {
+            Play::Local(world) => world,
+            Play::Net(net) => net.world(),
+        };
+        self.audio.play(events, world, DB.get());
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {
-        self.sprites.note_scene(self.world.scenes_entered());
-        self.sprites.draw_game(r, &self.world.scene, DB.get(), self.background);
+        let world = match &self.play {
+            Play::Local(world) => world,
+            Play::Net(net) => net.world(),
+        };
+        self.sprites.note_scene(world.scenes_entered());
+        self.sprites.draw_game(r, &world.scene, DB.get(), self.background);
     }
 
     fn mouse_motion(&mut self, _ctx: &mut Ctx, dx: f64, dy: f64) {
@@ -207,7 +273,7 @@ impl App for Player {
     }
 
     fn late_update(&mut self, ctx: &mut Ctx, _frame: &reign::app::Frame) {
-        let wanted = self.world.cursor_locked();
+        let wanted = self.world().cursor_locked();
         if wanted && !self.wanted_lock {
             self.cursor_freed = false;
         }
@@ -246,8 +312,7 @@ impl App for Player {
     }
 }
 
-const USAGE: &str =
-    "usage: <game> [PROJECT_DIR] [--scene PATH] [--fullscreen] [--exit-after SECONDS]";
+const USAGE: &str = "usage: <game> [PROJECT_DIR] [--scene PATH] [--fullscreen]      [--exit-after SECONDS] [--net SEAT PORT PEER[,PEER...]]";
 
 /// Where the assets come from.
 enum Source {
@@ -265,6 +330,7 @@ pub fn run(scripts: Scripts) {
     let mut wanted_scene = None;
     let mut fullscreen = false;
     let mut exit_after = None;
+    let mut net = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -285,6 +351,23 @@ pub fn run(scripts: Scripts) {
                     std::process::exit(2);
                 };
                 exit_after = Some(Duration::from_secs_f64(secs));
+            }
+            // Online: this machine's seat (from 0), the UDP port it listens
+            // on, and the other machines' addresses in seat order.
+            "--net" => {
+                let (seat, port, peers) = (args.next(), args.next(), args.next());
+                let parsed = match (seat, port, peers) {
+                    (Some(s), Some(p), Some(a)) => NetArgs::parse(&s, &p, &a),
+                    _ => Err("--net needs a seat, a port and the peers' addresses".to_owned()),
+                };
+                match parsed {
+                    Ok(n) => net = Some(n),
+                    Err(e) => {
+                        eprintln!("{e}
+{USAGE}");
+                        std::process::exit(2);
+                    }
+                }
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -377,6 +460,10 @@ pub fn run(scripts: Scripts) {
         (true, Some(name)) => name.to_owned(),
         (true, None) => "Reign".to_owned(),
     };
+    let title = match &net {
+        Some(n) => format!("{title} - player {}", n.seat + 1),
+        None => title,
+    };
     // An exported game keeps its icon beside its pack; a project run in
     // place has it in the project folder: the same file name, so either way
     // it is `project_icon` of that folder.
@@ -395,5 +482,5 @@ pub fn run(scripts: Scripts) {
         ..AppConfig::default()
     };
     let background = info.background;
-    reign::app::run(config, move |_ctx| Player::new(&scripts, scene, background));
+    reign::app::run(config, move |_ctx| Player::new(&scripts, scene, background, net));
 }

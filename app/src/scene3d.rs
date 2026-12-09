@@ -1047,6 +1047,7 @@ pub fn world_matrix(scene: &Scene, id: ObjectId) -> Mat4 {
 pub fn scene_camera(scene: &Scene) -> RenderCamera {
     scene
         .iter::<Camera3D>()
+        .filter(|(id, _)| crate::seat::is_local_view(scene, *id))
         .min_by_key(|(id, c)| (std::cmp::Reverse(c.priority), *id))
         .map_or_else(RenderCamera::default, |(id, camera)| object_camera(scene, id, camera))
 }
@@ -1088,6 +1089,7 @@ pub fn object_camera(scene: &Scene, id: ObjectId, camera: &Camera3D) -> RenderCa
 pub fn scene_quality(scene: &Scene) -> (bool, bool) {
     scene
         .iter::<Camera3D>()
+        .filter(|(id, _)| crate::seat::is_local_view(scene, *id))
         .min_by_key(|(id, c)| (std::cmp::Reverse(c.priority), *id))
         .map_or((true, false), |(_, c)| (c.antialiasing, c.pixelated))
 }

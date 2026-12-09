@@ -566,6 +566,8 @@ pub fn register_builtins(r: &mut ComponentRegistry) {
         .register::<crate::scene3d::Transform3D>()
         .register::<crate::scene3d::MeshRenderer>()
         .register::<crate::scene3d::LodGroup>()
+        .register::<crate::seat::PlayerSeat>()
+        .register::<crate::seat::SeatView>()
         .register::<crate::foliage::Foliage>()
         .register::<crate::wind::WindZone>()
         .register::<crate::wind::FoliageBender>()

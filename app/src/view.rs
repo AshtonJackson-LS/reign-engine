@@ -557,6 +557,11 @@ impl Sprites {
             scene.iter::<MeshRenderer>().map(|(id, m)| (id, m.clone())).collect();
         let mut entries = Vec::with_capacity(renderers.len());
         for (id, m) in renderers {
+            // Another seat's viewmodel, or your own body seen from inside.
+            let look = crate::seat::look(scene, id);
+            if look == crate::seat::Look::Hide {
+                continue;
+            }
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (m.mesh.guid, m.shape, m.material.guid, &m.materials).hash(&mut h);
@@ -648,6 +653,7 @@ impl Sprites {
                 flags: reign::render::MeshFlags {
                     cast_shadows: m.cast_shadows,
                     receive_shadows: m.receive_shadows,
+                    shadow_only: look == crate::seat::Look::Shadow,
                     ..Default::default()
                 },
             });
@@ -714,6 +720,14 @@ impl Sprites {
         self.wind_time = Some(seconds.max(0.0));
         // The frame drawn next carries on from here, not from a stale clock.
         self.particles3d.frame_time();
+    }
+
+    /// Recording frames off-line: effects step `step` seconds a frame, and
+    /// the wind blows as it would `seconds` into the game, whatever the
+    /// real clock says.
+    pub fn record_clock(&mut self, seconds: f32, step: f32) {
+        self.wind_time = Some(seconds.max(0.0));
+        self.particles3d.fixed_step = Some(step);
     }
 
     pub fn reset_particles(&mut self) {
@@ -1755,7 +1769,9 @@ impl Sprites {
         for (id, _) in scene.iter::<crate::foliage::Foliage>() {
             items.push((z(id), false, FOLIAGE, id));
         }
-        for (id, _) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
+        // What this machine's seat doesn't see (see crate::seat).
+        let shown = |id: ObjectId| crate::seat::look(scene, id) != crate::seat::Look::Hide;
+        for (id, _) in scene.iter::<crate::particles3d::ParticleSystem3D>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), false, PARTICLES_3D, id));
         }
         for (id, _) in scene.iter::<crate::terrain::Terrain3D>() {
@@ -1779,19 +1795,19 @@ impl Sprites {
             let time = wind.time.unwrap_or(0.0);
             self.particles3d.sync(scene, dt, &wind, time, |h| load_effect(db, h));
         }
-        for (id, _) in scene.iter::<TilemapRenderer>() {
+        for (id, _) in scene.iter::<TilemapRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<SpriteRenderer>() {
+        for (id, _) in scene.iter::<SpriteRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<Image>() {
+        for (id, _) in scene.iter::<Image>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<Text>() {
+        for (id, _) in scene.iter::<Text>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<TrailRenderer>() {
+        for (id, _) in scene.iter::<TrailRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
         // World canvases draw at their object's z, overlay ones after
