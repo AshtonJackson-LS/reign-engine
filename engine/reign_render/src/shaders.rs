@@ -2624,6 +2624,14 @@ fn ahead(p: vec3<f32>) -> f32 {
     return dot(p - u.eye.xyz, u.forward.xyz);
 }
 
+// The way the camera looks at a point: from the eye for a perspective camera,
+// straight ahead for an orthographic one (its clip w doesn't change).
+fn view_ray(p: vec3<f32>) -> vec3<f32> {
+    let m = u.view_projection;
+    let perspective = any(vec3(m[0][3], m[1][3], m[2][3]) != vec3(0.0));
+    return select(u.forward.xyz, p - u.eye.xyz, perspective);
+}
+
 @fragment
 fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(at.xy);
@@ -2646,7 +2654,10 @@ fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
         n = -u.forward.xyz;
     }
     n = normalize(n);
-    if dot(n, u.forward.xyz) > 0.0 {
+    // Turned to face the camera: against the ray to this point (a
+    // perspective camera's rays fan out; against its forward, a floor seen
+    // level would flip with the slightest noise and come out shut in).
+    if dot(n, view_ray(here)) > 0.0 {
         n = -n;
     }
     // Two directions along the surface (Duff et al.), turned by a different

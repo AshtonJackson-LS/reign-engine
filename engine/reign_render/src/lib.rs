@@ -3710,6 +3710,51 @@ mod tests {
         }
     }
 
+    /// Open ground seen from a camera looking dead level, as a first-person
+    /// player does: its normal is square to the camera's forward, so it
+    /// must be turned to face the camera by the ray to each point. Turned by
+    /// the forward, it flipped with the depth's noise (more often with
+    /// antialiasing) and the whole floor came out shut in and black.
+    #[cfg(feature = "hooks")]
+    #[test]
+    fn ambient_occlusion_leaves_ground_seen_level_open() {
+        let floor = |occlusion: bool, antialiased: bool| {
+            frame(|r| {
+                r.set_mesh_antialiasing(antialiased);
+                let plane = r.load_mesh(&MeshData::plane(60.0, 60.0));
+                r.set_camera3d(&Camera3D {
+                    eye: Vec3::new(0.0, 1.6, 4.0),
+                    target: Vec3::new(0.0, 1.6, -10.0),
+                    near: 0.02,
+                    far: 120.0,
+                    ..Default::default()
+                });
+                r.set_environment(Some(Environment {
+                    ambient_occlusion: occlusion.then(AmbientOcclusion::default),
+                    ..Environment::default()
+                }));
+                r.mesh(plane, &Mat4::IDENTITY, Color::rgb8(150, 150, 150));
+            })
+        };
+        for antialiased in [true, false] {
+            let (Some(off), Some(on)) = (floor(false, antialiased), floor(true, antialiased)) else {
+                return;
+            };
+            // Every pixel of the floor's nearer half, below the horizon.
+            let mut darkest = 100;
+            for y in (VIEW_HEIGHT * 2 / 3..VIEW_HEIGHT).step_by(4) {
+                for x in (0..VIEW_WIDTH).step_by(8) {
+                    let sum = |f: &[u8]| rgb(f, x, y).iter().map(|&c| u32::from(c)).sum::<u32>();
+                    let (o, n) = (sum(&off), sum(&on));
+                    if o > 30 {
+                        darkest = darkest.min(n * 100 / o);
+                    }
+                }
+            }
+            assert!(darkest >= 94, "antialiased {antialiased}: a floor pixel at {darkest}%");
+        }
+    }
+
     #[cfg(feature = "hooks")]
     #[test]
     fn ambient_occlusion_works_with_runs_transparency_and_probe_captures() {
