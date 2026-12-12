@@ -378,9 +378,10 @@ pub enum Dir {
 /// those whose centre lies that way, the nearest, distance straight along
 /// counting once and off to the side twice. Candidates in line come first
 /// (overlapping `from` across the direction: beside it for Left and Right,
-/// above or below it for Up and Down), then those within 45 degrees, so a
-/// wide box above never beats the one beside. `None` when nothing lies
-/// that way; ties go to the earlier.
+/// above or below it for Up and Down), nearest first however far to the
+/// side their centres are; then those within 45 degrees, so a wide box
+/// above never beats the one beside. `None` when nothing lies that way;
+/// ties go to the earlier.
 pub fn nearest<K: Copy>(
     from: Rect,
     candidates: impl IntoIterator<Item = (K, Rect)>,
@@ -402,7 +403,10 @@ pub fn nearest<K: Copy>(
             Dir::Up | Dir::Down => rect.x < from.right() && from.x < rect.right(),
             Dir::Left | Dir::Right => rect.y < from.bottom() && from.y < rect.bottom(),
         };
-        let rank = (!in_line, side > along, along + 2 * side);
+        // In line, the nearest wins even off to the side: a tab over the
+        // right end of a list goes down to its first row, not the first row
+        // inside the cone.
+        let rank = (!in_line, !in_line && side > along, along + 2 * side);
         if along > 0 && best.is_none_or(|(b, _)| rank < b) {
             best = Some((rank, key));
         }
@@ -577,6 +581,11 @@ mod tests {
         let above = Rect::px(60, -40, 200, 34);
         assert_eq!(nearest(from, [(0, beside), (9, above)], Dir::Left), Some(0));
         assert_eq!(nearest(from, [(0, beside), (9, above)], Dir::Up), Some(9));
+        // A tab above the right end of a column of rows goes down to the
+        // first row, though its centre is well off to the side.
+        let tab = Rect::px(180, 0, 90, 18);
+        let rows = (0..4).map(|i| (i, Rect::px(100, 30 + 20 * i, 120, 10)));
+        assert_eq!(nearest(tab, rows, Dir::Down), Some(0));
         assert_eq!(topmost(all(), FxVec2::from_px(55, 55)), Some(4));
         assert_eq!(topmost(all(), FxVec2::from_px(45, 5)), None, "in the gap");
     }
