@@ -33,6 +33,7 @@ mod code;
 mod components;
 pub mod daynight;
 pub mod decal;
+pub mod display;
 mod editor;
 mod exe_icon;
 mod export;
