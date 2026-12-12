@@ -190,13 +190,32 @@ impl NetPlay {
     }
 }
 
+/// Connects an online game to peers named some other way than by UDP
+/// address (`--net 1 0 steam:76561197960287930`): a platform's relays, say.
+/// A project provides one with a type in `src/` (in a module `lib.rs`
+/// declares) that implements it; `reign_build` finds it and puts its
+/// `connect` in [`crate::Scripts::transport`].
+pub trait NetTransport {
+    /// Reaches `peers`, the names after `--net`'s port in seat order (this
+    /// machine, `seat`, left out). Peer `n` of the [`reign::net::Transport`]
+    /// is `peers[n]`.
+    fn connect(seat: usize, peers: &[String]) -> Result<Box<dyn reign::net::Transport>, String>;
+}
+
+/// [`NetTransport::connect`] of the project's transport.
+pub type Connect = fn(usize, &[String]) -> Result<Box<dyn reign::net::Transport>, String>;
+
 /// Where this machine sits in an online game: `--net SEAT PORT PEER...`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetArgs {
     pub seat: usize,
     pub port: u16,
-    /// The other machines, in seat order, skipping this one.
+    /// The other machines, in seat order, skipping this one. For named
+    /// peers, their stand-ins ([`reign::net::Routed::addr`]).
     pub peers: Vec<std::net::SocketAddr>,
+    /// The peers as named, when they aren't UDP addresses (`steam:...`):
+    /// the project's [`NetTransport`] reaches them. Empty over UDP.
+    pub names: Vec<String>,
 }
 
 impl NetArgs {
@@ -207,19 +226,87 @@ impl NetArgs {
         seats
     }
 
-    /// Reads `SEAT PORT PEER[,PEER...]`.
+    /// Reads `SEAT PORT PEER[,PEER...]`. Peers are all UDP addresses, or
+    /// all names for a [`NetTransport`] (anything that isn't an address).
     pub fn parse(seat: &str, port: &str, peers: &str) -> Result<NetArgs, String> {
         let seat: usize = seat.parse().map_err(|_| format!("{seat:?} isn't a seat number"))?;
         let port: u16 = port.parse().map_err(|_| format!("{port:?} isn't a UDP port"))?;
-        let peers = peers
-            .split(',')
-            .map(|p| {
-                p.trim().parse().map_err(|_| format!("{p:?} isn't an address like 127.0.0.1:7001"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let listed: Vec<&str> = peers.split(',').map(str::trim).collect();
+        let addresses: Vec<Option<std::net::SocketAddr>> =
+            listed.iter().map(|p| p.parse().ok()).collect();
+        let (peers, names): (Vec<std::net::SocketAddr>, Vec<String>) =
+            if addresses.iter().all(Option::is_some) {
+                (addresses.into_iter().flatten().collect(), Vec::new())
+            } else if addresses.iter().all(Option::is_none) && listed.iter().all(|p| !p.is_empty())
+            {
+                let stand_ins = (0..listed.len()).map(reign::net::Routed::addr).collect();
+                (stand_ins, listed.iter().map(|p| p.to_string()).collect())
+            } else {
+                let bad =
+                    listed.iter().zip(&addresses).find(|(_, a)| a.is_none()).map_or("", |(p, _)| p);
+                return Err(format!("{bad:?} isn't an address like 127.0.0.1:7001"));
+            };
         if peers.is_empty() || seat > peers.len() {
             return Err(format!("seat {seat} with {} peers: seats go from 0", peers.len()));
         }
-        Ok(NetArgs { seat, port, peers })
+        Ok(NetArgs { seat, port, peers, names })
+    }
+
+    /// Starts this machine's session: over UDP on `port`, or through
+    /// `transport` when the peers are named.
+    pub fn connect(
+        &self,
+        transport: Option<Connect>,
+    ) -> Result<reign::net::Session<NetSim>, String> {
+        if self.names.is_empty() {
+            return reign::net::connect::<NetSim>(self.port, &self.seats())
+                .map_err(|e| e.to_string());
+        }
+        let connect = transport.ok_or_else(|| {
+            format!("peers like {:?} need the project to implement NetTransport", self.names[0])
+        })?;
+        let link = connect(self.seat, &self.names)?;
+        reign::net::start::<NetSim>(reign::net::Routed::new(link), &self.seats())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_peers_parse_as_before() {
+        let args = NetArgs::parse("1", "7001", "127.0.0.1:7000").unwrap();
+        assert_eq!(args.peers, vec!["127.0.0.1:7000".parse().unwrap()]);
+        assert!(args.names.is_empty());
+        assert_eq!(args.seats()[1], reign::net::Seat::Local);
+    }
+
+    #[test]
+    fn named_peers_get_stand_ins() {
+        let args = NetArgs::parse("0", "0", "steam:5,steam:9").unwrap();
+        assert_eq!(args.names, ["steam:5", "steam:9"]);
+        assert_eq!(args.peers, vec![reign::net::Routed::addr(0), reign::net::Routed::addr(1)]);
+        assert_eq!(args.seats()[0], reign::net::Seat::Local);
+        assert_eq!(args.seats()[2], reign::net::Seat::Remote(reign::net::Routed::addr(1)));
+    }
+
+    #[test]
+    fn mixed_or_empty_peers_are_refused() {
+        assert!(NetArgs::parse("0", "0", "steam:5,127.0.0.1:7000").is_err());
+        assert!(NetArgs::parse("0", "0", "steam:5,").is_err());
+        assert!(NetArgs::parse("3", "0", "steam:5").is_err());
+    }
+
+    /// Named peers with no transport is an error, not a crash.
+    #[test]
+    fn named_peers_need_a_transport() {
+        let args = NetArgs::parse("0", "0", "steam:5").unwrap();
+        assert!(args.connect(None).err().unwrap().contains("NetTransport"));
+        fn refuse(_: usize, peers: &[String]) -> Result<Box<dyn reign::net::Transport>, String> {
+            Err(format!("no way to {}", peers[0]))
+        }
+        assert_eq!(args.connect(Some(refuse)).err().unwrap(), "no way to steam:5");
     }
 }

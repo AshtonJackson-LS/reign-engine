@@ -12,6 +12,7 @@
 
 pub mod lobby;
 pub mod sim_net;
+pub mod transport;
 
 use std::marker::PhantomData;
 use std::net::SocketAddr;
@@ -26,6 +27,7 @@ use reign_core::{InputFrame, TICK_HZ};
 pub use ggrs::UdpNonBlockingSocket as Udp;
 pub use ggrs::{GgrsError, GgrsEvent, Message, NonBlockingSocket, SessionState};
 pub use lobby::{Lobby, Match};
+pub use transport::{Routed, Transport};
 
 /// A deterministic game state that can be rolled back.
 pub trait Simulation: Clone + 'static {

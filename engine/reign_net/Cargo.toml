@@ -10,3 +10,5 @@ publish.workspace = true
 [dependencies]
 reign_core.workspace = true
 ggrs = "0.13"
+# Encodes messages for a `Transport`, as ggrs's own UDP socket does.
+bincode = "1"

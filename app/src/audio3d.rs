@@ -625,6 +625,7 @@ mod tests {
             behaviours: |b| {
                 b.behaviour::<Shouter>();
             },
+            transport: None,
         };
         let registry = crate::player::registry(&scripts);
         let load = || crate::player::load_scene(&db, &registry, "scenes/main.scene.ron").unwrap();
