@@ -1992,6 +1992,9 @@ impl Keyboard {
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed && !event.repeat {
+                    crate::input::hear_key(code);
+                }
                 match event.state {
                     ElementState::Pressed if !self.held.contains(&code) => self.held.push(code),
                     ElementState::Released => self.held.retain(|k| *k != code),
@@ -1999,7 +2002,10 @@ impl Keyboard {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed if !self.mouse.contains(button) => self.mouse.push(*button),
+                ElementState::Pressed if !self.mouse.contains(button) => {
+                    crate::input::hear_mouse(*button);
+                    self.mouse.push(*button)
+                }
                 ElementState::Released => self.mouse.retain(|b| b != button),
                 _ => {}
             },
@@ -2026,7 +2032,9 @@ impl Keyboard {
     /// the cursor is over and whether the left button is held. While the
     /// pointer is on UI, the mouse buttons don't press the game's actions.
     pub fn frame_with_ui(&mut self, pads: Option<&reign::app::Pads>, scene: &Scene) -> InputFrame {
-        let down = self.mouse.contains(&MouseButton::Left);
+        // Binding a mouse button mustn't also click the screen under it.
+        let quiet = crate::input::quiet(&self.held, &self.mouse, pads);
+        let down = !quiet && self.mouse.contains(&MouseButton::Left);
         let pointer = self.pointer.pointer(
             scene,
             self.screen,

@@ -43,7 +43,7 @@ mod font;
 mod gizmos;
 pub mod headless;
 pub mod icon;
-mod input;
+pub mod input;
 mod lod;
 pub mod navmesh;
 pub mod net;
