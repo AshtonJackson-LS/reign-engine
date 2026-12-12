@@ -311,6 +311,43 @@ struct Target {
     material: wgpu::TextureView,
 }
 
+/// The one windowless device of this process, made the first time it's
+/// asked for, or why there is none (no GPU to test on).
+///
+/// Headless renderers and the GPU tests all share it instead of each making
+/// a device: making and dropping devices while test threads exit deadlocks
+/// NVIDIA's Vulkan driver on Windows (the test run hangs, or `--screenshot`
+/// fails with "Parent device is lost").
+#[cfg(any(feature = "hooks", test))]
+pub(crate) fn shared_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    static SHARED: std::sync::OnceLock<Result<(wgpu::Device, wgpu::Queue), String>> =
+        std::sync::OnceLock::new();
+    let make = async {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("reign headless device"),
+                // Lets culling on the GPU start indirect draws anywhere in
+                // its buffer of instances; without it the CPU culls.
+                // BC textures, where the GPU reads them, for compressed
+                // model textures. Timestamps, to time passes when asked.
+                required_features: adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TEXTURE_COMPRESSION_BC
+                        | wgpu::Features::TIMESTAMP_QUERY),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())
+    };
+    SHARED.get_or_init(|| pollster::block_on(make)).clone()
+}
+
 impl Renderer {
     /// `target` is the window; `size` its current size in physical pixels.
     pub async fn new(
@@ -368,29 +405,12 @@ impl Renderer {
     /// an offscreen frame ([`Renderer::set_offscreen`]), which starts out
     /// `size` pixels in `format`. For tests and tools that need to see a
     /// frame; [`Renderer::present`] does nothing until an offscreen is set.
+    ///
+    /// Every headless renderer in a process shares one device
+    /// ([`shared_device`]).
     #[cfg(feature = "hooks")]
     pub async fn headless(size: (u32, u32), format: wgpu::TextureFormat) -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("reign headless device"),
-                // Lets culling on the GPU start indirect draws anywhere in
-                // its buffer of instances; without it the CPU culls.
-                // BC textures, where the GPU reads them, for compressed
-                // model textures. Timestamps, to time passes when asked.
-                required_features: adapter.features()
-                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
-                        | wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::TIMESTAMP_QUERY),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        let (device, queue) = shared_device()?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -2468,17 +2488,10 @@ mod tests {
     #[test]
     fn crimson_sprite_shader_validates_for_world_and_overlay_pipelines() {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
+            let Ok((device, _)) = crate::shared_device() else {
                 eprintln!("No GPU adapter available for sprite pipeline validation");
                 return;
             };
-            let (device, _) =
-                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.unwrap();
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let (layout, _) = create_texture_binding(&device);
             for format in [HDR_FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb] {
@@ -2495,18 +2508,11 @@ mod tests {
 
     /// A device with no window, or `None` where there is no GPU to test on.
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
-                eprintln!("No GPU adapter available: skipping a rendering test");
-                return None;
-            };
-            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.ok()
-        })
+        let shared = shared_device();
+        if let Err(e) = &shared {
+            eprintln!("No GPU adapter available: skipping a rendering test ({e})");
+        }
+        shared.ok()
     }
 
     fn half(bits: u16) -> f32 {

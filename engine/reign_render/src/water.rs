@@ -405,17 +405,10 @@ mod tests {
     #[test]
     fn water_shader_validates() {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
+            let Ok((device, _)) = crate::shared_device() else {
                 eprintln!("No GPU adapter available for water pipeline validation");
                 return;
             };
-            let (device, _) =
-                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.unwrap();
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _ = WaterPass::new(&device, crate::post::HDR_FORMAT);
             assert!(scope.pop().await.is_none(), "water shader or instance layout is invalid");
