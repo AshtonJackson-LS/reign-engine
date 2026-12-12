@@ -120,12 +120,28 @@ fn builder<S: Simulation>(players: usize) -> Result<SessionBuilder<Net<S>>, Ggrs
 /// Carries out what a session asked for, in order. Returns how many ticks
 /// were simulated, re-simulation included.
 pub fn fulfil<S: Simulation>(sim: &mut S, requests: Vec<GgrsRequest<Net<S>>>) -> u32 {
+    fulfil_checking(sim, requests, 1)
+}
+
+/// [`fulfil`] for a [`Session`]: the world is checksummed only on the ticks
+/// whose checksum is sent to the peer (every [`DESYNC_INTERVAL`]th), not
+/// every tick. Hashing the whole world 120 times a second was much of what
+/// an online tick cost, and a session reads no other tick's.
+pub fn fulfil_online<S: Simulation>(sim: &mut S, requests: Vec<GgrsRequest<Net<S>>>) -> u32 {
+    fulfil_checking(sim, requests, DESYNC_INTERVAL as i32)
+}
+
+fn fulfil_checking<S: Simulation>(
+    sim: &mut S,
+    requests: Vec<GgrsRequest<Net<S>>>,
+    every: i32,
+) -> u32 {
     let mut ticks = 0;
     for request in requests {
         match request {
             GgrsRequest::SaveGameState { cell, frame } => {
-                let sum = sim.checksum() as u128;
-                cell.save(frame, Some(sim.clone()), Some(sum));
+                let sum = (frame.rem_euclid(every) == 0).then(|| sim.checksum() as u128);
+                cell.save(frame, Some(sim.clone()), sum);
             }
             GgrsRequest::LoadGameState { cell, .. } => {
                 *sim = cell.load().expect("ggrs only loads states it asked to save");
@@ -292,5 +308,58 @@ mod tests {
             assert_eq!(peers[0].2.get(&frame), peers[1].2.get(&frame), "tick {frame} differs");
         }
         assert!(peers.iter().any(|p| p.3 > 0), "late inputs should have rolled back");
+    }
+
+    /// `fulfil_online` checksums only every `DESYNC_INTERVAL`th tick: a
+    /// peer whose world drifts must still be caught, and agreeing peers
+    /// must not be flagged.
+    #[test]
+    fn online_checksums_still_catch_a_desync() {
+        use sim_net::{Conditions, SimNetwork};
+        use std::time::{Duration, Instant};
+
+        let run = |drift: bool| -> bool {
+            let ms = Duration::from_millis;
+            let net =
+                SimNetwork::new(Conditions { latency: ms(30), jitter: ms(10), loss_percent: 5 }, 3);
+            let mut peers: Vec<_> = (0..2)
+                .map(|me| {
+                    let other = SimNetwork::addr(1 - me as u16);
+                    let seats: Vec<_> = (0..2)
+                        .map(|p| if p == me { Seat::Local } else { Seat::Remote(other) })
+                        .collect();
+                    let session = start::<Counters>(net.socket(me as u16), &seats).unwrap();
+                    // Peer 1 of a drifting pair starts from a different seed.
+                    let seed = if drift && me == 1 { 10 } else { 9 };
+                    (session, Counters { values: vec![0, 0], rng: Rng::new(seed) })
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while peers.iter().any(|p| p.0.confirmed_frame() < 8 * DESYNC_INTERVAL as i32) {
+                assert!(Instant::now() < deadline, "peers never got far enough");
+                for (me, (session, sim)) in peers.iter_mut().enumerate() {
+                    session.poll_remote_clients();
+                    if session.events().any(|e| matches!(e, GgrsEvent::DesyncDetected { .. })) {
+                        return true;
+                    }
+                    if session.current_state() != SessionState::Running {
+                        continue;
+                    }
+                    let tick = session.current_frame().max(0) as u32;
+                    session.add_local_input(me, input(me, tick)).unwrap();
+                    match session.advance_frame() {
+                        Ok(requests) => {
+                            fulfil_online(sim, requests);
+                        }
+                        Err(GgrsError::PredictionThreshold) => {}
+                        Err(e) => panic!("player {me}: {e}"),
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(1_000_000 / TICK_HZ as u64));
+            }
+            false
+        };
+        assert!(run(true), "a drifting peer should be caught");
+        assert!(!run(false), "agreeing peers should not be flagged");
     }
 }
