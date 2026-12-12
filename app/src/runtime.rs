@@ -1029,6 +1029,12 @@ pub trait CtxExt {
     /// now; its Behaviours `start` before their first update. `None` (and a
     /// warning) if there's no prefab at that path.
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId>;
+    /// Loads a prefab and the models, materials and textures it draws with
+    /// (nested prefabs included), so its first [`spawn`](Self::spawn)
+    /// doesn't stall a tick decoding them: call it from `start` for what a
+    /// level will spawn later (enemies, gibs, effects). Only the asset cache
+    /// changes, never the world, so it's safe online and in replays.
+    fn preload(&mut self, path: &str);
     /// Turns an object (and everything under it) on or off, like its
     /// `active` box: a menu panel, a pickup.
     fn set_active(&mut self, id: ObjectId, active: bool);
@@ -1580,6 +1586,19 @@ impl CtxExt for Ctx<'_> {
         }
     }
 
+    fn preload(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
+            warn_once(format!("ctx.preload: no prefab at {path:?}"));
+            return;
+        };
+        let Some(prefabs) = self.game.prefabs.0.clone() else { return };
+        match prefabs.with(db).template(Handle::new(guid)) {
+            Ok(template) => preload_scene_assets(db, &template.scene),
+            Err(e) => warn_once(format!("ctx.preload({path:?}): {e}")),
+        }
+    }
+
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId> {
         let db = self.assets()?;
         let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
@@ -2034,4 +2053,37 @@ impl Keyboard {
 #[cfg(test)]
 pub fn touching_for_tests(world: &World, id: ObjectId) -> Vec<ObjectId> {
     world.touching(id)
+}
+
+/// Decodes (in parallel) every model, material and texture `scene`'s mesh
+/// renderers and 3D particle systems use, into the asset cache.
+fn preload_scene_assets(db: &AssetDb, scene: &Scene) {
+    use reign::assets::{Material, Texture};
+    let mut meshes = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures: Vec<Handle<Texture>> = Vec::new();
+    for (_, m) in scene.iter::<crate::scene3d::MeshRenderer>() {
+        meshes.push(m.mesh);
+        materials.push(m.material);
+        materials.extend(m.materials.iter().copied());
+    }
+    for (_, p) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
+        textures.push(p.texture);
+    }
+    db.preload(meshes.iter().copied());
+    db.preload(materials.iter().copied());
+    let mut maps = |m: &Material| {
+        textures.extend([m.base_map, m.emission_map, m.normal_map, m.metallic_map, m.occlusion_map]);
+    };
+    for h in materials.iter().filter(|h| !h.is_none()) {
+        if let Ok(m) = db.load(*h) {
+            maps(&m);
+        }
+    }
+    for h in meshes.iter().filter(|h| !h.is_none()) {
+        if let Ok(mesh) = db.load(*h) {
+            mesh.materials.iter().for_each(&mut maps);
+        }
+    }
+    db.preload(textures);
 }
