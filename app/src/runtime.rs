@@ -684,7 +684,10 @@ pub fn tick_seats(
     let mut events = world.step_seats_with(inputs, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
         let loaded = match assets {
-            Some(db) => crate::player::load_scene(db, registry, &path),
+            Some(db) => match take_ready_scene(&path) {
+                Some(scene) => Ok(scene),
+                None => crate::player::load_scene(db, registry, &path),
+            },
             None => Err("the project's assets aren't loaded".to_owned()),
         };
         match loaded {
@@ -1051,6 +1054,13 @@ pub trait CtxExt {
     /// level will spawn later (enemies, gibs, effects). Only the asset cache
     /// changes, never the world, so it's safe online and in replays.
     fn preload(&mut self, path: &str);
+    /// Gets a scene ready ahead of [`load_scene`](Self::load_scene): reads
+    /// and stamps it, and decodes every model, material and texture it
+    /// draws with, on a thread of its own in the game's window (here and
+    /// now elsewhere), so walking into it later is a quick swap rather than
+    /// a stall. Call it when the way out opens. Only caches change, never
+    /// the world, so it's safe online and in replays.
+    fn preload_scene(&mut self, path: &str);
     /// Turns an object (and everything under it) on or off, like its
     /// `active` box: a menu panel, a pickup.
     fn set_active(&mut self, id: ObjectId, active: bool);
@@ -1649,6 +1659,47 @@ impl CtxExt for Ctx<'_> {
         }
     }
 
+    fn preload_scene(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(registry) = self.game.prefabs.0.as_ref().map(|p| p.registry().clone()) else { return };
+        if db.guid(path).is_none_or(|g| db.kind(g) != Some(AssetKind::Scene)) {
+            warn_once(format!("ctx.preload_scene: no scene at {path:?}"));
+            return;
+        }
+        {
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            if ready.iter().any(|(p, _)| p == path) {
+                return;
+            }
+            // Claimed now (with no scene yet), so it's only read once.
+            ready.push((path.to_owned(), None));
+        }
+        let path = path.to_owned();
+        let work = move |db: &AssetDb| {
+            let scene = crate::player::load_scene(db, &registry, &path);
+            if let Ok(scene) = &scene {
+                preload_scene_assets(db, scene);
+            }
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            match (scene, ready.iter_mut().find(|(p, _)| *p == path)) {
+                (Ok(scene), Some(slot)) => slot.1 = Some(scene),
+                (Err(e), _) => {
+                    log::warn!("ctx.preload_scene({path:?}): {e}");
+                    ready.retain(|(p, _)| *p != path);
+                }
+                _ => {}
+            }
+        };
+        // The game's window holds the database for the whole run, so a
+        // thread can borrow it; anywhere else it's done here and now.
+        match crate::DB.get().filter(|d| std::ptr::eq(*d, db)) {
+            Some(db) => {
+                std::thread::spawn(move || work(db));
+            }
+            None => work(db),
+        }
+    }
+
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId> {
         let db = self.assets()?;
         let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
@@ -2107,6 +2158,20 @@ pub fn touching_for_tests(world: &World, id: ObjectId) -> Vec<ObjectId> {
 
 /// Decodes (in parallel) every model, material and texture `scene`'s mesh
 /// renderers and 3D particle systems use, into the asset cache.
+/// Scenes [`Ctx::preload_scene`] has read (or is reading: `None`), by path.
+static READY_SCENES: std::sync::Mutex<Vec<(String, Option<Scene>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A scene [`Ctx::preload_scene`] finished reading, taken out; `None` if it
+/// isn't ready (then it's read now, as before). Any other ready scene is
+/// dropped: a scene is only kept ready until the next load.
+fn take_ready_scene(path: &str) -> Option<Scene> {
+    let mut ready = READY_SCENES.lock().expect("ready scenes");
+    let found = ready.iter().position(|(p, s)| p == path && s.is_some());
+    let scene = found.and_then(|i| ready.swap_remove(i).1);
+    ready.retain(|(_, s)| s.is_none());
+    scene
+}
+
 fn preload_scene_assets(db: &AssetDb, scene: &Scene) {
     use reign::assets::{Material, Texture};
     let mut meshes = Vec::new();
