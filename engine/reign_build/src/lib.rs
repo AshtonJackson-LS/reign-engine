@@ -99,6 +99,12 @@ pub fn generate(dir: &Path, mut seen: impl FnMut(&Path)) -> String {
         }
     }
 
+    // An online transport, in the crate's own modules (see `transport`).
+    let transport = match dir.parent().and_then(|src| transport(src, &mut seen)) {
+        Some(path) => format!("Some(<{path} as ::reign_engine::NetTransport>::connect)"),
+        None => "None".to_owned(),
+    };
+
     let closure = |arg: &str, body: &str| {
         if body.is_empty() { "|_| {}".to_owned() } else { format!("|{arg}| {{\n{body}        }}") }
     };
@@ -114,11 +120,78 @@ pub fn generate(dir: &Path, mut seen: impl FnMut(&Path)) -> String {
          \x20       project: Some(env!(\"CARGO_PKG_NAME\")),\n\
          \x20       register: {},\n\
          \x20       behaviours: {},\n\
+         \x20       transport: {transport},\n\
          \x20   }}\n\
          }}\n",
         closure("r", &register),
         closure("b", &behaviours),
     )
+}
+
+/// The path of the first type with `impl NetTransport for Type` in `lib.rs`
+/// or a file of `src/` that `lib.rs` declares a module (`mod steam;`), as
+/// the crate root names it (`steam::Steam`). `seen` is told about each file
+/// read.
+pub fn transport(src: &Path, mut seen: impl FnMut(&Path)) -> Option<String> {
+    let lib = src.join("lib.rs");
+    seen(&lib);
+    let root = strip_comments(&std::fs::read_to_string(&lib).ok()?);
+    if let Some(ty) = implementors(&root, "NetTransport").into_iter().next() {
+        return Some(ty);
+    }
+    for module in declared_modules(&root) {
+        let path = src.join(format!("{module}.rs"));
+        if !path.is_file() {
+            continue;
+        }
+        seen(&path);
+        let source = strip_comments(&std::fs::read_to_string(&path).unwrap_or_default());
+        if let Some(ty) = implementors(&source, "NetTransport").into_iter().next() {
+            return Some(format!("{module}::{ty}"));
+        }
+    }
+    None
+}
+
+/// `mod name;` declarations, in order.
+fn declared_modules(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("mod ") {
+        let before = rest[..at].chars().last();
+        rest = &rest[at + "mod ".len()..];
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let name: String =
+            rest.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let after = rest.trim_start()[name.len()..].trim_start();
+        if is_ident(&name) && after.starts_with(';') {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Types with an `impl Trait for Type` (or `impl path::Trait for Type`).
+fn implementors(code: &str, trait_name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut words = code.split_whitespace().peekable();
+    let mut last_impl = false;
+    while let Some(word) = words.next() {
+        let named = word == trait_name || word.ends_with(&format!("::{trait_name}"));
+        if named && last_impl && words.peek() == Some(&"for") {
+            words.next();
+            if let Some(ty) = words.next() {
+                let ty: String = ty.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if is_ident(&ty) {
+                    found.push(ty);
+                }
+            }
+        }
+        last_impl = word == "impl";
+    }
+    found
 }
 
 /// Finds component types and Behaviour impls in one file's source.
@@ -318,5 +391,32 @@ mod tests {
     fn no_components_still_generates() {
         let code = generate(Path::new("/definitely/not/here"), |_| {});
         assert!(code.contains("register: |_| {}"));
+        assert!(code.contains("transport: None,"));
+    }
+
+    #[test]
+    fn finds_a_transport_in_a_declared_module() {
+        let src = std::env::temp_dir().join(format!("reign-build-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("components")).unwrap();
+        std::fs::write(
+            src.join("lib.rs"),
+            "include!(\"x\");\npub mod music;\npub mod steam;\n// mod commented;\nmod inline { }\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("music.rs"), "// impl NetTransport for NotThis {}").unwrap();
+        std::fs::write(src.join("steam.rs"), "impl reign_engine::NetTransport for Steam {}").unwrap();
+        std::fs::write(src.join("loose.rs"), "impl NetTransport for Undeclared {}").unwrap();
+        let mut read = Vec::new();
+        let code = generate(&src.join("components"), |p| read.push(p.to_path_buf()));
+        assert!(
+            code.contains("transport: Some(<steam::Steam as ::reign_engine::NetTransport>::connect),"),
+            "{code}"
+        );
+        assert!(read.contains(&src.join("lib.rs")) && read.contains(&src.join("steam.rs")));
+        assert!(!read.contains(&src.join("loose.rs")));
+        std::fs::write(src.join("steam.rs"), "").unwrap();
+        assert!(generate(&src.join("components"), |_| {}).contains("transport: None,"));
+        let _ = std::fs::remove_dir_all(&src);
     }
 }

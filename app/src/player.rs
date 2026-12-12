@@ -182,19 +182,23 @@ impl Player {
             None => Play::Local(Box::new(world)),
             Some(args) => {
                 crate::seat::set_local_seat(args.seat as u8);
-                let session = match reign::net::connect::<NetSim>(args.port, &args.seats()) {
+                let session = match args.connect(scripts.transport) {
                     Ok(s) => s,
                     Err(e) => {
                         log::error!("can't start the online session: {e}");
                         std::process::exit(1);
                     }
                 };
-                log::info!(
-                    "seat {} on UDP port {}, waiting for {:?}",
-                    args.seat,
-                    args.port,
-                    args.peers
-                );
+                if args.names.is_empty() {
+                    log::info!(
+                        "seat {} on UDP port {}, waiting for {:?}",
+                        args.seat,
+                        args.port,
+                        args.peers
+                    );
+                } else {
+                    log::info!("seat {}, waiting for {:?}", args.seat, args.names);
+                }
                 Play::Net(Box::new(NetPlay::new(
                     session,
                     NetSim::new(world, runner.clone()),

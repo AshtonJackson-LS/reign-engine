@@ -29,11 +29,14 @@ pub struct Scripts {
     pub register: fn(&mut ComponentRegistry),
     /// Registers the project's Behaviours.
     pub behaviours: fn(&mut Behaviours<World>),
+    /// How an online game reaches peers that aren't UDP addresses: the
+    /// project's [`crate::NetTransport`], if it has one.
+    pub transport: Option<crate::net::Connect>,
 }
 
 impl Scripts {
     pub const fn none() -> Self {
-        Scripts { project: None, register: |_| {}, behaviours: |_| {} }
+        Scripts { project: None, register: |_| {}, behaviours: |_| {}, transport: None }
     }
 }
 

@@ -3703,6 +3703,7 @@ dependencies = [
 name = "reign_net"
 version = "0.3.0"
 dependencies = [
+ "bincode",
  "ggrs",
  "reign_core",
 ]
