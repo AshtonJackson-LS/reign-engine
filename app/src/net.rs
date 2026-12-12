@@ -171,7 +171,7 @@ impl NetPlay {
         }
         match self.session.advance_frame() {
             Ok(requests) => {
-                let n = reign::net::fulfil(&mut self.sim, requests);
+                let n = reign::net::fulfil_online(&mut self.sim, requests);
                 self.stats.simulated += n as u64;
                 if n > 1 {
                     self.stats.rollbacks += 1;
