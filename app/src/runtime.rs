@@ -700,6 +700,17 @@ pub fn tick_seats(
                     .collect();
                 world.enter(scene);
                 events.push(Event::SceneEntered { path, ui });
+                // The new scene's objects start now, not at the top of the
+                // next tick: the frame drawn in between would show them as
+                // saved, before any `start` had put them right (a player
+                // carried in through a door, say).
+                let started = Schedule::new()
+                    .then(Stage::Start)
+                    .then(Stage::Messages)
+                    .then(Stage::Commands)
+                    .run(behaviours, world, assets);
+                events.extend(started);
+                crate::components::update_cameras(&mut world.scene);
             }
             Err(e) => log::error!("load_scene({path:?}): {e}"),
         }
