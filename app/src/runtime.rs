@@ -700,15 +700,12 @@ pub fn tick_seats(
                     .collect();
                 world.enter(scene);
                 events.push(Event::SceneEntered { path, ui });
-                // The new scene's objects start now, not at the top of the
-                // next tick: the frame drawn in between would show them as
-                // saved, before any `start` had put them right (a player
-                // carried in through a door, say).
-                let started = Schedule::new()
-                    .then(Stage::Start)
-                    .then(Stage::Messages)
-                    .then(Stage::Commands)
-                    .run(behaviours, world, assets);
+                // The new scene's objects start now, with a paused tick (UI
+                // and `late_update` too, nothing moving), not at the top of
+                // the next tick: the frame drawn in between would show them
+                // as saved, before any `start` had put them right (a player
+                // carried in through a door, a menu not yet hidden).
+                let started = paused_schedule().run(behaviours, world, assets);
                 events.extend(started);
                 crate::components::update_cameras(&mut world.scene);
             }
