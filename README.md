@@ -62,6 +62,13 @@ impl Behaviour<World> for Coin {
 }
 ```
 
+Objects turn and stretch, and their children with them:
+`ctx.rotation(id)`, `ctx.set_rotation(id, degrees)` and `ctx.rotate(id,
+delta)` work in world degrees, clockwise on screen; `ctx.scale(id)` and
+`ctx.set_scale(id, scale)` are the object's own scale (`(1, 1)` is its own
+size, a negative axis mirrors it). Colliders grow with the scale, but boxes
+stay upright.
+
 Public fields show up in the Inspector. Behaviours get `start`,
 `fixed_update` (120 Hz), `late_update`, `on_message` and `gizmos`. The rules:
 no floats (use `Fx`, `FxVec2`, `FxVec3`), no `HashMap` (use `BTreeMap`), and

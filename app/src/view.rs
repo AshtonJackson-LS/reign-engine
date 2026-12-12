@@ -113,6 +113,28 @@ pub struct Frame {
     pub pivot: [i32; 2],
 }
 
+/// How an object's world rotation and scale turn and stretch the sprites
+/// it draws, about its position: presentation only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Degrees, clockwise on screen.
+    pub degrees: f32,
+    /// A negative axis mirrors.
+    pub scale: (f32, f32),
+}
+
+impl Look {
+    pub fn of(world: &reign::scene::WorldTransform) -> Look {
+        Look { degrees: world.rotation.to_f32(), scale: world.scale.to_f32() }
+    }
+
+    /// Turns and stretches the sprite queued last about `pivot` (world
+    /// pixels). Neither turned nor stretched, it's left exactly as queued.
+    pub fn turn(self, r: &mut Renderer, pivot: (f32, f32)) {
+        r.turn_sprite(self.degrees, self.scale, pivot);
+    }
+}
+
 /// The sprite an object shows right now: the frame its [`Animator`] is on,
 /// else the sprite its renderer names. An animation's frames come from
 /// the clip's own sheet: cell `n` of the clip's row in a sheet with a grid,
@@ -878,6 +900,7 @@ impl Sprites {
         text: &Text,
         (x, y): (f32, f32),
         size: f32,
+        look: Look,
     ) {
         let Ok(font) = db.load(text.font) else { return };
         let Some((tex, _)) = self.texture(r, db, font.texture) else { return };
@@ -899,6 +922,7 @@ impl Sprites {
                     }
                     let (gx, gy) = (left + column as f32 * w, y + oy + row as f32 * h);
                     r.sprite(tex, src.map(|v| v as f32), gx, gy, w, h, false, tint(color));
+                    look.turn(r, (x, y));
                 }
             }
         }
@@ -1771,7 +1795,9 @@ impl Sprites {
         }
         // What this machine's seat doesn't see (see crate::seat).
         let shown = |id: ObjectId| crate::seat::look(scene, id) != crate::seat::Look::Hide;
-        for (id, _) in scene.iter::<crate::particles3d::ParticleSystem3D>().filter(|(id, _)| shown(*id)) {
+        for (id, _) in
+            scene.iter::<crate::particles3d::ParticleSystem3D>().filter(|(id, _)| shown(*id))
+        {
             items.push((z(id), false, PARTICLES_3D, id));
         }
         for (id, _) in scene.iter::<crate::terrain::Terrain3D>() {
@@ -2119,11 +2145,15 @@ impl Sprites {
                     |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
                 crate::ui::draw::draw_world_canvas(r, db, scene, ui, id, &mut tex);
             }
-            let pos = scene.world_position(id);
+            let world = scene.world_transform(id);
+            let pos = world.position;
+            let look = Look::of(&world);
             // Behind its own object.
             if let Some(trail) = scene.get::<TrailRenderer>(id) {
                 trail::draw(r, trail, pos);
             }
+            // Tilemaps stay on their grid: they ignore rotation and scale,
+            // as their colliders do.
             if let Some(tm) = scene.get::<TilemapRenderer>(id) {
                 let at = (pos.x.round_px(), pos.y.round_px());
                 self.draw_tilemap(r, db, tm, at, view);
@@ -2137,6 +2167,7 @@ impl Sprites {
                 let (w, h) = (w as f32, h as f32);
                 let d = d as f32;
                 r.sprite(tex, [0.0, 0.0, w, h], x, y, w / d, h / d, t.flip_x, Color::WHITE);
+                look.turn(r, (x, y));
             }
             if let Some(sr) = scene.get::<SpriteRenderer>(id)
                 && let Some(frame) = current_frame(db, sr, scene.get::<Animator>(id))
@@ -2171,6 +2202,7 @@ impl Sprites {
                     }
                     r.sway_sprite(lean);
                 }
+                look.turn(r, (x, y));
             }
             if let Some(text) = scene.get::<Text>(id) {
                 // Screen text counts from the view's corner, wherever the
@@ -2183,7 +2215,7 @@ impl Sprites {
                 } else {
                     (x.round(), y.round())
                 };
-                self.draw_text(r, db, text, at, 1.0 / zoom);
+                self.draw_text(r, db, text, at, 1.0 / zoom, look);
             }
         }
         r.set_sprite_depth(None);

@@ -29,6 +29,16 @@
 //! Circles roll: a circle resting on a corner, another circle or a slope
 //! slides off it, downhill, rather than balancing there.
 //!
+//! Colliders stretch with their object's world scale (a circle by its
+//! larger axis), and their offsets turn with it, but boxes stay upright:
+//! a box turned a quarter turn swaps its width and height, and other angles
+//! don't turn it. Tilemap colliders ignore rotation and scale.
+//!
+//! Moving bodies only test the colliders near them: a grid of 64-pixel
+//! cells (see `physics_broad.rs`) finds what each body could reach this
+//! tick, and what each collider could touch afterwards, so a scene's cost
+//! grows with how crowded it is, not with its size.
+//!
 //! Dynamic bodies move in object-id order, each seeing the others where
 //! they already are this tick, so stacks settle the same way every time.
 //!
@@ -41,15 +51,20 @@
 //! the floor rises to the right in `/` and to the left in `\`, and bodies
 //! walk up and down them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use reign::assets::{Handle, Tilemap};
 use reign::core::{Fx, FxVec2, TICK_HZ};
-use reign::scene::{Bounds, Component, ObjectId, Reflect, Scene};
+use reign::scene::{Bounds, Component, ObjectId, Reflect, Scene, WorldTransform};
 use serde::{Deserialize, Serialize};
 
 use crate::DB;
 use crate::components::TilemapRenderer;
+
+#[path = "physics_broad.rs"]
+mod broad;
+use broad::Broad;
 
 /// A tilemap cell's width and height in world pixels.
 pub const TILE: i32 = reign::physics::TILE;
@@ -799,15 +814,19 @@ fn shapes(scene: &Scene, fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>) ->
         body.and_then(|b| scene.get::<Rigidbody>(b))
             .is_some_and(|b| b.body_type != BodyType::Static)
     };
-    let centre = |id: ObjectId, offset: [i16; 2]| {
-        let p = scene.world_position(id);
-        (p.x.round_px() + offset[0] as i32, p.y.round_px() + offset[1] as i32)
+    // The offset turns and stretches with the object, so the collider
+    // stays where it is on the sprite.
+    let centre = |world: &WorldTransform, offset: [i16; 2]| {
+        let p = world.to_world(FxVec2::from_px(offset[0] as i32, offset[1] as i32));
+        (p.x.round_px(), p.y.round_px())
     };
     let boxes = scene.iter::<BoxCollider>().map(|(id, c)| {
+        let world = scene.world_transform(id);
         let fitted = fit(scene, id).unwrap_or(DEFAULT_SIZE);
         let w = if c.size[0] > 0 { c.size[0] as i32 } else { fitted[0] };
         let h = if c.size[1] > 0 { c.size[1] as i32 } else { fitted[1] };
-        let (x, y) = centre(id, c.offset);
+        let [w, h] = scaled_box([w, h], &world);
+        let (x, y) = centre(&world, c.offset);
         let body = body_of(scene, id);
         Shape {
             id,
@@ -822,13 +841,15 @@ fn shapes(scene: &Scene, fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>) ->
         }
     });
     let circles = scene.iter::<CircleCollider>().map(|(id, c)| {
+        let world = scene.world_transform(id);
         let r = if c.radius > 0 {
             c.radius as i32
         } else {
             let [w, h] = fit(scene, id).unwrap_or(DEFAULT_SIZE);
             w.min(h) / 2
         };
-        let (x, y) = centre(id, c.offset);
+        let r = scaled_radius(r, world.scale);
+        let (x, y) = centre(&world, c.offset);
         let body = body_of(scene, id);
         Shape {
             id,
@@ -843,6 +864,28 @@ fn shapes(scene: &Scene, fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>) ->
         }
     });
     boxes.chain(circles).collect()
+}
+
+/// A box collider's size `[w, h]` in world pixels on an object with this
+/// world transform: stretched by its scale (a mirroring negative scale
+/// counts as positive), and with width and height swapped when it's turned
+/// a quarter or three quarters of the way round. Boxes stay upright: other
+/// rotations don't turn them.
+pub fn scaled_box([w, h]: [i32; 2], world: &WorldTransform) -> [i32; 2] {
+    let stretch = |v: i32, s: Fx| (Fx::from_px(v) * s.abs()).round_px();
+    let (w, h) = (stretch(w, world.scale.x), stretch(h, world.scale.y));
+    let quarter = Fx::from_px(90).raw();
+    let r = world.rotation.raw();
+    if r % quarter == 0 && (r / quarter) % 2 != 0 { [h, w] } else { [w, h] }
+}
+
+/// A circle collider's radius in world pixels on an object with this
+/// scale: stretched by the larger of its two axes.
+pub fn scaled_radius(r: i32, scale: FxVec2) -> i32 {
+    if scale == FxVec2::ONE {
+        return r;
+    }
+    (Fx::from_px(r) * scale.x.abs().max(scale.y.abs())).round_px()
 }
 
 /// Every active box collider's box. `fit` gives an object's sprite size,
@@ -880,7 +923,7 @@ pub fn circle_colliders(
 /// overlapping anything. At least one of each pair has a moving Rigidbody,
 /// so scenery never reports touching scenery, and a body's own colliders
 /// never touch each other.
-fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
+fn contacts(shapes: &[Shape], grids: &[Grid], broad: bool) -> Vec<Contact> {
     let mut out = Vec::new();
     for g in grids {
         for s in shapes {
@@ -894,8 +937,15 @@ fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
             }
         }
     }
+    // Touching edge to edge counts, so a pixel round each box.
+    let cells = Broad::new(shapes.iter().map(|s| broad::grown(s.geom.bounds(), 1)));
     for (i, a) in shapes.iter().enumerate() {
-        for b in &shapes[i + 1..] {
+        let near = if broad {
+            cells.near(broad::grown(a.geom.bounds(), 1))
+        } else {
+            (0..shapes.len()).collect()
+        };
+        for b in near.iter().filter(|&&j| j > i).map(|&j| &shapes[j]) {
             if !(a.moves || b.moves) || !a.interacts(b) || a.same_body(b) {
                 continue;
             }
@@ -921,24 +971,32 @@ fn contacts(shapes: &[Shape], grids: &[Grid]) -> Vec<Contact> {
     out
 }
 
-/// Calls `found` with the surface of everything that stops body `id`'s
-/// colliders (`mine`) moving by (`dx`, `dy`), and which side of it the
+/// The body being moved: its colliders, and every collider they could
+/// meet this tick (from the broad phase).
+struct Mover<'a> {
+    id: ObjectId,
+    mine: &'a [usize],
+    near: &'a [usize],
+}
+
+/// Calls `found` with the surface of everything that stops `me`'s
+/// colliders moving by (`dx`, `dy`), and which side of it the
 /// collider is on (see [`Geom::side_of`]). Only things a collider isn't
 /// already inside stop it, so overlapping objects can separate; triggers,
 /// other layers and the body's own colliders never do.
 fn blockers(
     shapes: &[Shape],
     grids: &[Grid],
-    mine: &[usize],
-    id: ObjectId,
+    me: &Mover,
     (dx, dy): (i32, i32),
     drop: bool,
     found: &mut impl FnMut(Surface, i32),
 ) {
-    for &i in mine {
+    let id = me.id;
+    for &i in me.mine {
         let m = &shapes[i];
         let (now, next) = (m.geom, m.geom.moved(dx, dy));
-        for s in shapes {
+        for s in me.near.iter().map(|&j| &shapes[j]) {
             if s.body == Some(id) || !s.blocks(m) {
                 continue;
             }
@@ -962,18 +1020,17 @@ fn blockers(
     }
 }
 
-/// What stops body `id` moving by `d`, if anything: the meeting surfaces'
+/// What stops body `me` moving by `d`, if anything: the meeting surfaces'
 /// largest friction and bounciness.
 fn blocker(
     shapes: &[Shape],
     grids: &[Grid],
-    mine: &[usize],
-    id: ObjectId,
+    me: &Mover,
     d: (i32, i32),
     drop: bool,
 ) -> Option<Surface> {
     let mut out: Option<Surface> = None;
-    blockers(shapes, grids, mine, id, d, drop, &mut |s, _| {
+    blockers(shapes, grids, me, d, drop, &mut |s, _| {
         out = Some(out.map_or(s, |o| o.max(s)));
     });
     out
@@ -981,9 +1038,9 @@ fn blocker(
 
 /// Which way a body with circles rolls when it can't move one pixel down:
 /// away from everything it rests on, if that's all on one side.
-fn roll(shapes: &[Shape], grids: &[Grid], mine: &[usize], id: ObjectId, drop: bool) -> Option<i32> {
+fn roll(shapes: &[Shape], grids: &[Grid], me: &Mover, drop: bool) -> Option<i32> {
     let (mut left, mut right, mut flat) = (false, false, false);
-    blockers(shapes, grids, mine, id, (0, 1), drop, &mut |_, side| match side {
+    blockers(shapes, grids, me, (0, 1), drop, &mut |_, side| match side {
         -1 => left = true,
         1 => right = true,
         _ => flat = true,
@@ -1034,6 +1091,17 @@ pub fn step_with(
     fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>,
     tilemaps: &impl TilemapSource,
 ) -> Vec<Contact> {
+    step_checked(scene, fit, tilemaps, true)
+}
+
+/// [`step_with`]; with `broad` false, every collider is tested against
+/// every other, to check the broad phase leaves nothing out.
+fn step_checked(
+    scene: &mut Scene,
+    fit: &impl Fn(&Scene, ObjectId) -> Option<[i32; 2]>,
+    tilemaps: &impl TilemapSource,
+    broad: bool,
+) -> Vec<Contact> {
     let mut shapes = shapes(scene, fit);
     let mut grids = grids(scene, tilemaps);
     let bodies: Vec<(ObjectId, Rigidbody)> =
@@ -1042,8 +1110,28 @@ pub fn step_with(
     let any_friction = shapes.iter().any(|s| s.surface.friction > 0)
         || grids.iter().any(|g| g.surface.friction > 0);
 
+    // Each body's colliders, and how far they could move this tick.
+    let mut owned: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (i, s) in shapes.iter().enumerate() {
+        if let Some(b) = s.body {
+            owned.entry(b).or_default().push(i);
+        }
+    }
+    let reaches: BTreeMap<ObjectId, i32> =
+        bodies.iter().map(|(id, b)| (*id, broad::reach(b, GRAVITY))).collect();
+    let reach_of = |s: &Shape| s.body.and_then(|b| reaches.get(&b).copied()).unwrap_or(0);
+    let cells = Broad::new(shapes.iter().map(|s| broad::grown(s.geom.bounds(), reach_of(s))));
+
     for (id, mut body) in bodies {
-        let mine: Vec<usize> = (0..shapes.len()).filter(|&i| shapes[i].body == Some(id)).collect();
+        let mine = owned.remove(&id).unwrap_or_default();
+        // Everything this body's colliders could meet this tick.
+        let near = match mine.iter().map(|&i| shapes[i].geom.bounds()).reduce(union) {
+            _ if body.body_type != BodyType::Dynamic => Vec::new(),
+            Some(r) if broad => cells.near(broad::grown(r, reaches[&id])),
+            Some(_) => (0..shapes.len()).collect(),
+            None => Vec::new(),
+        };
+        let me = Mover { id, mine: &mine, near: &near };
         match body.body_type {
             BodyType::Static => continue,
             BodyType::Kinematic => {
@@ -1076,7 +1164,7 @@ pub fn step_with(
         if falls
             && body.velocity.x != Fx::ZERO
             && (own.friction > 0 || any_friction)
-            && let Some(under) = blocker(&shapes, &grids, &mine, id, (0, 1), drop)
+            && let Some(under) = blocker(&shapes, &grids, &me, (0, 1), drop)
         {
             let grip = own.friction.max(under.friction) as i32;
             if grip > 0 {
@@ -1110,7 +1198,7 @@ pub fn step_with(
                 let mut crept = false;
                 while hit.is_none() && (done < pixels.abs() || probe) {
                     let (dx, dy) = along(step);
-                    let Some(surface) = blocker(&shapes, &grids, &mine, id, (dx, dy), drop) else {
+                    let Some(surface) = blocker(&shapes, &grids, &me, (dx, dy), drop) else {
                         if probe {
                             break;
                         }
@@ -1127,13 +1215,12 @@ pub fn step_with(
                         {
                             // Down onto it, by at most two pixels.
                             let mut fell = 0;
-                            while fell < 2
-                                && blocker(&shapes, &grids, &mine, id, (0, 1), drop).is_none()
+                            while fell < 2 && blocker(&shapes, &grids, &me, (0, 1), drop).is_none()
                             {
                                 shift(&mut shapes, &mine, 0, 1);
                                 fell += 1;
                             }
-                            if blocker(&shapes, &grids, &mine, id, (0, 1), drop).is_some() {
+                            if blocker(&shapes, &grids, &me, (0, 1), drop).is_some() {
                                 aside += fell;
                             } else {
                                 shift(&mut shapes, &mine, 0, -fell);
@@ -1146,7 +1233,7 @@ pub fn step_with(
                     let climb =
                         if axis == 0 && falls && slope_near(&shapes, &grids, &mine, id, step, 1) {
                             (1..=2).find(|&up| {
-                                blocker(&shapes, &grids, &mine, id, (step, -up), drop).is_none()
+                                blocker(&shapes, &grids, &me, (step, -up), drop).is_none()
                             })
                         } else {
                             None
@@ -1164,7 +1251,7 @@ pub fn step_with(
                     if axis == 1
                         && step > 0
                         && rolls
-                        && let Some(side) = roll(&shapes, &grids, &mine, id, drop)
+                        && let Some(side) = roll(&shapes, &grids, &me, drop)
                     {
                         if body.velocity.x.signum() == -side {
                             // Heading uphill: it stays on the ground, and
@@ -1174,7 +1261,7 @@ pub fn step_with(
                             hit = Some(surface);
                             break;
                         }
-                        if blocker(&shapes, &grids, &mine, id, (side, 1), drop).is_none() {
+                        if blocker(&shapes, &grids, &me, (side, 1), drop).is_none() {
                             shift(&mut shapes, &mine, side, 1);
                             moved += 1;
                             aside += side;
@@ -1183,8 +1270,7 @@ pub fn step_with(
                             probe = false;
                             continue;
                         }
-                        if !crept && blocker(&shapes, &grids, &mine, id, (side, 0), drop).is_none()
-                        {
+                        if !crept && blocker(&shapes, &grids, &me, (side, 0), drop).is_none() {
                             // Perched near the top of a curve: ease over.
                             shift(&mut shapes, &mine, side, 0);
                             aside += side;
@@ -1242,7 +1328,15 @@ pub fn step_with(
             rb.drop_through = body.drop_through;
         }
     }
-    contacts(&shapes, &grids)
+    contacts(&shapes, &grids, broad)
+}
+
+/// The smallest box holding both.
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    Rect { x, y, w: right - x, h: bottom - y }
 }
 
 #[cfg(test)]
@@ -1280,6 +1374,34 @@ mod tests {
         for _ in 0..ticks {
             step(scene, &fit16);
         }
+    }
+
+    #[test]
+    fn colliders_stretch_and_their_offsets_turn_with_the_object() {
+        let mut scene = Scene::new();
+        let parent = scene.spawn("Parent");
+        let t = scene.transform_mut(parent).unwrap();
+        t.position = FxVec2::from_px(100, 50);
+        t.scale = FxVec2::from_px(2, 2);
+        let wall = scene.spawn_child(parent, "Wall");
+        let t = scene.transform_mut(wall).unwrap();
+        t.rotation = Fx::from_px(90);
+        t.scale = FxVec2::new(Fx::ONE, Fx::from_px(-3));
+        scene.insert(wall, BoxCollider { offset: [5, 0], ..BoxCollider::sized(10, 4) });
+        let ball = scene.spawn_child(parent, "Ball");
+        scene.transform_mut(ball).unwrap().scale = FxVec2::new(Fx::from_subpx(0, 128), Fx::ONE);
+        scene.insert(ball, CircleCollider::radius(6));
+        // The wall is 10 x 4, stretched to 20 x 24 (the negative scale
+        // counts as positive), then turned a quarter: 24 wide, 20 tall. Its
+        // offset of 5 along its own x points down after the turn, doubled.
+        let boxes = colliders(&scene, &fit16);
+        assert_eq!(boxes, [(wall, Rect { x: 88, y: 50, w: 24, h: 20 })]);
+        // The ball's radius grows by its larger axis: 2 from the parent.
+        assert_eq!(circle_colliders(&scene, &fit16), [(ball, [100, 50], 12)]);
+        // Nothing turned or stretched: sizes as they always were.
+        let mut plain = Scene::new();
+        let b = crate_at(&mut plain, 3, 4);
+        assert_eq!(colliders(&plain, &fit16), [(b, Rect { x: -5, y: -4, w: 16, h: 16 })]);
     }
 
     #[test]

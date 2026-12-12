@@ -165,6 +165,32 @@ impl Behaviour<World> for Walker {
     }
 }
 
+/// Turns its object a degree a tick and grows it a 1/256 a tick, through
+/// the script calls, and writes down what they read back. Keeps `upright`
+/// level in the world with `ctx.set_rotation`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
+#[serde(default)]
+struct Spinner {
+    rotation: Fx,
+    scale: FxVec2,
+    upright: Option<ObjectId>,
+}
+
+impl Behaviour<World> for Spinner {
+    fn fixed_update(ctx: &mut Ctx, me: ObjectId) {
+        ctx.rotate(me, Fx::ONE);
+        let grown = ctx.scale(me) + FxVec2::new(Fx::from_raw(1), Fx::from_raw(1));
+        ctx.set_scale(me, grown);
+        let (rotation, scale) = (ctx.rotation(me), ctx.scale(me));
+        if let Some(upright) = ctx.get::<Spinner>(me).and_then(|s| s.upright) {
+            ctx.set_rotation(upright, Fx::ZERO);
+        }
+        if let Some(s) = ctx.get_mut::<Spinner>(me) {
+            (s.rotation, s.scale) = (rotation, scale);
+        }
+    }
+}
+
 /// A project on disk with its assets open, and what plays it.
 struct Game {
     project: Project,
@@ -194,6 +220,7 @@ impl Game {
             .register::<Bullet>()
             .register::<Sparker>()
             .register::<Walker>()
+            .register::<Spinner>()
             .register::<Keeper>();
         let mut behaviours = Behaviours::new();
         register_builtin_behaviours(&mut behaviours);
@@ -205,6 +232,7 @@ impl Game {
             .behaviour::<Bullet>()
             .behaviour::<Sparker>()
             .behaviour::<Walker>()
+            .behaviour::<Spinner>()
             .behaviour::<Keeper>();
         Game { project, db, registry, behaviours, schedule: schedule() }
     }
@@ -1068,4 +1096,41 @@ fn light_fields(text: &str) -> String {
         }
     }
     panic!("unbalanced scene text");
+}
+
+#[test]
+fn scripts_turn_and_stretch_objects_and_children_follow_the_same_way_every_time() {
+    let game = Game::new("spin", &[]);
+    let play = || {
+        let mut scene = Scene::new();
+        let arm = scene.spawn("Arm");
+        scene.transform_mut(arm).unwrap().position = FxVec2::from_px(100, 100);
+        let hand = scene.spawn_child(arm, "Hand");
+        scene.transform_mut(hand).unwrap().position = FxVec2::from_px(20, 0);
+        scene.insert(hand, BoxCollider::sized(4, 4));
+        let flag = scene.spawn_child(arm, "Flag");
+        scene.insert(arm, Spinner { upright: Some(flag), ..Spinner::default() });
+        let mut world = World::new(scene);
+        game.run(&mut world, 90);
+        (world, arm, hand, flag)
+    };
+    let (world, arm, hand, flag) = play();
+    let s = world.scene.get::<Spinner>(arm).unwrap();
+    assert_eq!(s.rotation, Fx::from_px(90));
+    assert_eq!(s.scale, FxVec2::new(Fx::from_subpx(1, 90), Fx::from_subpx(1, 90)));
+    // The hand was 20 along the arm's x: a quarter turn later it hangs
+    // below, a little further out as the arm grew.
+    let at = world.scene.world_position(hand);
+    assert_eq!(at.x, Fx::from_px(100));
+    assert_eq!(at.y, Fx::from_px(100) + Fx::from_px(20) * s.scale.y);
+    assert_eq!(world.scene.world_rotation(hand), Fx::from_px(90));
+    // set_rotation is in the world: the flag stays level by undoing its
+    // parent's turn.
+    assert_eq!(world.scene.world_rotation(flag), Fx::ZERO);
+    assert_eq!(world.scene.transform(flag).unwrap().rotation, Fx::from_px(-90));
+    // The hand's collider is where the hand is.
+    let boxes = crate::physics::colliders(&world.scene, &|_, _| None);
+    assert_eq!(boxes.len(), 1);
+    assert_eq!((boxes[0].1.x + boxes[0].1.w / 2, boxes[0].1.y + boxes[0].1.h / 2), (100, 127));
+    assert_eq!(play().0, play().0, "the same every time");
 }

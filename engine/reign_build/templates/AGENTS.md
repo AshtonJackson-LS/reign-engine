@@ -169,6 +169,9 @@ A scene is RON. Objects are listed parents before children.
   A prefab instance gets its prefab root's tag.
 - Positions are in pixels. The view is 640 by 360. **y grows downwards.**
 - Higher `z` draws on top.
+- A transform can also turn and stretch: `transform: (position: (x: "0", y: "0"),
+  rotation: "45", scale: (x: "2", y: "2"))`. Rotation is degrees, clockwise on
+  screen; children turn and stretch with their parent.
 - Assets are named by GUID (32 hex digits), from `--describe`'s `assets`
   list or the asset's `.meta` file. `524549474e0053484150455300000002` is the
   built-in shapes sheet: sprites `square`, `circle`, `triangle`, `diamond`,
@@ -355,6 +358,8 @@ What a script can call (`ctx` is the `&mut Ctx`):
 | --- | --- |
 | `ctx.get::<T>(id)`, `ctx.get_mut::<T>(id)` | A component on an object |
 | `ctx.position(id)`, `ctx.set_position(id, at)`, `ctx.translate(id, delta)` | World position, in pixels |
+| `ctx.rotation(id)`, `ctx.set_rotation(id, degrees)`, `ctx.rotate(id, delta)` | World rotation in degrees (`Fx`), clockwise on screen; children turn with it |
+| `ctx.scale(id)`, `ctx.set_scale(id, scale)` | The object's own scale (`FxVec2`, `(1, 1)` is its own size, negative mirrors); children and colliders stretch with it, boxes stay upright |
 | `ctx.axis_x()`, `ctx.axis_y()` | -1, 0 or 1 from the Left/Right and Up/Down actions |
 | `ctx.action("Jump")`, `ctx.action_pressed("Jump")` | Held; went down this tick |
 | `ctx.action_buffered("Jump", 12)`, `ctx.consume_action("Jump")` | Pressed in the last 12 ticks; use it up |

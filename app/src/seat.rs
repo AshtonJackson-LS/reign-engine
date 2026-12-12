@@ -121,7 +121,9 @@ pub fn look(scene: &Scene, id: ObjectId) -> Look {
     let (Some(seat), Some(view)) = (seat, view) else { return Look::Draw };
     let owner = seat == local_seat();
     match (view, owner) {
-        (SeatShow::OwnerOnly, true) | (SeatShow::OthersOnly, false) | (SeatShow::ShadowForOwner, false) => Look::Draw,
+        (SeatShow::OwnerOnly, true)
+        | (SeatShow::OthersOnly, false)
+        | (SeatShow::ShadowForOwner, false) => Look::Draw,
         (SeatShow::ShadowForOwner, true) => Look::Shadow,
         _ => Look::Hide,
     }

@@ -885,6 +885,22 @@ pub trait CtxExt {
     fn set_position(&mut self, id: ObjectId, at: FxVec2);
     /// Moves an object by `delta` pixels.
     fn translate(&mut self, id: ObjectId, delta: FxVec2);
+    /// How far an object is turned in the world, in degrees clockwise on
+    /// screen: its own rotation plus its parents'.
+    fn rotation(&self, id: ObjectId) -> Fx;
+    /// Turns an object to `degrees` in the world (clockwise on screen). Its
+    /// own rotation is kept in (-180, 180], so 270 becomes -90.
+    fn set_rotation(&mut self, id: ObjectId, degrees: Fx);
+    /// Turns an object `delta` degrees further, clockwise on screen:
+    /// `ctx.rotate(me, Fx::from_px(90) / TICKS_PER_SECOND as i32)` spins it a
+    /// quarter turn a second. Its children turn with it.
+    fn rotate(&mut self, id: ObjectId, delta: Fx);
+    /// An object's own scale (Unity's `localScale`): (1, 1) is its own size,
+    /// and a negative axis mirrors it. Its children stretch with it.
+    fn scale(&self, id: ObjectId) -> FxVec2;
+    /// Sets an object's own scale: `ctx.set_scale(me, FxVec2::from_px(2, 2))`
+    /// draws it twice the size, and its colliders grow with it.
+    fn set_scale(&mut self, id: ObjectId, scale: FxVec2);
     /// What this object is touching right now: solid contacts and trigger
     /// overlaps, by object id.
     fn touching(&self, id: ObjectId) -> Vec<ObjectId>;
@@ -1259,6 +1275,34 @@ impl CtxExt for Ctx<'_> {
         self.set_position(id, at);
     }
 
+    fn rotation(&self, id: ObjectId) -> Fx {
+        self.game.scene.world_rotation(id)
+    }
+
+    fn set_rotation(&mut self, id: ObjectId, degrees: Fx) {
+        let scene = &mut self.game.scene;
+        let parent = scene.parent(id).map(|p| scene.world_transform(p)).unwrap_or_default();
+        if let Some(t) = scene.transform_mut(id) {
+            t.rotation = parent.local_rotation(degrees).wrap_deg();
+        }
+    }
+
+    fn rotate(&mut self, id: ObjectId, delta: Fx) {
+        if let Some(t) = self.game.scene.transform_mut(id) {
+            t.rotation = (t.rotation + delta).wrap_deg();
+        }
+    }
+
+    fn scale(&self, id: ObjectId) -> FxVec2 {
+        self.game.scene.transform(id).map_or(FxVec2::ONE, |t| t.scale)
+    }
+
+    fn set_scale(&mut self, id: ObjectId, scale: FxVec2) {
+        if let Some(t) = self.game.scene.transform_mut(id) {
+            t.scale = scale;
+        }
+    }
+
     fn touching(&self, id: ObjectId) -> Vec<ObjectId> {
         self.game.touching(id)
     }
@@ -1304,12 +1348,16 @@ impl CtxExt for Ctx<'_> {
 
     fn seat_action(&self, seat: u8, name: &str) -> bool {
         let button = crate::input::button(name);
-        self.game.seat_input(seat as usize).is_some_and(|i| button.is_some_and(|b| i.frame().held(b)))
+        self.game
+            .seat_input(seat as usize)
+            .is_some_and(|i| button.is_some_and(|b| i.frame().held(b)))
     }
 
     fn seat_action_pressed(&self, seat: u8, name: &str) -> bool {
         let button = crate::input::button(name);
-        self.game.seat_input(seat as usize).is_some_and(|i| button.is_some_and(|b| i.just_pressed(b)))
+        self.game
+            .seat_input(seat as usize)
+            .is_some_and(|i| button.is_some_and(|b| i.just_pressed(b)))
     }
 
     fn action(&self, name: &str) -> bool {
@@ -1552,8 +1600,10 @@ impl CtxExt for Ctx<'_> {
         let scene = &self.game.scene;
         let all = scene.walk();
         if let Some(root) = self.current().and_then(|c| crate::seat::seat_root(scene, c))
-            && let Some(id) =
-                all.iter().copied().find(|&id| self.has_tag(id, tag) && crate::seat::is_under(scene, id, root))
+            && let Some(id) = all
+                .iter()
+                .copied()
+                .find(|&id| self.has_tag(id, tag) && crate::seat::is_under(scene, id, root))
         {
             return Some(id);
         }

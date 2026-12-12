@@ -46,20 +46,20 @@ pub mod icon;
 mod input;
 mod lod;
 pub mod navmesh;
+pub mod net;
 pub mod ocean;
 pub mod ocean_spray;
 mod particles;
 mod particles3d;
 pub mod physics;
 pub mod physics3d;
-pub mod net;
 mod player;
 mod project_settings;
 mod runtime;
 pub mod scene3d;
 pub mod scene_edit;
-pub mod seat;
 mod script3d;
+pub mod seat;
 mod settings;
 mod starter;
 pub mod terrain;
@@ -130,6 +130,7 @@ pub mod prelude {
         BoxCollider3D, CapsuleAxis, CapsuleCollider3D, Joint3D, JointKind, MoveResult3D,
         RaycastHit3D, Rigidbody3D, SphereCollider3D,
     };
+    pub use crate::seat::{PlayerSeat, SeatShow, SeatView};
     pub use crate::ui::{
         ButtonAction, Canvas, ContentSizeFitter, FitMode, GridLayout, HorizontalLayout, Padding,
         RectTransform, RenderMode, ScaleMode, Tints, UiAlign, UiButton, UiImage, UiScreen,
@@ -152,7 +153,6 @@ pub mod prelude {
         Clouds, DayNightCycle, Foliage2D, FoliageBender, SwayPreset, WindMode, WindSway, WindZone,
     };
     pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
-    pub use crate::seat::{PlayerSeat, SeatShow, SeatView};
 }
 
 const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
@@ -341,8 +341,10 @@ pub fn run(scripts: Scripts) {
             }
             "--record" => {
                 let Some(dir) = args.next() else {
-                    eprintln!("--record needs a folder for the frames
-{USAGE}");
+                    eprintln!(
+                        "--record needs a folder for the frames
+{USAGE}"
+                    );
                     std::process::exit(2);
                 };
                 let every = multi.record.as_ref().map_or(2, |r| r.1);
@@ -350,8 +352,10 @@ pub fn run(scripts: Scripts) {
             }
             "--record-every" => {
                 let Some(n) = args.next().and_then(|s| s.parse::<u64>().ok()) else {
-                    eprintln!("--record-every needs a number of ticks
-{USAGE}");
+                    eprintln!(
+                        "--record-every needs a number of ticks
+{USAGE}"
+                    );
                     std::process::exit(2);
                 };
                 let dir = multi.record.take().map(|r| r.0).unwrap_or_default();
@@ -359,16 +363,20 @@ pub fn run(scripts: Scripts) {
             }
             "--record-from" => {
                 let Some(n) = args.next().and_then(|s| s.parse::<u64>().ok()) else {
-                    eprintln!("--record-from needs a tick
-{USAGE}");
+                    eprintln!(
+                        "--record-from needs a tick
+{USAGE}"
+                    );
                     std::process::exit(2);
                 };
                 multi.record_from = n;
             }
             "--view-seat" => {
                 let Some(n) = args.next().and_then(|s| s.parse::<u8>().ok()) else {
-                    eprintln!("--view-seat needs a seat number
-{USAGE}");
+                    eprintln!(
+                        "--view-seat needs a seat number
+{USAGE}"
+                    );
                     std::process::exit(2);
                 };
                 multi.view_seat = Some(n);
@@ -493,7 +501,7 @@ pub fn run(scripts: Scripts) {
                 watch: sim_watch,
                 screenshot: screenshot.map(|path| headless::Screenshot { path, size: shot_size }),
                 bench: bench.map(|frames| headless::Bench { frames, size: shot_size }),
-                multi,
+                multi: Box::new(multi),
             },
         };
         std::process::exit(headless::run(command, db, &scripts, &project.root));

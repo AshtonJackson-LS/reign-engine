@@ -12,6 +12,7 @@ reign_assets.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 log.workspace = true
+pollster = { workspace = true, optional = true }
 
 [dev-dependencies]
 pollster.workspace = true
@@ -19,4 +20,4 @@ pollster.workspace = true
 [features]
 # Lets a host draw the window itself: offscreen frames, device and queue
 # access, and a present hook. The editor uses it; games don't need it.
-hooks = []
+hooks = ["dep:pollster"]

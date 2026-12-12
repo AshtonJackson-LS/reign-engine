@@ -28,8 +28,18 @@ the fixed tick, that reads and writes components through simple queries.
   `Transform`, a parent and ordered children, and `dont_save` (made at
   runtime, never written to scene files).
 - **`Transform`**: built into every object. A local `position: FxVec2`, a
-  `z` draw order and `flip_x`/`flip_y`. World positions add up the parent
-  chain (`Scene::world_position`). There is no rotation or scale.
+  `z` draw order, `flip_x`/`flip_y`, a `rotation: Fx` in degrees (clockwise
+  on screen, since y grows downwards) and a `scale: FxVec2` (default
+  `(1, 1)`; a negative axis mirrors). A child's position is stretched by
+  its parent's scale, turned by its rotation, then added to its position,
+  up the chain (`Scene::world_position`, `Scene::world_transform`); world
+  rotations add (subtract under a mirroring parent) and world scales
+  multiply, as Unity's `lossyScale` does (no shear). Scene files leave
+  rotation and scale out while they're the default, and so does the
+  state hash, so older scenes load and hash as before. Sprites, images and
+  world text draw turned and stretched; box and circle colliders stretch,
+  but boxes stay upright (a quarter turn swaps their sides); tilemaps
+  ignore both.
 - **Components**: plain structs, stored per type and sorted by object id, so
   iteration order never depends on the order of spawns and despawns.
 

@@ -163,19 +163,14 @@ pub struct Player {
 /// Who the world is played by.
 enum Play {
     /// This machine alone.
-    Local(World),
+    Local(Box<World>),
     /// Online, with rollback (see [`crate::net`]).
     Net(Box<NetPlay>),
 }
 
 impl Player {
     /// The game, online when `net` says where this machine sits.
-    pub fn new(
-        scripts: &Scripts,
-        scene: Scene,
-        background: [u8; 3],
-        net: Option<NetArgs>,
-    ) -> Self {
+    pub fn new(scripts: &Scripts, scene: Scene, background: [u8; 3], net: Option<NetArgs>) -> Self {
         let runner = Rc::new(Runner {
             behaviours: behaviours(scripts),
             schedule: schedule(),
@@ -184,7 +179,7 @@ impl Player {
         });
         let world = World::new(scene);
         let play = match net {
-            None => Play::Local(world),
+            None => Play::Local(Box::new(world)),
             Some(args) => {
                 crate::seat::set_local_seat(args.seat as u8);
                 let session = match reign::net::connect::<NetSim>(args.port, &args.seats()) {
@@ -236,14 +231,9 @@ impl App for Player {
         let input = self.keyboard.frame_with_ui(Some(ctx.pads()), scene);
         let r = &*self.runner;
         let events = match &mut self.play {
-            Play::Local(world) => runtime::tick(
-                world,
-                input,
-                &r.behaviours,
-                &r.schedule,
-                &r.registry,
-                DB.get(),
-            ),
+            Play::Local(world) => {
+                runtime::tick(world, input, &r.behaviours, &r.schedule, &r.registry, DB.get())
+            }
             Play::Net(net) => net.tick(input),
         };
         if events.contains(&runtime::Event::Quit) {
@@ -363,8 +353,10 @@ pub fn run(scripts: Scripts) {
                 match parsed {
                     Ok(n) => net = Some(n),
                     Err(e) => {
-                        eprintln!("{e}
-{USAGE}");
+                        eprintln!(
+                            "{e}
+{USAGE}"
+                        );
                         std::process::exit(2);
                     }
                 }

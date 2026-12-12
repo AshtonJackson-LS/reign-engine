@@ -45,9 +45,11 @@ cargo run -p reign_engine -- PROJECT_DIR --spawn Coin --set "Coin.position=(120,
   code 1 if it doesn't compile. Run it through `reign-engine`, which
   starts even when the project's own editor can't be built.
 - `--describe` lists every component with its fields, kinds, defaults,
-  ranges and doc comments, plus input actions, scenes, tags and assets.
+  ranges and doc comments, plus the Transform's fields, input actions,
+  scenes, tags and assets.
 - `--simulate TICKS` plays the start scene (or `--scene ASSET_PATH`) at 120
-  ticks a second and prints every object's position and component values at
+  ticks a second and prints every object's position (and world `rotation`
+  and `scale` when it's turned or stretched) and component values at
   the end. `--every N` adds a snapshot every N ticks; `--watch A,B` keeps
   only those objects. `state_hash` must be identical between two runs with
   the same input: if it isn't, something broke determinism.
@@ -58,7 +60,7 @@ cargo run -p reign_engine -- PROJECT_DIR --spawn Coin --set "Coin.position=(120,
   start, since their motion isn't game state.
 - `--spawn NAME`, `--set TARGET=VALUE` and `--remove TARGET` edit the start
   scene (or `--scene`) in order and save it as the editor does; targets are
-  `Object.Component.field` (or `Object.position`, `name`, `tag`, `active`,
+  `Object.Component.field` (or `Object.position`, `rotation`, `scale`, `name`, `tag`, `active`,
   `parent`), and a missing component is added. Any failed edit saves
   nothing; `--dry-run` never saves. See `app/src/scene_edit.rs`.
 - `--new-scene ASSET_PATH` makes a scene with a Main Camera, as Scene → New
@@ -105,6 +107,9 @@ draws scenes through `view.rs` that way (skipped where there's no GPU).
 - **Windows, macOS and Linux all matter.** Paths from `canonicalize()` carry
   a `\\?\` prefix on Windows that Cargo can't read; a running `.exe` can't
   be overwritten, only renamed. Both have bitten this project.
+- **Tests share one GPU device.** Use `Renderer::headless` (or
+  `shared_device` inside `reign_render`), never your own `wgpu::Instance`:
+  making devices while test threads exit deadlocks NVIDIA's Windows driver.
 - **Templates are compiled by the tests.** `engine/reign_build/templates/*.rs`
   are what users get from Scripts → New Component; change them with the
   API, and keep them readable for beginners.
@@ -117,6 +122,8 @@ draws scenes through `view.rs` that way (skipped where there's no GPU).
 | --- | --- |
 | What scripts can call (`ctx.…`) | `app/src/runtime.rs` (`CtxExt`), `app/src/lib.rs` (`prelude`) |
 | Built-in components | `app/src/components.rs`, `app/src/physics.rs`, `app/src/physics3d.rs` |
+| The 2D physics broad phase (the cell grid, how far a body can reach in a tick) | `app/src/physics_broad.rs`; `step_checked` in `app/src/physics.rs` (with `broad` false it tests everything; `the_broad_phase_changes_nothing` compares the two) |
+| 2D rotation and scale: `Transform`, world composition, sprites turned by the renderer, colliders, the Scene view's 2D Rotate/Scale tools | `Transform` in `engine/reign_scene/src/object.rs`, `Scene::world_transform` and `WorldTransform` in `scene.rs`, `FxVec2::rotated_deg`/`scaled` in `engine/reign_core/src/fixed.rs`, `Renderer::turn_sprite` and `turned` in the sprite shaders (the material pass turns normals too), `Look` in `app/src/view.rs`, `scaled_box`/`scaled_radius` in `app/src/physics.rs`, `engine/reign_editor/src/gizmo.rs` |
 | Deterministic 3D physics: bodies/colliders, frozen-rotation solver, raycasts and character sliding | `app/src/physics3d.rs`; high-precision integer maths and shapes in `engine/reign_physics/src/precise.rs` and `shape3d.rs`; merged contacts in `runtime::physics_system`; collider outlines in `scene3d.rs` |
 | Normal maps, light masks and the Lighting tab: the generator, edit and shading maths (pure, tested); the tab and its Modify dialog; the renderer's material pass and light shader; packing a sheet's maps for the renderer; `Light2D` / `AmbientLight` | `engine/reign_assets/src/lighting/` (`generate.rs`, `modify.rs`, `shade.rs`), `engine/reign_editor/src/lighting_editor.rs` and `lighting_modify.rs`, `engine/reign_render` (`Renderer::set_material`, the `LIGHT` and `SPRITE_MATERIAL` shaders in `shaders.rs`, `post.rs`), `app/src/view.rs` (`sheet_material`, `draw_lights`), `app/src/components.rs` |
 | Gizmos: the `Gizmos` line collector, the `Behaviour::gizmos` hook, what the Scene view draws and its toggles | `engine/reign_scene/src/gizmos.rs`, `engine/reign_behaviour/src/lib.rs` (`draw_gizmos`), `app/src/gizmos.rs` (`Options`, the Gizmos menu), `draw_scene` and `scene_view_ui` in `app/src/editor.rs`, the Scene view strip in `Viewer::game` (`engine/reign_editor/src/shell.rs`) |

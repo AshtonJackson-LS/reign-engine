@@ -16,12 +16,13 @@
 //! - `--check` loads every scene and prefab as the game would, checks
 //!   Project Settings, and lists what's wrong. Exit code 1 if there are
 //!   errors.
-//! - `--describe` lists what the project is made of: components with their
-//!   fields, defaults and ranges, Behaviours, input actions, scenes, assets
-//!   and Project Settings.
+//! - `--describe` lists what the project is made of: the Transform's and
+//!   each component's fields, defaults and ranges, Behaviours, input
+//!   actions, scenes, assets and Project Settings.
 //! - `--simulate` plays a scene (the start scene unless `--scene` names
 //!   another) for a number of ticks (120 a second) with scripted input, and
-//!   prints where every object ended up. With `--screenshot` it also draws
+//!   prints where every object ended up (and its world rotation and scale,
+//!   when it's turned or stretched). With `--screenshot` it also draws
 //!   the last tick's frame, as the game's window would show it, into a PNG
 //!   (alone, `--screenshot` draws the scene as it starts).
 //!
@@ -44,8 +45,8 @@ use std::path::{Path, PathBuf};
 
 use reign::assets::{AssetDb, AssetKind, Handle, PrefabInstance, Prefabs, SceneAsset, prefab};
 use reign::behaviour::Game;
-use reign::core::{Button, InputFrame};
-use reign::scene::{ComponentRegistry, FieldHint, Mut, ObjectId, Reflect, Scene};
+use reign::core::{Button, Fx, FxVec2, InputFrame};
+use reign::scene::{ComponentRegistry, FieldHint, Mut, ObjectId, Reflect, Scene, Transform};
 
 use crate::input::{INPUT_FILE, InputMap};
 use crate::player;
@@ -212,10 +213,14 @@ fn describe_component(registry: &ComponentRegistry, name: &'static str) -> Json 
     let mut scene = Scene::new();
     let id = scene.spawn("probe");
     registry.insert_default(&mut scene, id, name);
+    let fields = scene.component_mut(id, name).map_or(Json::List(Vec::new()), describe_fields);
+    Json::Map(vec![("name", Json::str(name)), ("fields", fields)])
+}
+
+/// A struct's fields for `--describe`, from its value as it is.
+fn describe_fields(of: &mut dyn Reflect) -> Json {
     let mut fields = Vec::new();
-    if let Some(component) = scene.component_mut(id, name)
-        && let Mut::Struct(s) = component.reflect_mut()
-    {
+    if let Mut::Struct(s) = of.reflect_mut() {
         let infos = s.fields();
         for (i, info) in infos.iter().enumerate() {
             let Some(field) = s.field_mut(i) else { continue };
@@ -251,7 +256,7 @@ fn describe_component(registry: &ComponentRegistry, name: &'static str) -> Json 
             fields.push(Json::Map(entry));
         }
     }
-    Json::Map(vec![("name", Json::str(name)), ("fields", Json::List(fields))])
+    Json::List(fields)
 }
 
 /// `--describe`: what the project is made of.
@@ -289,6 +294,7 @@ pub fn describe(db: &AssetDb, scripts: &Scripts, title: &str, settings: &Setting
         ("project", Json::str(title)),
         ("crate", scripts.project.map_or(Json::Null, Json::str)),
         ("ticks_per_second", Json::Int(TICKS_PER_SECOND.into())),
+        ("transform", describe_fields(&mut Transform::default())),
         ("components", Json::List(components)),
         ("behaviours", Json::List(behaviours.names().into_iter().map(Json::str).collect())),
         ("input_actions", Json::List(actions)),
@@ -733,14 +739,23 @@ struct Recorder {
 impl Recorder {
     fn new(record: &Record) -> Result<Recorder, String> {
         use reign::render::wgpu::TextureFormat;
-        let renderer = pollster::block_on(reign::render::Renderer::headless(record.size, TextureFormat::Rgba8UnormSrgb))
-            .map_err(|e| format!("no GPU to draw with: {e}"))?;
-        std::fs::create_dir_all(&record.dir).map_err(|e| format!("{}: {e}", record.dir.display()))?;
-        Ok(Recorder { record: record.clone(), renderer, sprites: crate::view::Sprites::default(), frames: 0 })
+        let renderer = pollster::block_on(reign::render::Renderer::headless(
+            record.size,
+            TextureFormat::Rgba8UnormSrgb,
+        ))
+        .map_err(|e| format!("no GPU to draw with: {e}"))?;
+        std::fs::create_dir_all(&record.dir)
+            .map_err(|e| format!("{}: {e}", record.dir.display()))?;
+        Ok(Recorder {
+            record: record.clone(),
+            renderer,
+            sprites: crate::view::Sprites::default(),
+            frames: 0,
+        })
     }
 
     fn frame(&mut self, db: &AssetDb, world: &World, tick: u64) -> Result<(), String> {
-        if tick < self.record.from || (tick + 1) % self.record.every.max(1) != 0 {
+        if tick < self.record.from || !(tick + 1).is_multiple_of(self.record.every.max(1)) {
             return Ok(());
         }
         let step = self.record.every.max(1) as f32 / TICKS_PER_SECOND as f32;
@@ -842,6 +857,16 @@ fn snapshot(world: &mut World, watch: &[String]) -> Json {
         if !active {
             entry.push(("active", Json::Bool(false)));
         }
+        // In the world, like x and y; left out when it's neither turned
+        // nor stretched.
+        let t = world.scene.world_transform(id);
+        if t.rotation != Fx::ZERO {
+            entry.push(("rotation", Json::Number(t.rotation.to_string())));
+        }
+        if t.scale != FxVec2::ONE {
+            let n = |v: Fx| Json::Number(v.to_string());
+            entry.push(("scale", Json::List(vec![n(t.scale.x), n(t.scale.y)])));
+        }
         if let Some(parent) = world.scene.parent(id) {
             entry.push(("parent", id_json(parent)));
         }
@@ -925,7 +950,8 @@ fn simulate_world(
         frame.set_look(dx, dy);
         let mut frames = vec![frame];
         frames.extend(sim.seats.iter().map(|holds| held_frame(holds, tick)));
-        let ticked = runtime::tick_seats(&mut world, &frames, &behaviours, &schedule, &registry, Some(db));
+        let ticked =
+            runtime::tick_seats(&mut world, &frames, &behaviours, &schedule, &registry, Some(db));
         for event in ticked {
             let mut entry = vec![("tick", Json::Int(tick.into()))];
             match event {
@@ -1131,7 +1157,10 @@ fn net_test(
                 ("waited", Json::Int(s.waited as i128)),
                 ("desyncs", Json::Int(s.desyncs as i128)),
                 ("ping_ms", Json::Int(s.ping_ms as i128)),
-                ("checksum", Json::str(format!("{:016x}", reign::net::Simulation::checksum(&p.sim)))),
+                (
+                    "checksum",
+                    Json::str(format!("{:016x}", reign::net::Simulation::checksum(&p.sim))),
+                ),
             ];
             if let Some(at) = s.first_desync {
                 entry.push(("first_desync", Json::Int(at as i128)));
@@ -1147,10 +1176,9 @@ fn net_test(
     let sounds: Vec<Json> = events
         .into_iter()
         .filter_map(|(tick, e)| match e {
-            Event::Sound { clip, .. } | Event::Sound3D { clip, .. } => Some(Json::Map(vec![
-                ("tick", Json::Int(tick as i128)),
-                ("sound", name(clip)),
-            ])),
+            Event::Sound { clip, .. } | Event::Sound3D { clip, .. } => {
+                Some(Json::Map(vec![("tick", Json::Int(tick as i128)), ("sound", name(clip))]))
+            }
             Event::SceneEntered { path, .. } => Some(Json::Map(vec![
                 ("tick", Json::Int(tick as i128)),
                 ("entered", Json::str(path)),
@@ -1207,7 +1235,9 @@ fn sync_test(
     let mut mismatch = None;
     for tick in 0..sim.ticks {
         for (seat, holds) in holds.iter().enumerate() {
-            session.add_local_input(seat, held_frame(holds, tick).pack()).map_err(|e| e.to_string())?;
+            session
+                .add_local_input(seat, held_frame(holds, tick).pack())
+                .map_err(|e| e.to_string())?;
         }
         match session.advance_frame() {
             Ok(requests) => {
@@ -1489,7 +1519,7 @@ pub enum Command {
         screenshot: Option<Screenshot>,
         bench: Option<Bench>,
         /// More than one player, online or rollback tests.
-        multi: Multi,
+        multi: Box<Multi>,
     },
     /// Type-checks the project's code.
     CheckCode,
@@ -2122,7 +2152,7 @@ mod tests {
             watch: Vec::new(),
             screenshot: Some(Screenshot { path: path.clone(), size: Some((64, 36)) }),
             bench: None,
-            multi: Multi::default(),
+            multi: Box::default(),
         };
         assert_eq!(run(command, db, &Scripts::none(), &project.root), 0);
 

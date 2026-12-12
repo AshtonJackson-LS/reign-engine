@@ -27,7 +27,11 @@ pub fn draw_overlay(
     }
     r.set_layer(Layer::Screen);
     // A seat's canvas only for its own player (see crate::seat).
-    for e in layout.elements.iter().filter(|e| !e.world && crate::seat::look(scene, e.id) != crate::seat::Look::Hide) {
+    for e in layout
+        .elements
+        .iter()
+        .filter(|e| !e.world && crate::seat::look(scene, e.id) != crate::seat::Look::Hide)
+    {
         element(r, db, scene, e, tex);
     }
     r.set_layer(Layer::World);
