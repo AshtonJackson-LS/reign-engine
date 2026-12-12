@@ -683,16 +683,22 @@ pub fn tick_seats(
     world.use_registry(registry);
     let mut events = world.step_seats_with(inputs, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
+        let started = std::time::Instant::now();
+        let mut ready = false;
         let loaded = match assets {
             Some(db) => match take_ready_scene(&path) {
-                Some(scene) => Ok(scene),
+                Some(scene) => {
+                    ready = true;
+                    Ok(scene)
+                }
                 None => crate::player::load_scene(db, registry, &path),
             },
             None => Err("the project's assets aren't loaded".to_owned()),
         };
         match loaded {
             Ok(scene) => {
-                log::info!("entering {path}");
+                let how = if ready { "read ahead" } else { "read now" };
+                log::info!("entering {path} ({how}, {} ms)", started.elapsed().as_millis());
                 let ui = (world.ui.events.iter())
                     .map(|(from, m, v)| {
                         (world.scene.name(*from).unwrap_or("?").to_owned(), m.clone(), *v)
