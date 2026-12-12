@@ -13,7 +13,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use reign::app::winit::event::{ElementState, WindowEvent};
+use reign::app::winit::dpi::PhysicalPosition;
 use reign::app::winit::keyboard::{KeyCode, PhysicalKey};
+use reign::app::winit::window::{Fullscreen, Window as OsWindow};
 use reign::app::{App, AppConfig, Ctx, TickCtx};
 use reign::assets::{AssetDb, AssetKind, Prefabs, SceneAsset, prefab};
 use reign::behaviour::Behaviours;
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::DB;
 use crate::audio::Audio;
 use crate::components::register_builtins;
+use crate::display::{self, WindowMode};
 use crate::editor::{PROJECT_FILE, Project};
 use crate::net::{NetArgs, NetPlay, NetSim, Runner};
 use crate::runtime::{self, Keyboard, Scripts, World, schedule};
@@ -158,6 +161,153 @@ pub struct Player {
     /// Whether the game wanted the cursor locked last frame: when it asks
     /// again (a pause menu closing), Escape's freeing is forgotten.
     wanted_lock: bool,
+    /// What the window is, for the game's [`display`] requests.
+    screen: Screen,
+}
+
+/// The window as display requests last left it.
+struct Screen {
+    /// Read from the window on the first frame.
+    known: bool,
+    mode: WindowMode,
+    /// The resolution asked for (windowed and exclusive).
+    size: Option<(u32, u32)>,
+    vsync: bool,
+    frame_cap: u32,
+    /// A windowed size to ask for next frame: just out of fullscreen, the
+    /// window is still putting its old placement back.
+    resize_next: Option<(u32, u32)>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen { known: false, mode: WindowMode::Windowed, size: None, vsync: true, frame_cap: 0, resize_next: None }
+    }
+}
+
+fn mode_of(window: &OsWindow) -> WindowMode {
+    match window.fullscreen() {
+        None => WindowMode::Windowed,
+        Some(Fullscreen::Borderless(_)) => WindowMode::Borderless,
+        Some(Fullscreen::Exclusive(_)) => WindowMode::Exclusive,
+    }
+}
+
+/// Tells [`display`] what the window's monitor offers.
+fn report_monitor(window: &OsWindow) {
+    if let Some(monitor) = window.current_monitor() {
+        let size = monitor.size();
+        let modes = monitor.video_modes().map(|m| (m.size().width, m.size().height));
+        display::report_monitor((size.width, size.height), modes);
+    }
+}
+
+/// Sizes the window's inside to `size` and puts it in the middle of its
+/// monitor.
+fn resize_centred(ctx: &Ctx, (width, height): (u32, u32)) {
+    let window = ctx.window();
+    ctx.request_size(width, height);
+    let Some(monitor) = window.current_monitor() else { return };
+    let (inner, outer) = (window.inner_size(), window.outer_size());
+    let frame_w = outer.width.saturating_sub(inner.width);
+    let frame_h = outer.height.saturating_sub(inner.height);
+    let (at, room) = (monitor.position(), monitor.size());
+    let x = at.x + (room.width as i32 - (width + frame_w) as i32).max(0) / 2;
+    let y = at.y + (room.height as i32 - (height + frame_h) as i32).max(0) / 2;
+    window.set_outer_position(PhysicalPosition::new(x, y));
+}
+
+impl Screen {
+    /// Applies the game's display requests ([`display`]) that change
+    /// anything. Never hosted: the editor owns its window.
+    fn apply(&mut self, ctx: &mut Ctx) {
+        if ctx.is_hosted() {
+            return;
+        }
+        if !self.known {
+            self.known = true;
+            self.mode = mode_of(ctx.window());
+            if self.mode == WindowMode::Windowed {
+                let inner = ctx.window().inner_size();
+                self.size = Some((inner.width, inner.height));
+            }
+            display::report_mode(self.mode);
+            report_monitor(ctx.window());
+        }
+        if let Some(size) = self.resize_next.take() {
+            resize_centred(ctx, size);
+        }
+        let asked = display::take_requests();
+        if asked.is_empty() {
+            return;
+        }
+        if let Some(on) = asked.vsync
+            && on != self.vsync
+        {
+            self.vsync = on;
+            ctx.set_vsync(on);
+        }
+        if let Some(fps) = asked.frame_cap
+            && fps != self.frame_cap
+        {
+            self.frame_cap = fps;
+            ctx.set_frame_cap(fps);
+        }
+        let mode = asked.mode.unwrap_or(self.mode);
+        let resized = asked.size.is_some_and(|s| Some(s) != self.size);
+        if let Some(size) = asked.size {
+            self.size = Some(size);
+        }
+        if mode == self.mode && !resized {
+            return;
+        }
+        let window = ctx.window();
+        let mode = match mode {
+            WindowMode::Windowed => {
+                let size = self.size.unwrap_or((1280, 720));
+                if self.mode == WindowMode::Windowed {
+                    resize_centred(ctx, size);
+                } else {
+                    window.set_fullscreen(None);
+                    self.resize_next = Some(size);
+                }
+                WindowMode::Windowed
+            }
+            WindowMode::Borderless => {
+                if self.mode != WindowMode::Borderless {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+                }
+                WindowMode::Borderless
+            }
+            WindowMode::Exclusive => {
+                let monitor = window.current_monitor();
+                let desktop = monitor.as_ref().map(|m| (m.size().width, m.size().height));
+                let want = self.size.or(desktop).unwrap_or((1920, 1080));
+                let modes: Vec<_> = monitor.map(|m| m.video_modes().collect()).unwrap_or_default();
+                let keys: Vec<_> = modes
+                    .iter()
+                    .map(|m| ((m.size().width, m.size().height), m.refresh_rate_millihertz(), m.bit_depth()))
+                    .collect();
+                match display::pick_mode(&keys, want) {
+                    Some(i) => {
+                        window.set_fullscreen(Some(Fullscreen::Exclusive(modes[i].clone())));
+                        WindowMode::Exclusive
+                    }
+                    None => {
+                        log::warn!("the monitor has no {}x{} mode: borderless instead", want.0, want.1);
+                        if self.mode != WindowMode::Borderless {
+                            window.set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+                        }
+                        WindowMode::Borderless
+                    }
+                }
+            }
+        };
+        log::info!("display: {mode:?}, {:?}", self.size);
+        self.mode = mode;
+        display::report_mode(mode);
+        report_monitor(ctx.window());
+    }
 }
 
 /// Who the world is played by.
@@ -220,6 +370,7 @@ impl Player {
             background: crate::view::background(background),
             cursor_freed: false,
             wanted_lock: false,
+            screen: Screen::default(),
         }
     }
 
@@ -283,6 +434,7 @@ impl App for Player {
         }
         self.wanted_lock = wanted;
         ctx.set_cursor_locked(wanted && !self.cursor_freed);
+        self.screen.apply(ctx);
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
@@ -301,6 +453,10 @@ impl App for Player {
             && key.physical_key == PhysicalKey::Code(KeyCode::F11)
         {
             ctx.set_fullscreen(!ctx.is_fullscreen());
+            self.screen.known = true;
+            self.screen.mode = mode_of(ctx.window());
+            self.screen.resize_next = None;
+            display::report_mode(self.screen.mode);
         }
         // Escape gives the cursor back; clicking in the window locks it again.
         if let WindowEvent::KeyboardInput { event: key, .. } = event
