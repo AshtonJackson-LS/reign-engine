@@ -1075,6 +1075,11 @@ pub trait CtxExt {
     /// a stall. Call it when the way out opens. Only caches change, never
     /// the world, so it's safe online and in replays.
     fn preload_scene(&mut self, path: &str);
+    /// Whether a scene [`preload_scene`](Self::preload_scene) was asked for
+    /// is read and decoded, so [`load_scene`](Self::load_scene) would be a
+    /// quick swap: an elevator can ride until it is. It depends on this
+    /// machine's speed, so don't let it decide anything with several seats.
+    fn scene_ready(&self, path: &str) -> bool;
     /// Turns an object (and everything under it) on or off, like its
     /// `active` box: a menu panel, a pickup.
     fn set_active(&mut self, id: ObjectId, active: bool);
@@ -1712,6 +1717,10 @@ impl CtxExt for Ctx<'_> {
             }
             None => work(db),
         }
+    }
+
+    fn scene_ready(&self, path: &str) -> bool {
+        READY_SCENES.lock().expect("ready scenes").iter().any(|(p, s)| p == path && s.is_some())
     }
 
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId> {
