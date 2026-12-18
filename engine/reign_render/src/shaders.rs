@@ -2647,8 +2647,10 @@ fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let r = world_at(p + vec2(1, 0)).xyz;
     let up = world_at(p - vec2(0, 1)).xyz;
     let dn = world_at(p + vec2(0, 1)).xyz;
-    let dx = select(here - l, r - here, abs(ahead(r) - z) < abs(z - ahead(l)));
-    let dy = select(here - up, dn - here, abs(ahead(dn) - z) < abs(z - ahead(up)));
+    // At the frame's edge there's only one side: the other is this pixel.
+    let last = vec2<i32>(textureDimensions(depth)) - 1;
+    let dx = select(here - l, r - here, p.x == 0 || (p.x < last.x && abs(ahead(r) - z) < abs(z - ahead(l))));
+    let dy = select(here - up, dn - here, p.y == 0 || (p.y < last.y && abs(ahead(dn) - z) < abs(z - ahead(up))));
     var n = cross(dx, dy);
     if dot(n, n) < 1e-20 {
         n = -u.forward.xyz;
