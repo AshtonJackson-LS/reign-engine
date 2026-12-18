@@ -375,6 +375,10 @@ pub fn run(scripts: Scripts) {
             }
             // macOS passes this when an app is launched from Finder.
             s if s.starts_with("-psn_") => {}
+            // Lunar Launcher passes these, each with a value, to every game.
+            "-channel" | "-launcherVersion" => {
+                args.next();
+            }
             s if s.starts_with('-') => {
                 eprintln!("unknown flag {s}\n{USAGE}");
                 std::process::exit(2);
