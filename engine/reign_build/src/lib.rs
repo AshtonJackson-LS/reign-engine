@@ -183,7 +183,8 @@ fn implementors(code: &str, trait_name: &str) -> Vec<String> {
         if named && last_impl && words.peek() == Some(&"for") {
             words.next();
             if let Some(ty) = words.next() {
-                let ty: String = ty.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                let ty: String =
+                    ty.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 if is_ident(&ty) {
                     found.push(ty);
                 }
@@ -405,12 +406,15 @@ mod tests {
         )
         .unwrap();
         std::fs::write(src.join("music.rs"), "// impl NetTransport for NotThis {}").unwrap();
-        std::fs::write(src.join("steam.rs"), "impl reign_engine::NetTransport for Steam {}").unwrap();
+        std::fs::write(src.join("steam.rs"), "impl reign_engine::NetTransport for Steam {}")
+            .unwrap();
         std::fs::write(src.join("loose.rs"), "impl NetTransport for Undeclared {}").unwrap();
         let mut read = Vec::new();
         let code = generate(&src.join("components"), |p| read.push(p.to_path_buf()));
         assert!(
-            code.contains("transport: Some(<steam::Steam as ::reign_engine::NetTransport>::connect),"),
+            code.contains(
+                "transport: Some(<steam::Steam as ::reign_engine::NetTransport>::connect),"
+            ),
             "{code}"
         );
         assert!(read.contains(&src.join("lib.rs")) && read.contains(&src.join("steam.rs")));

@@ -191,13 +191,25 @@ mod tests {
 
     #[test]
     fn sizes_are_listed_largest_first_once() {
-        let s = distinct_sizes([(800, 600), (0, 10), (1024, 768), (800, 600), (1280, 600), (1200, 640)]);
+        let s = distinct_sizes([
+            (800, 600),
+            (0, 10),
+            (1024, 768),
+            (800, 600),
+            (1280, 600),
+            (1200, 640),
+        ]);
         assert_eq!(s, vec![(1024, 768), (1280, 600), (1200, 640), (800, 600)]);
     }
 
     #[test]
     fn exclusive_takes_the_fastest_mode_of_the_size() {
-        let modes = [((1920, 1080), 60_000, 32), ((1920, 1080), 144_000, 24), ((1920, 1080), 144_000, 32), ((1280, 720), 240_000, 32)];
+        let modes = [
+            ((1920, 1080), 60_000, 32),
+            ((1920, 1080), 144_000, 24),
+            ((1920, 1080), 144_000, 32),
+            ((1280, 720), 240_000, 32),
+        ];
         assert_eq!(pick_mode(&modes, (1920, 1080)), Some(2));
         assert_eq!(pick_mode(&modes, (1280, 720)), Some(3));
         assert_eq!(pick_mode(&modes, (1366, 768)), None);

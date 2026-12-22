@@ -91,6 +91,7 @@ pub use fog3d::{FogVolume3D, VolumetricQuality};
 pub use foliage::Foliage;
 pub use foliage2d::Foliage2D;
 pub use navmesh::{NavAgent3D, NavMeshSurface, NavStatus};
+pub use net::NetTransport;
 pub use ocean::{Buoyancy3D, Ocean3D};
 pub use ocean_spray::OceanSpray;
 pub use particles3d::ParticleSystem3D;
@@ -99,7 +100,6 @@ pub use physics3d::{
     Rigidbody3D, SphereCollider3D,
 };
 pub use physics3d::{CharacterController3D, PlayerController3D, PlayerMode};
-pub use net::NetTransport;
 pub use player::{GAME_FILE, GameInfo, PACK_FILE};
 pub use runtime::{Ctx, CtxExt, Event, Message, Scripts, TICKS_PER_SECOND, World};
 pub use scene3d::{

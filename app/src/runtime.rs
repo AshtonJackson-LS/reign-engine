@@ -1680,7 +1680,9 @@ impl CtxExt for Ctx<'_> {
 
     fn preload_scene(&mut self, path: &str) {
         let Some(db) = self.assets() else { return };
-        let Some(registry) = self.game.prefabs.0.as_ref().map(|p| p.registry().clone()) else { return };
+        let Some(registry) = self.game.prefabs.0.as_ref().map(|p| p.registry().clone()) else {
+            return;
+        };
         if db.guid(path).is_none_or(|g| db.kind(g) != Some(AssetKind::Scene)) {
             warn_once(format!("ctx.preload_scene: no scene at {path:?}"));
             return;
@@ -2182,7 +2184,8 @@ pub fn touching_for_tests(world: &World, id: ObjectId) -> Vec<ObjectId> {
 /// Decodes (in parallel) every model, material and texture `scene`'s mesh
 /// renderers and 3D particle systems use, into the asset cache.
 /// Scenes [`Ctx::preload_scene`] has read (or is reading: `None`), by path.
-static READY_SCENES: std::sync::Mutex<Vec<(String, Option<Scene>)>> = std::sync::Mutex::new(Vec::new());
+static READY_SCENES: std::sync::Mutex<Vec<(String, Option<Scene>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// A scene [`Ctx::preload_scene`] finished reading, taken out; `None` if it
 /// isn't ready (then it's read now, as before). Any other ready scene is
@@ -2211,7 +2214,13 @@ fn preload_scene_assets(db: &AssetDb, scene: &Scene) {
     db.preload(meshes.iter().copied());
     db.preload(materials.iter().copied());
     let mut maps = |m: &Material| {
-        textures.extend([m.base_map, m.emission_map, m.normal_map, m.metallic_map, m.occlusion_map]);
+        textures.extend([
+            m.base_map,
+            m.emission_map,
+            m.normal_map,
+            m.metallic_map,
+            m.occlusion_map,
+        ]);
     };
     for h in materials.iter().filter(|h| !h.is_none()) {
         if let Ok(m) = db.load(*h) {

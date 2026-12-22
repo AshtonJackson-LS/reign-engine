@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use reign::app::winit::event::{ElementState, WindowEvent};
 use reign::app::winit::dpi::PhysicalPosition;
+use reign::app::winit::event::{ElementState, WindowEvent};
 use reign::app::winit::keyboard::{KeyCode, PhysicalKey};
 use reign::app::winit::window::{Fullscreen, Window as OsWindow};
 use reign::app::{App, AppConfig, Ctx, TickCtx};
@@ -181,7 +181,14 @@ struct Screen {
 
 impl Default for Screen {
     fn default() -> Self {
-        Screen { known: false, mode: WindowMode::Windowed, size: None, vsync: true, frame_cap: 0, resize_next: None }
+        Screen {
+            known: false,
+            mode: WindowMode::Windowed,
+            size: None,
+            vsync: true,
+            frame_cap: 0,
+            resize_next: None,
+        }
     }
 }
 
@@ -286,7 +293,13 @@ impl Screen {
                 let modes: Vec<_> = monitor.map(|m| m.video_modes().collect()).unwrap_or_default();
                 let keys: Vec<_> = modes
                     .iter()
-                    .map(|m| ((m.size().width, m.size().height), m.refresh_rate_millihertz(), m.bit_depth()))
+                    .map(|m| {
+                        (
+                            (m.size().width, m.size().height),
+                            m.refresh_rate_millihertz(),
+                            m.bit_depth(),
+                        )
+                    })
                     .collect();
                 match display::pick_mode(&keys, want) {
                     Some(i) => {
@@ -294,9 +307,15 @@ impl Screen {
                         WindowMode::Exclusive
                     }
                     None => {
-                        log::warn!("the monitor has no {}x{} mode: borderless instead", want.0, want.1);
+                        log::warn!(
+                            "the monitor has no {}x{} mode: borderless instead",
+                            want.0,
+                            want.1
+                        );
                         if self.mode != WindowMode::Borderless {
-                            window.set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+                            window.set_fullscreen(Some(Fullscreen::Borderless(
+                                window.current_monitor(),
+                            )));
                         }
                         WindowMode::Borderless
                     }
