@@ -33,26 +33,27 @@ use crate::prefab_ui;
 use crate::scenes::{self, Answer, NewScene, SaveChoice, Switch};
 use crate::slicer::Slicer;
 use crate::tilemap_painter::TilemapPainter;
-use crate::{EditorApp, EditorConfig, Heard, SceneView, hierarchy, inspector};
+use crate::{EditorApp, EditorConfig, Heard, SceneView, StartOptions, hierarchy, inspector};
 
 /// The tint the editor takes on during a run, like Unity's play-mode tint.
 const PLAY_TINT: Color32 = Color32::from_rgb(70, 110, 170);
 /// The Game tab's outline while paused.
 const PAUSE_TINT: Color32 = Color32::from_rgb(190, 130, 40);
 
-pub(crate) fn run<A, F>(config: EditorConfig, make: F)
+pub(crate) fn run<A, F>(config: EditorConfig, options: StartOptions, make: F)
 where
     A: EditorApp,
     F: FnOnce(&mut Ctx) -> A,
 {
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut editor = Editor { config, make: Some(make), session: None };
+    let mut editor = Editor { config, options, make: Some(make), session: None };
     event_loop.run_app(&mut editor).expect("run event loop");
 }
 
 struct Editor<A: EditorApp, F> {
     config: EditorConfig,
+    options: StartOptions,
     make: Option<F>,
     session: Option<Session<A>>,
 }
@@ -327,7 +328,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         let pads = Pads::new();
         let mut app = make(&mut Ctx::hosted(&window, &mut renderer, &pads, event_loop, None));
         let mut play = PlayControl::new(self.config.app.tick_hz);
-        if self.config.vsync == Some(false) {
+        if self.options.no_vsync {
             renderer.set_vsync(false);
         }
         if self.config.start_playing {
@@ -381,7 +382,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             material_preview_unsupported: false,
             canvas_design: None,
             // The window itself opens fullscreen then.
-            fullscreen_applied: self.config.game_fullscreen,
+            fullscreen_applied: self.options.game_fullscreen,
             fullscreen_applied_at: Instant::now(),
             dock,
             layout_file,
@@ -420,7 +421,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 tilemap_was_visible: false,
                 status: None,
                 command: false,
-                game_fullscreen: self.config.game_fullscreen,
+                game_fullscreen: self.options.game_fullscreen,
                 fullscreen_since: None,
                 fill_view: false,
                 scene_space: None,

@@ -78,7 +78,7 @@ use std::time::Duration;
 
 use reign::app::AppConfig;
 use reign::assets::AssetDb;
-use reign::editor::{EditorConfig, init_logger, run_editor};
+use reign::editor::{EditorConfig, StartOptions, init_logger, run_editor_with};
 
 pub use audio3d::{AudioListener3D, AudioSource3D, Rolloff};
 pub use clouds::Clouds;
@@ -544,18 +544,17 @@ pub fn run(scripts: Scripts) {
         ..config.app
     };
     config.start_playing = start_playing;
-    config.game_fullscreen = fullscreen;
     config.app.fullscreen = fullscreen;
     if let Some(size) = shot_size {
         config.app.size = size;
     }
-    config.vsync = live.no_vsync.then_some(false);
+    let options = StartOptions { game_fullscreen: fullscreen, no_vsync: live.no_vsync };
     live.input = sim_input;
     if let Err(e) = live.begin(DB.get()) {
         eprintln!("{e}\n{USAGE}");
         std::process::exit(2);
     }
-    run_editor(config, move |_ctx| ReignEngine::new(project, scripts, scene));
+    run_editor_with(config, options, move |_ctx| ReignEngine::new(project, scripts, scene));
 }
 
 /// A headless command named on the command line.
