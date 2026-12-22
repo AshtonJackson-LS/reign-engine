@@ -179,7 +179,14 @@ impl Player {
 
 impl App for Player {
     fn tick(&mut self, ctx: &mut TickCtx) {
-        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene);
+        crate::live::catch_up(&mut self.world, |world, input| {
+            runtime::tick(world, input, &self.behaviours, &self.schedule, &self.registry, DB.get());
+        });
+        let _t = reign::profile::scope("tick");
+        let input = match crate::live::input(&self.world) {
+            Some(input) => input,
+            None => self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene),
+        };
         let events = runtime::tick(
             &mut self.world,
             input,
@@ -191,7 +198,13 @@ impl App for Player {
         if events.contains(&runtime::Event::Quit) {
             ctx.exit();
         }
-        self.audio.play(events, &self.world, DB.get());
+        {
+            let _t = reign::profile::scope("audio");
+            self.audio.play(events, &self.world, DB.get());
+        }
+        if crate::live::ticked(&self.world) {
+            ctx.exit();
+        }
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {
@@ -246,8 +259,7 @@ impl App for Player {
     }
 }
 
-const USAGE: &str =
-    "usage: <game> [PROJECT_DIR] [--scene PATH] [--fullscreen] [--exit-after SECONDS]";
+const USAGE: &str = "usage: <game> [PROJECT_DIR] [--scene PATH] [--fullscreen] [--exit-after SECONDS]\n              [--profile FILE] [--ticks FROM-TO] [--input SPEC] [--no-vsync]";
 
 /// Where the assets come from.
 enum Source {
@@ -265,9 +277,18 @@ pub fn run(scripts: Scripts) {
     let mut wanted_scene = None;
     let mut fullscreen = false;
     let mut exit_after = None;
+    let mut live = crate::live::Live::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(taken) = live.flag(&arg, || args.next()) {
+            if let Err(e) = taken {
+                eprintln!("{e}\n{USAGE}");
+                std::process::exit(2);
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--input" => live.input = args.next(),
             "--fullscreen" => fullscreen = true,
             "--scene" => {
                 let Some(path) = args.next() else {
@@ -354,6 +375,10 @@ pub fn run(scripts: Scripts) {
         }
     };
 
+    if let Err(e) = live.begin(Some(db)) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     let registry = registry(&scripts);
     let wanted = wanted_scene.as_deref().or(Some(info.scene.as_str()));
     let Some(path) = choose_scene(&scene_paths(db), wanted) else {
@@ -395,5 +420,10 @@ pub fn run(scripts: Scripts) {
         ..AppConfig::default()
     };
     let background = info.background;
-    reign::app::run(config, move |_ctx| Player::new(&scripts, scene, background));
+    reign::app::run(config, move |ctx| {
+        if crate::live::no_vsync() {
+            ctx.set_vsync(false);
+        }
+        Player::new(&scripts, scene, background)
+    });
 }

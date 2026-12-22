@@ -275,7 +275,14 @@ impl ReignEngine {
 
 impl App for ReignEngine {
     fn tick(&mut self, ctx: &mut TickCtx) {
-        let input = self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene);
+        crate::live::catch_up(&mut self.world, |world, input| {
+            runtime::tick(world, input, &self.behaviours, &self.schedule, &self.registry, DB.get());
+        });
+        let _t = reign::profile::scope("tick");
+        let input = match crate::live::input(&self.world) {
+            Some(input) => input,
+            None => self.keyboard.frame_with_ui(Some(ctx.pads()), &self.world.scene),
+        };
         let events = runtime::tick(
             &mut self.world,
             input,
@@ -285,7 +292,13 @@ impl App for ReignEngine {
             DB.get(),
         );
         self.quit_requested |= events.contains(&runtime::Event::Quit);
-        self.audio.play(events, &self.world, DB.get());
+        {
+            let _t = reign::profile::scope("audio");
+            self.audio.play(events, &self.world, DB.get());
+        }
+        if crate::live::ticked(&self.world) {
+            ctx.exit();
+        }
     }
 
     fn draw(&mut self, r: &mut Renderer, _alpha: f32) {

@@ -496,6 +496,7 @@ fn plant_sway(
 impl Sprites {
     /// Brings [`Sprites::resident`] up to date with `scene`.
     fn refresh_resident(&mut self, r: &mut Renderer, scene: &Scene, db: &AssetDb) {
+        let _t = reign::profile::scope("draw: mesh list");
         let key = (
             scene.revision(),
             scene.content_stamp::<MeshRenderer>(),
@@ -550,6 +551,7 @@ impl Sprites {
             }
         }
         // Rebuild it all.
+        reign::profile::count("mesh list rebuilds", 1.0);
         let locals: Vec<(ObjectId, scene3d::Transform3D)> =
             scene.iter::<scene3d::Transform3D>().map(|(id, t)| (id, t.clone())).collect();
         let index = |id: ObjectId| locals.binary_search_by_key(&id, |(i, _)| *i).ok();
@@ -1777,6 +1779,7 @@ impl Sprites {
         if scene.iter::<crate::particles3d::ParticleSystem3D>().next().is_some() {
             let dt = self.particles3d.frame_time();
             let time = wind.time.unwrap_or(0.0);
+            let _t = reign::profile::scope("draw: particles");
             self.particles3d.sync(scene, dt, &wind, time, |h| load_effect(db, h));
         }
         for (id, _) in scene.iter::<TilemapRenderer>() {
@@ -1916,6 +1919,7 @@ impl Sprites {
                 }
                 mesh_z = Some(z);
                 if batch == PARTICLES_3D {
+                    let _t = reign::profile::scope("draw: particles");
                     self.draw_particles3d(r, db, scene, id, &seen_from);
                     continue;
                 }
@@ -1962,6 +1966,7 @@ impl Sprites {
                 }
                 if batch == DECAL {
                     if let Some(d) = scene.get::<crate::Decal3D>(id) {
+                        let _t = reign::profile::scope("draw: decals");
                         self.draw_decal(r, db, scene, id, d);
                     }
                     continue;
@@ -1974,6 +1979,7 @@ impl Sprites {
                 }
                 if batch == FOLIAGE {
                     if let Some(f) = scene.get::<crate::foliage::Foliage>(id) {
+                        let _t = reign::profile::scope("draw: foliage");
                         self.draw_foliage(r, db, scene, id, f, &seen_from);
                     }
                     continue;
@@ -2056,6 +2062,7 @@ impl Sprites {
                     let joints = if m.mesh.is_none() {
                         None
                     } else {
+                        let _t = reign::profile::scope("draw: poses");
                         db.load(m.mesh).ok().and_then(|asset| scene3d::pose(scene, id, &asset))
                     }
                     .unwrap_or_default();
@@ -2237,8 +2244,12 @@ impl Sprites {
         if let Some(db) = db {
             let view = [origin.0, origin.1, VIEW_WIDTH as f32 / zoom, VIEW_HEIGHT as f32 / zoom];
             self.screen_zoom = Some(zoom);
-            self.draw_objects(r, scene, db, view, None);
+            {
+                let _t = reign::profile::scope("draw: gather the scene");
+                self.draw_objects(r, scene, db, view, None);
+            }
             self.screen_zoom = None;
+            let _t = reign::profile::scope("draw: gather the UI");
             self.draw_ui(r, scene, db);
         }
         // The showing camera's own background, if it has one.

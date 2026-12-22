@@ -327,6 +327,7 @@ impl<G: Game> Behaviours<G> {
     /// this tick waits for its `start`, which runs before its first update.
     fn each(&self, ctx: &mut Ctx<'_, G>, what: fn(&Entry<G>) -> Call<'static, G::Message>) {
         for entry in &self.entries {
+            let _t = reign_profile::scope(entry.name);
             for id in (entry.ids)(ctx.game.scene()) {
                 if !ctx.game.behaviours().is_started(entry.name, id) {
                     continue;
@@ -593,6 +594,14 @@ impl<G: Game> Schedule<G> {
             current: None,
         };
         for stage in &self.stages {
+            let _t = reign_profile::scope(match stage {
+                Stage::Start => "tick: start",
+                Stage::Systems(_) => "tick: systems",
+                Stage::FixedUpdate => "tick: fixed_update",
+                Stage::Messages => "tick: messages",
+                Stage::LateUpdate => "tick: late_update",
+                Stage::Commands => "tick: commands",
+            });
             let flow = match stage {
                 Stage::Start => {
                     behaviours.start(&mut ctx);
@@ -601,6 +610,7 @@ impl<G: Game> Schedule<G> {
                 Stage::Systems(name) => {
                     let mut flow = Flow::Continue;
                     for system in self.systems.iter().filter(|s| s.stage == *name) {
+                        let _t = reign_profile::scope(system.name);
                         flow = (system.run)(&mut ctx);
                         if flow == Flow::EndTick {
                             break;

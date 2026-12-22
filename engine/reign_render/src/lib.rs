@@ -1500,11 +1500,13 @@ impl Renderer {
         };
         let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_frame(clear, &frame_view, (self.config.width, self.config.height));
+        let _t = reign_profile::scope("render: present");
         self.queue.present(frame);
     }
 
     /// The window's next texture, or `None` to skip this frame.
     fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+        let _t = reign_profile::scope("render: wait for a window image");
         let surface = self.surface.as_ref()?;
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
@@ -1526,6 +1528,11 @@ impl Renderer {
     /// Draws the queued world, post chain and overlay into `view`, `size`
     /// pixels, letterboxed at a whole-number scale, and submits it.
     fn render_frame(&mut self, clear: Color, view: &wgpu::TextureView, size: (u32, u32)) {
+        if reign_profile::on() {
+            timing::watch(&self.device, &self.queue);
+        }
+        let encoding = reign_profile::scope("render: encode");
+        let uploading = reign_profile::scope("render: upload");
         self.mesh_stats = self.batches.iter().fold((0, 0), |(calls, n), b| match b {
             Batch::Meshes(d) => (calls + 1, n + (d.end - d.start) as usize),
             _ => (calls, n),
@@ -1583,6 +1590,7 @@ impl Renderer {
             .collect();
         self.meshes.plan_shadow_cache(&draws);
         self.meshes.upload(&self.device, &self.queue);
+        drop(uploading);
 
         let mut encoder = self
             .device
@@ -1725,7 +1733,14 @@ impl Renderer {
             }
         }
         let viewport = integer_viewport(size.0, size.1);
-        self.post.render(&self.device, &self.queue, &mut encoder, view, viewport, self.target.size());
+        self.post.render(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            view,
+            viewport,
+            self.target.size(),
+        );
         if !self.overlay.is_empty() {
             let mut pass = begin_pass(&mut encoder, view, None, "overlay pass");
             let (x, y, w, h) = viewport;
@@ -1738,7 +1753,12 @@ impl Renderer {
             self.draw_batches(&mut pass, &self.screen, true);
         }
         timing::resolve(&mut encoder);
-        self.queue.submit([encoder.finish()]);
+        drop(encoding);
+        {
+            let _t = reign_profile::scope("render: submit");
+            self.queue.submit([encoder.finish()]);
+        }
+        timing::submitted();
         self.clear_queue();
     }
 
@@ -2013,8 +2033,12 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("host frame") });
         let size = (self.config.width, self.config.height);
         let mut buffers = draw(&self.device, &self.queue, &mut encoder, &view, size);
-        buffers.push(encoder.finish());
-        self.queue.submit(buffers);
+        {
+            let _t = reign_profile::scope("render: submit");
+            buffers.push(encoder.finish());
+            self.queue.submit(buffers);
+        }
+        let _t = reign_profile::scope("render: present");
         self.queue.present(frame);
     }
 }

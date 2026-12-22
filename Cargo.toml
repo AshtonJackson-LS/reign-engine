@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "engine/reign_core",
+    "engine/reign_profile",
     "engine/reign_audio",
     "engine/reign_physics",
     "engine/reign_combat",
@@ -35,6 +36,7 @@ publish = false
 
 [workspace.dependencies]
 reign_core = { path = "engine/reign_core" }
+reign_profile = { path = "engine/reign_profile" }
 reign_audio = { path = "engine/reign_audio" }
 reign_physics = { path = "engine/reign_physics" }
 reign_combat = { path = "engine/reign_combat" }

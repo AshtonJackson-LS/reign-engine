@@ -415,7 +415,7 @@ pub fn check_settings(settings: Result<Settings, String>, db: &AssetDb, report: 
 }
 
 /// The project's `input.ron`: `None` if it has none, an error if it's wrong.
-fn input_map(db: &AssetDb) -> Result<InputMap, String> {
+pub(crate) fn input_map(db: &AssetDb) -> Result<InputMap, String> {
     match db.bytes_at(INPUT_FILE) {
         Ok(bytes) => InputMap::parse(&String::from_utf8_lossy(&bytes)),
         Err(_) => Ok(InputMap::default()),
@@ -590,6 +590,25 @@ pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
         holds.push(Hold { button: Button::ALL[index], from, to, look });
     }
     Ok(holds)
+}
+
+/// Presses what `holds` hold on tick `tick`.
+fn hold_at(holds: &[Hold], tick: u64, frame: &mut InputFrame) {
+    let (mut dx, mut dy) = (0, 0);
+    for hold in holds.iter().filter(|h| h.from <= tick && tick <= h.to) {
+        match hold.look {
+            Some((x, y)) => (dx, dy) = (dx + x, dy + y),
+            None => frame.set(hold.button, true),
+        }
+    }
+    frame.set_look(dx, dy);
+}
+
+/// The input `holds` make on tick `tick`.
+pub(crate) fn input_at(holds: &[Hold], tick: u64) -> InputFrame {
+    let mut frame = InputFrame::default();
+    hold_at(holds, tick, &mut frame);
+    frame
 }
 
 /// Where a `--click` points.
@@ -791,14 +810,7 @@ fn simulate_world(
         } else if !sim.clicks.is_empty() {
             frame.set_pointer(pointer.pointer(&world.scene, screen, None, false, cells));
         }
-        let (mut dx, mut dy) = (0, 0);
-        for hold in sim.input.iter().filter(|h| h.from <= tick && tick <= h.to) {
-            match hold.look {
-                Some((x, y)) => (dx, dy) = (dx + x, dy + y),
-                None => frame.set(hold.button, true),
-            }
-        }
-        frame.set_look(dx, dy);
+        hold_at(&sim.input, tick, &mut frame);
         for event in runtime::tick(&mut world, frame, &behaviours, &schedule, &registry, Some(db)) {
             let mut entry = vec![("tick", Json::Int(tick.into()))];
             match event {

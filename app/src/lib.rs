@@ -44,6 +44,7 @@ mod gizmos;
 pub mod headless;
 pub mod icon;
 mod input;
+mod live;
 mod lod;
 pub mod navmesh;
 pub mod ocean;
@@ -152,7 +153,8 @@ pub mod prelude {
     pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
 }
 
-const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
+const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--fullscreen] [--exit-after SECONDS]
+                                  [--profile FILE] [--ticks FROM-TO] [--input SPEC] [--no-vsync]
        reign-engine [PROJECT_DIR] --export OUT_DIR
        reign-engine [PROJECT_DIR] --check
        reign-engine [PROJECT_DIR] --describe
@@ -163,6 +165,11 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
        reign-engine [PROJECT_DIR] --screenshot FILE [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --new-scene ASSET_PATH
        reign-engine [PROJECT_DIR] [--scene ASSET_PATH] (--spawn NAME | --set TARGET=VALUE | --remove TARGET)... [--dry-run]
+  --play      start in Play; --fullscreen with the Game view over the whole screen, as F11 does
+  --profile   write where each frame's time went to FILE, as JSON: ticks, scripts, drawing, waiting,
+              the editor and the GPU's passes (with --play, or on the game itself)
+  --ticks     play the first FROM ticks at once, then quit after tick TO; --input works here too
+  --no-vsync  don't wait for the display, to see what a frame costs
   --check     load every scene and prefab; print problems as JSON (exit 1 on errors)
   --check-code compile the project's code (cargo check); print errors and warnings with file and
               line as JSON (exit 1 if it doesn't compile)
@@ -200,6 +207,8 @@ pub fn run(scripts: Scripts) {
     let mut project_dir = None;
     let mut scene = None;
     let mut start_playing = false;
+    let mut fullscreen = false;
+    let mut live = live::Live::default();
     let mut exit_after = None;
     let mut export_to = None;
     let mut headless = None;
@@ -210,7 +219,15 @@ pub fn run(scripts: Scripts) {
     let (mut edits, mut dry_run) = (Vec::new(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(taken) = live.flag(&arg, || args.next()) {
+            if let Err(e) = taken {
+                eprintln!("{e}\n{USAGE}");
+                std::process::exit(2);
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--fullscreen" => fullscreen = true,
             "--play" => start_playing = true,
             "--scene" => {
                 let Some(path) = args.next() else {
@@ -434,6 +451,13 @@ pub fn run(scripts: Scripts) {
         ..config.app
     };
     config.start_playing = start_playing;
+    config.game_fullscreen = fullscreen;
+    config.vsync = live.no_vsync.then_some(false);
+    live.input = sim_input;
+    if let Err(e) = live.begin(DB.get()) {
+        eprintln!("{e}\n{USAGE}");
+        std::process::exit(2);
+    }
     run_editor(config, move |_ctx| ReignEngine::new(project, scripts, scene));
 }
 

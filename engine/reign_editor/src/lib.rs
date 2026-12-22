@@ -547,6 +547,10 @@ pub struct EditorConfig {
     pub app: AppConfig,
     /// Start a run (as if Play were pressed) instead of edit mode.
     pub start_playing: bool,
+    /// Start with the Game view over the whole screen, as F11 does.
+    pub game_fullscreen: bool,
+    /// `Some(false)` doesn't wait for the display, for measuring.
+    pub vsync: Option<bool>,
 }
 
 impl Default for EditorConfig {
@@ -559,6 +563,8 @@ impl Default for EditorConfig {
                 ..AppConfig::default()
             },
             start_playing: false,
+            game_fullscreen: false,
+            vsync: None,
         }
     }
 }

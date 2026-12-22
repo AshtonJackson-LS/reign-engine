@@ -327,6 +327,9 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         let pads = Pads::new();
         let mut app = make(&mut Ctx::hosted(&window, &mut renderer, &pads, event_loop, None));
         let mut play = PlayControl::new(self.config.app.tick_hz);
+        if self.config.vsync == Some(false) {
+            renderer.set_vsync(false);
+        }
         if self.config.start_playing {
             play.play(|| app.snapshot());
         }
@@ -416,7 +419,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 tilemap_was_visible: false,
                 status: None,
                 command: false,
-                game_fullscreen: false,
+                game_fullscreen: self.config.game_fullscreen,
                 fullscreen_since: None,
                 fill_view: false,
                 scene_space: None,
@@ -614,6 +617,8 @@ impl<A: EditorApp> Session<A> {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        reign_profile::frame();
+        let _t = reign_profile::scope("frame");
         let now = Instant::now();
         let elapsed = now - self.last_frame;
         let dt = elapsed.as_secs_f32().min(0.1);
@@ -674,6 +679,7 @@ impl<A: EditorApp> Session<A> {
             let mut ctx =
                 Ctx::hosted(&self.window, &mut self.renderer, &self.pads, event_loop, view);
             self.app.update(&mut ctx, &frame);
+            reign_profile::count("ticks", f64::from(ticks));
             for index in 0..ticks {
                 self.app.tick(&mut TickCtx::hosted(&self.pads, event_loop, index, ticks));
             }
@@ -690,8 +696,10 @@ impl<A: EditorApp> Session<A> {
             // Bring outside state into the scene, and note it before the UI.
             self.app.sync_scene();
         }
+        let checking = reign_profile::scope("editor: scene copy and checksum");
         let base = self.app.scene().cloned();
         let base_hash = base.as_ref().map(checksum);
+        drop(checking);
         if self.saved.is_none() {
             self.saved = base.as_ref().map(saved_text_hash);
             self.dirty_cache = None;
@@ -745,6 +753,7 @@ impl<A: EditorApp> Session<A> {
             ..
         } = self;
         let prefab_name = prefab_mode.as_ref().map(|m| m.name.clone());
+        let panels_scope = reign_profile::scope("editor: panels");
         let output = egui.run_ui(input, |ui| {
             shortcuts(ui, app, panels, &mut requests);
             let fullscreen = panels.game_fullscreen;
@@ -825,6 +834,7 @@ impl<A: EditorApp> Session<A> {
             }
             scene_dialogs(ui.ctx(), app, panels, &mut requests);
         });
+        drop(panels_scope);
         self.app.set_play_mode(self.play.mode());
         self.panels.scene_shown = self.panels.scene_shown_now;
         self.panels.game_shown = self.panels.game_shown_now;
@@ -855,7 +865,10 @@ impl<A: EditorApp> Session<A> {
         self.draw_material_preview();
         self.draw_canvas_design();
         let quit = requests.quit;
-        self.track_edits(base, base_hash, requests);
+        {
+            let _t = reign_profile::scope("editor: notice edits");
+            self.track_edits(base, base_hash, requests);
+        }
         self.auto_save_prefab();
         self.answer_switch();
         self.import_dropped(dropped);
@@ -863,6 +876,7 @@ impl<A: EditorApp> Session<A> {
             event_loop.exit();
         }
         self.egui_winit.handle_platform_output(&self.window, output.platform_output);
+        let _present = reign_profile::scope("editor: draw UI");
         let ppp = output.pixels_per_point;
         let jobs = self.egui.tessellate(output.shapes, ppp);
         // Drained, not just read: egui checks every delta was applied.

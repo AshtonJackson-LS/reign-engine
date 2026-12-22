@@ -387,6 +387,11 @@ impl World {
         &self.ui
     }
 
+    /// The next tick's number: how many have run.
+    pub(crate) fn now(&self) -> u64 {
+        self.tick
+    }
+
     /// Whether a script locked the cursor with `ctx.lock_cursor`.
     pub fn cursor_locked(&self) -> bool {
         self.cursor_locked
