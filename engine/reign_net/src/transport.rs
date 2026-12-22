@@ -23,7 +23,7 @@ pub trait Transport {
 }
 
 /// A [`Transport`] as a socket for [`crate::start`]. Messages are encoded
-/// as ggrs's own UDP socket encodes them.
+/// with postcard, so both ends must be a [`Routed`].
 pub struct Routed {
     transport: Box<dyn Transport>,
 }
@@ -47,7 +47,7 @@ impl Routed {
 
 impl NonBlockingSocket<SocketAddr> for Routed {
     fn send_to(&mut self, msg: &Message, addr: &SocketAddr) {
-        let (Some(peer), Ok(packet)) = (Self::peer(addr), bincode::serialize(msg)) else {
+        let (Some(peer), Ok(packet)) = (Self::peer(addr), postcard::to_stdvec(msg)) else {
             return;
         };
         self.transport.send(peer, &packet);
@@ -59,7 +59,7 @@ impl NonBlockingSocket<SocketAddr> for Routed {
             .into_iter()
             // Anything that isn't a ggrs message (a stray packet) is dropped.
             .filter_map(|(peer, packet)| {
-                Some((Self::addr(peer), bincode::deserialize(&packet).ok()?))
+                Some((Self::addr(peer), postcard::from_bytes(&packet).ok()?))
             })
             .collect()
     }
