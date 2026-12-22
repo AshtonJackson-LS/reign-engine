@@ -255,7 +255,7 @@ struct PostUniform {
     grade: [f32; 4],
     lift: [f32; 4],
     gain: [f32; 4],
-    /// Time in seconds, then unused.
+    /// Time in seconds, whether the world is upscaled, then unused.
     time: [f32; 4],
     /// Chromatic aberration, tonemapping (0 soft, 1 none, 2 neutral, 3
     /// ACES), white balance on, lens distortion on.
@@ -454,8 +454,10 @@ impl Post {
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::TextureView,
         viewport: (u32, u32, u32, u32),
+        world: (u32, u32),
     ) {
         let l = self.lighting;
+        let upscale = if viewport.2 > world.0 { 1.0 } else { 0.0 };
         let shafts = l.shafts.unwrap_or(Shafts {
             x: 0.0,
             y: 0.0,
@@ -481,7 +483,7 @@ impl Post {
             grade: [l.saturation, l.contrast, l.vignette, l.grain],
             lift: rgb(l.lift),
             gain: rgb(l.gain),
-            time: [self.started.elapsed().as_secs_f32() % 1000.0, 0.0, 0.0, 0.0],
+            time: [self.started.elapsed().as_secs_f32() % 1000.0, upscale, 0.0, 0.0],
             ..effects_uniform(&self.effects)
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));

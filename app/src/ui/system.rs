@@ -13,7 +13,7 @@ use reign::scene::{ObjectId, Scene};
 use super::layout::{Cells, reference_layout};
 use super::{
     ButtonAction, Canvas, UiButton, UiScreen, UiSlider, UiState, UiToggle, by_index, canvas_of,
-    interactable, is_selectable, screen_of, screens_of, selectable_at, start_screen,
+    interactable, screen_of, screens_of, selectable_at, start_screen,
 };
 use crate::runtime::Message;
 
@@ -363,13 +363,27 @@ impl EventSystem {
 
 /// Every button, toggle and slider on an active canvas, in hierarchy order.
 pub fn selectables(scene: &Scene) -> Vec<ObjectId> {
-    scene
-        .walk()
-        .into_iter()
-        .filter(|&id| {
-            is_selectable(scene, id) && scene.is_active(id) && canvas_of(scene, id).is_some()
-        })
-        .collect()
+    // From the components, not the whole scene: a game has thousands of
+    // objects and few controls.
+    let buttons = scene.iter::<UiButton>().map(|(id, _)| id);
+    let toggles = scene.iter::<UiToggle>().map(|(id, _)| id);
+    let sliders = scene.iter::<UiSlider>().map(|(id, _)| id);
+    let mut found: Vec<ObjectId> = buttons.chain(toggles).chain(sliders).collect();
+    found.retain(|&id| canvas_of(scene, id).is_some());
+    // Where each is among its siblings, from the top down.
+    found.sort_by_cached_key(|&id| {
+        let mut path = Vec::new();
+        let mut at = Some(id);
+        while let Some(o) = at {
+            at = scene.parent(o);
+            let among = at.map_or(scene.roots(), |p| scene.children(p));
+            path.push(among.iter().position(|&c| c == o));
+        }
+        path.reverse();
+        path
+    });
+    found.dedup();
+    found
 }
 
 /// Sets a slider's value to what `to` makes of it (snapped), sending its

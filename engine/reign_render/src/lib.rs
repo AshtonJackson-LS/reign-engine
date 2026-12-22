@@ -215,6 +215,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     target: Target,
+    /// Percent of the window's size the world is drawn at.
+    render_scale: u32,
     /// Indexed by [`Blend`].
     rect_pipelines: [wgpu::RenderPipeline; 2],
     rect_buffer: wgpu::Buffer,
@@ -521,6 +523,7 @@ impl Renderer {
             layer: Layer::World,
             offset: [0.0, 0.0],
             draw_scale: 1.0,
+            render_scale: 100,
             blend: Blend::Alpha,
             tex_layout,
             sampler,
@@ -575,7 +578,8 @@ impl Renderer {
     /// Resizes the HDR target to the output's whole-number view scale.
     fn fit_target(&mut self) {
         let (width, height) = self.output_size();
-        let scale = view_scale(width, height);
+        // Part of the window's size, rounded up to a whole-number scale.
+        let scale = (view_scale(width, height) * self.render_scale).div_ceil(100).max(1);
         if scale != self.target.scale {
             self.target = create_target(&self.device, scale);
             self.meshes.resize(&self.device, self.target.size());
@@ -589,6 +593,19 @@ impl Renderer {
                 &self.target.material,
                 self.target.size(),
             );
+        }
+    }
+
+    /// Draws the world at this percent of the window's size (25 to 100) and
+    /// enlarges it to fit; overlays and the UI stay sharp. Pixels are most of
+    /// a 3D frame's cost on the GPU, and 75 needs about half as many. The
+    /// target stays a whole multiple of the view, so it's rounded up: at 2560
+    /// by 1440, 75 is 1920 by 1080 and 50 is 1280 by 720.
+    pub fn set_render_scale(&mut self, percent: u32) {
+        let percent = percent.clamp(25, 100);
+        if self.render_scale != percent {
+            self.render_scale = percent;
+            self.fit_target();
         }
     }
 
@@ -1708,7 +1725,7 @@ impl Renderer {
             }
         }
         let viewport = integer_viewport(size.0, size.1);
-        self.post.render(&self.device, &self.queue, &mut encoder, view, viewport);
+        self.post.render(&self.device, &self.queue, &mut encoder, view, viewport, self.target.size());
         if !self.overlay.is_empty() {
             let mut pass = begin_pass(&mut encoder, view, None, "overlay pass");
             let (x, y, w, h) = viewport;

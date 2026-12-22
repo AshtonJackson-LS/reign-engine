@@ -1841,7 +1841,8 @@ impl Sprites {
         if in_3d {
             r.set_camera3d(&seen_from);
             r.set_wind(wind);
-            let (antialiasing, pixelated) = scene3d::scene_quality(scene);
+            let (antialiasing, pixelated, render_scale) = scene3d::scene_quality(scene);
+            r.set_render_scale(render_scale);
             if r.mesh_pixelated() != pixelated {
                 r.set_mesh_pixelated(pixelated);
             }

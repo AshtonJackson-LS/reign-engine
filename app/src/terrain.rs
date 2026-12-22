@@ -280,11 +280,13 @@ pub fn heightfield(scene: &Scene, id: ObjectId, t: &Terrain3D) -> Arc<Heightfiel
     let version =
         if t.heightmap.is_none() { 0 } else { db.map_or(0, |d| d.version(t.heightmap.guid)) };
     let grid_key = (cells, t.heightmap.guid, version, t.seed, t.hills, t.octaves, t.roughness);
-    cached(&FIELDS, (grid_key, size, corner), || Heightfield {
-        origin: corner,
-        cell: ((size.x / cells as P).max(1), (size.z / cells as P).max(1)),
-        cells,
-        heights: grid.iter().map(|&h| mul(h, size.y)).collect(),
+    cached(&FIELDS, (grid_key, size, corner), || {
+        Heightfield::new(
+            corner,
+            ((size.x / cells as P).max(1), (size.z / cells as P).max(1)),
+            cells,
+            grid.iter().map(|&h| mul(h, size.y)).collect(),
+        )
     })
 }
 

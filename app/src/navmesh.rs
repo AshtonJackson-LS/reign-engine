@@ -506,7 +506,9 @@ impl NavGrid {
             }
         };
         let mut points = vec![snap(a, from)];
-        points.extend(cells[1..cells.len().saturating_sub(1)].iter().map(|&k| self.point(k)));
+        // Nothing is between the ends when they're in one cell or two.
+        let between = cells.get(1..cells.len() - 1).unwrap_or_default();
+        points.extend(between.iter().map(|&k| self.point(k)));
         points.push(snap(b, to));
         Some(self.smooth(&points))
     }

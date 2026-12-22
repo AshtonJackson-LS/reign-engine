@@ -556,6 +556,33 @@ fn lens_dirt(uv: vec2<f32>) -> f32 {
     return blotch * 0.7 + spots * 0.5;
 }
 
+// The world drawn smaller than the window, made to fill it: Catmull-Rom in
+// five bilinear reads, which keeps edges crisp where bilinear blurs them,
+// held between the four nearest texels so that bright edges don't ring.
+fn upscaled(uv: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let at = uv * size;
+    let centre = floor(at - 0.5) + 0.5;
+    let f = at - centre;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let p0 = (centre - 1.0) / size;
+    let p3 = (centre + 2.0) / size;
+    let p12 = (centre + w2 / w12) / size;
+    var sum = vec4(textureSample(world, lin, p12).rgb, 1.0) * (w12.x * w12.y);
+    sum += vec4(textureSample(world, lin, vec2(p12.x, p0.y)).rgb, 1.0) * (w12.x * w0.y);
+    sum += vec4(textureSample(world, lin, vec2(p0.x, p12.y)).rgb, 1.0) * (w0.x * w12.y);
+    sum += vec4(textureSample(world, lin, vec2(p3.x, p12.y)).rgb, 1.0) * (w3.x * w12.y);
+    sum += vec4(textureSample(world, lin, vec2(p12.x, p3.y)).rgb, 1.0) * (w12.x * w3.y);
+    let a = textureSample(world, pixel, centre / size).rgb;
+    let b = textureSample(world, pixel, (centre + vec2(1.0, 0.0)) / size).rgb;
+    let c = textureSample(world, pixel, (centre + vec2(0.0, 1.0)) / size).rgb;
+    let d = textureSample(world, pixel, (centre + 1.0) / size).rgb;
+    return clamp(sum.rgb / sum.w, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var uv = in.uv;
@@ -572,6 +599,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         textureSample(world, lin, uv).rgb,
         rolled,
     );
+    if post.time.y > 0.5 {
+        world_rgb = upscaled(uv, vec2<f32>(textureDimensions(world)));
+    }
     if post.effects.x > 0.0 {
         // Red stays, green and blue are pulled in towards the centre,
         // more further out (URP's).
@@ -2646,7 +2676,12 @@ fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
         n = -u.forward.xyz;
     }
     n = normalize(n);
-    if dot(n, u.forward.xyz) > 0.0 {
+    // Facing the camera means against the ray through this pixel (from the
+    // near plane, so orthographic views work too), not against the way the
+    // camera looks: from a camera tilted up, level ground is still in view.
+    let uv_here = at.xy / vec2<f32>(textureDimensions(depth));
+    let lens = u.inverse * vec4(uv_here.x * 2.0 - 1.0, 1.0 - uv_here.y * 2.0, 0.0, 1.0);
+    if dot(n, here - lens.xyz / lens.w) > 0.0 {
         n = -n;
     }
     // Two directions along the surface (Duff et al.), turned by a different
