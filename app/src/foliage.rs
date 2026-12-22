@@ -258,6 +258,8 @@ impl Area {
 #[derive(Default)]
 pub struct Ground {
     colliders: Vec<crate::physics3d::GroundCollider>,
+    /// How far through the scene's changes it is.
+    seen: u64,
     /// Goes up when a collider changes; and what it was before that.
     version: u64,
     before: u64,
@@ -268,7 +270,7 @@ pub struct Ground {
 impl Ground {
     /// Brings it up to date with the scene.
     pub fn refresh(&mut self, scene: &Scene) {
-        let now = crate::physics3d::ground_colliders(scene);
+        let Some(now) = crate::physics3d::ground_colliders(scene, &mut self.seen) else { return };
         let mut changed = Vec::new();
         let mut note = |c: &crate::physics3d::GroundCollider| {
             let b = c.bounds;

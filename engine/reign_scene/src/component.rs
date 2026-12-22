@@ -64,6 +64,11 @@ pub(crate) struct Storage<T> {
     /// reused, so equal stamps mean equal contents. Not part of `Hash` or
     /// `Eq`.
     pub(crate) stamp: u64,
+    /// For each of `items`, `stamp` as it was when that one may last have
+    /// been written.
+    pub(crate) stamps: Vec<u64>,
+    /// `stamp` as it was when an item was last added or removed.
+    pub(crate) members: u64,
 }
 
 /// Where the next storage stamp comes from: shared by every scene, so a
@@ -76,7 +81,8 @@ pub(crate) fn next_stamp() -> u64 {
 
 impl<T> Storage<T> {
     pub(crate) fn new() -> Self {
-        Storage { items: Vec::new(), stamp: next_stamp() }
+        let stamp = next_stamp();
+        Storage { items: Vec::new(), stamp, stamps: Vec::new(), members: stamp }
     }
 
     pub(crate) fn find(&self, id: ObjectId) -> Result<usize, usize> {
@@ -88,22 +94,91 @@ impl<T> Storage<T> {
     }
 
     pub(crate) fn get_mut(&mut self, id: ObjectId) -> Option<&mut T> {
-        self.find(id).ok().map(|i| &mut self.items[i].1)
+        self.find(id).ok().map(|i| self.at_mut(i))
+    }
+
+    /// The item at `at`, to write to.
+    pub(crate) fn at_mut(&mut self, at: usize) -> &mut T {
+        self.stamps[at] = self.stamp;
+        &mut self.items[at].1
+    }
+
+    /// Every item, to write to (but not to add to or remove from).
+    pub(crate) fn all_mut(&mut self) -> &mut [(ObjectId, T)] {
+        self.stamps.fill(self.stamp);
+        &mut self.items
     }
 
     /// Adds or replaces; returns the old value.
     pub(crate) fn insert(&mut self, id: ObjectId, value: T) -> Option<T> {
         match self.find(id) {
-            Ok(i) => Some(std::mem::replace(&mut self.items[i].1, value)),
+            Ok(i) => Some(std::mem::replace(self.at_mut(i), value)),
             Err(i) => {
                 self.items.insert(i, (id, value));
+                self.stamps.insert(i, self.stamp);
+                self.members = self.stamp;
                 None
             }
         }
     }
 
     pub(crate) fn remove(&mut self, id: ObjectId) -> Option<T> {
-        self.find(id).ok().map(|i| self.items.remove(i).1)
+        self.find(id).ok().map(|i| {
+            self.stamps.remove(i);
+            self.members = self.stamp;
+            self.items.remove(i).1
+        })
+    }
+}
+
+/// The components of one type as [`Scene::changes`](crate::Scene::changes)
+/// last saw them.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    stamp: u64,
+    members: u64,
+    items: Vec<(ObjectId, u64)>,
+}
+
+impl Seen {
+    /// Catches up with `storage`: see [`Scene::changes`](crate::Scene::changes).
+    pub(crate) fn update<T>(
+        &mut self,
+        storage: Option<&Storage<T>>,
+        mut changed: impl FnMut(ObjectId),
+    ) -> bool {
+        let (stamp, members) = storage.map_or((0, 0), |s| (s.stamp, s.members));
+        if stamp == self.stamp {
+            return false;
+        }
+        self.stamp = stamp;
+        if let Some(s) = storage
+            && members == self.members
+        {
+            for (seen, now) in self.items.iter_mut().zip(&s.stamps) {
+                if seen.1 != *now {
+                    seen.1 = *now;
+                    changed(seen.0);
+                }
+            }
+            return false;
+        }
+        self.members = members;
+        let now: Vec<(ObjectId, u64)> = storage
+            .map(|s| s.items.iter().map(|(id, _)| *id).zip(s.stamps.iter().copied()).collect())
+            .unwrap_or_default();
+        let mut old = self.items.iter().peekable();
+        for item in &now {
+            while let Some(gone) = old.next_if(|o| o.0 < item.0) {
+                changed(gone.0);
+            }
+            if old.next_if(|o| o.0 == item.0) != Some(item) {
+                changed(item.0);
+            }
+        }
+        old.for_each(|gone| changed(gone.0));
+        self.items = now;
+        true
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use reign_core::FxVec2;
 
-use crate::component::{Bounds, Component, ErasedStorage, Storage, next_stamp};
+use crate::component::{Bounds, Component, ErasedStorage, Seen, Storage, next_stamp};
 use crate::object::{GameObject, ObjectId, Transform};
 use crate::reflect::Reflect;
 use crate::registry::ComponentInfo;
@@ -146,6 +146,20 @@ impl Scene {
     /// these components until they change.
     pub fn content_stamp<T: Component>(&self) -> u64 {
         self.typed_index::<T>().map_or(0, |i| self.components[i].1.stamp())
+    }
+
+    /// Calls `changed` with each object whose `T` was added, removed or may
+    /// have been written since `seen` was last given here (with this scene
+    /// or any other), in id order, and brings `seen` up to date. Whether
+    /// any was added or removed. For keeping something worked out from many
+    /// components while a few of them change.
+    pub fn changes<T: Component>(&self, seen: &mut Seen, changed: impl FnMut(ObjectId)) -> bool {
+        seen.update(self.storage::<T>(), changed)
+    }
+
+    /// Every object with a `T`, active or not, by id.
+    pub fn ids_with<T: Component>(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.storage::<T>().into_iter().flat_map(|s| s.items.iter().map(|(id, _)| *id))
     }
 
     /// Whether `id` names a live object (not a despawned one, nor whatever
@@ -543,7 +557,7 @@ impl Scene {
     pub fn get_mut<T: Component>(&mut self, id: ObjectId) -> Option<&mut T> {
         let i = self.typed_index::<T>()?;
         let at = downcast::<T>(&*self.components[i].1).find(id).ok()?;
-        Some(&mut downcast_mut::<T>(unique(&mut self.components[i].1)).items[at].1)
+        Some(downcast_mut::<T>(unique(&mut self.components[i].1)).at_mut(at))
     }
 
     /// How many objects have a `T` (active or not).
@@ -566,7 +580,7 @@ impl Scene {
         let index = self.typed_index::<T>();
         let Scene { slots, components, .. } = self;
         let items = match index {
-            Some(i) => &mut downcast_mut::<T>(unique(&mut components[i].1)).items[..],
+            Some(i) => downcast_mut::<T>(unique(&mut components[i].1)).all_mut(),
             None => &mut [][..],
         };
         let slots = &**slots;
@@ -607,8 +621,8 @@ impl Scene {
             (&mut hi[0].1, &mut lo[ib].1)
         };
         Join2 {
-            a: downcast_mut::<A>(unique(sa)).items.iter_mut().peekable(),
-            b: downcast_mut::<B>(unique(sb)).items.iter_mut().peekable(),
+            a: downcast_mut::<A>(unique(sa)).all_mut().iter_mut().peekable(),
+            b: downcast_mut::<B>(unique(sb)).all_mut().iter_mut().peekable(),
             slots,
         }
     }
@@ -775,7 +789,7 @@ macro_rules! query_tuple {
                 #[allow(non_snake_case)]
                 let [$($t),+] = stores;
                 ($(ComponentViewMut {
-                    items: &mut downcast_mut::<$t>(unique(&mut $t.1)).items,
+                    items: downcast_mut::<$t>(unique(&mut $t.1)).all_mut(),
                     slots: &scene.slots,
                 },)+)
             }
