@@ -61,6 +61,14 @@ cargo run -p reign_engine -- PROJECT_DIR --spawn Coin --set "Coin.position=(120,
   `Object.Component.field` (or `Object.position`, `name`, `tag`, `active`,
   `parent`), and a missing component is added. Any failed edit saves
   nothing; `--dry-run` never saves. See `app/src/scene_edit.rs`.
+- `--profile FILE --ticks FROM-TO` opens the real window (the editor with
+  `--play`, or an exported game), plays the first `FROM` ticks at once,
+  measures until `TO` and quits, leaving frames a second and each part's
+  time on the CPU and GPU in `FILE` as JSON. `--input` holds actions,
+  `--no-vsync` stops waiting for the display, and `--fullscreen` or `--size
+  WxH` sets the window. Time a part with `reign::profile::scope("name")`,
+  which costs next to nothing while nobody measures. Nothing else heavy
+  should be running, and the window must stay in front.
 - `--new-scene ASSET_PATH` makes a scene with a Main Camera, as Scene → New
   Scene does (a bare name goes in `scenes/`), and never overwrites one.
 
@@ -89,6 +97,11 @@ draws scenes through `view.rs` that way (skipped where there's no GPU).
   Floats are fine in drawing and editor code.
 - **2D world y grows downwards.** Negative y velocity is up. 3D uses y up;
   its gravity pulls along negative y.
+- **Don't work out per frame or per ray what the scene already knows.**
+  A scene has thousands of objects: `Scene::object_stamps`,
+  `content_stamp` and `changes` say which were written since you last
+  looked. `object_mut` and `get_mut` count as writes, so don't call them
+  just to read.
 - **Presentation never feeds the simulation.** Sounds leave a tick as
   `Event`s (`ctx.emit`); the mixer is outside rollback. Animation state is
   the opposite: an `Animator`'s clock is in the component, so frames and
@@ -118,6 +131,7 @@ draws scenes through `view.rs` that way (skipped where there's no GPU).
 | What scripts can call (`ctx.…`) | `app/src/runtime.rs` (`CtxExt`), `app/src/lib.rs` (`prelude`) |
 | Built-in components | `app/src/components.rs`, `app/src/physics.rs`, `app/src/physics3d.rs` |
 | Deterministic 3D physics: bodies/colliders, frozen-rotation solver, raycasts and character sliding | `app/src/physics3d.rs`; high-precision integer maths and shapes in `engine/reign_physics/src/precise.rs` and `shape3d.rs`; merged contacts in `runtime::physics_system`; collider outlines in `scene3d.rs` |
+| The list of 3D colliders every ray, character, agent, bake and tick shares, and its tree of boxes | `app/src/colliders3d.rs` (a child of `physics3d`: `with`, `Colliders::near`, `ray`, `of`; the tests compare it with a new list at every use), `engine/reign_physics/src/tree3d.rs`; what it follows changes by: `Scene::changes` and `Seen` in `engine/reign_scene/src/component.rs`, `object_stamps` in `scene.rs` |
 | Normal maps, light masks and the Lighting tab: the generator, edit and shading maths (pure, tested); the tab and its Modify dialog; the renderer's material pass and light shader; packing a sheet's maps for the renderer; `Light2D` / `AmbientLight` | `engine/reign_assets/src/lighting/` (`generate.rs`, `modify.rs`, `shade.rs`), `engine/reign_editor/src/lighting_editor.rs` and `lighting_modify.rs`, `engine/reign_render` (`Renderer::set_material`, the `LIGHT` and `SPRITE_MATERIAL` shaders in `shaders.rs`, `post.rs`), `app/src/view.rs` (`sheet_material`, `draw_lights`), `app/src/components.rs` |
 | Gizmos: the `Gizmos` line collector, the `Behaviour::gizmos` hook, what the Scene view draws and its toggles | `engine/reign_scene/src/gizmos.rs`, `engine/reign_behaviour/src/lib.rs` (`draw_gizmos`), `app/src/gizmos.rs` (`Options`, the Gizmos menu), `draw_scene` and `scene_view_ui` in `app/src/editor.rs`, the Scene view strip in `Viewer::game` (`engine/reign_editor/src/shell.rs`) |
 | Trail Renderer: the `TrailRenderer` component (points are game state), its tick (`trail_system` in `runtime.rs`), drawing | `app/src/components.rs`, `app/src/trail.rs`, `app/src/view.rs`, `Renderer::line`/`parallelogram` in `engine/reign_render/src/lib.rs` |
@@ -131,6 +145,8 @@ draws scenes through `view.rs` that way (skipped where there's no GPU).
 | 3D crossfades and animator controllers: the `*.controller.ron` format and choosing transitions; blending poses; the tick (clocks, fades, transitions, clip lengths); the script calls | `engine/reign_assets/src/animator.rs` (`AnimatorController::choose`, `STARTER`), `blend_poses` in `engine/reign_assets/src/skeleton.rs`, `app/src/animation3d.rs` (`advance`), `Animator3D::crossfade` and `pose` in `app/src/scene3d.rs`, `play_animation3d`/`set_anim_param3d` in `CtxExt` (`app/src/runtime.rs`), Create > Animator Controller in `engine/reign_editor/src/assets_ui.rs` |
 | The Material tab: editing, saving and its preview (drawn by a second renderer on the same GPU: `Renderer::sibling`, `Shell::draw_material_preview`, `EditorApp::draw_material_preview`, `Sprites::draw_material_preview` in `app/src/view.rs`; the CPU-shaded fallback and the Project panel's thumbnails); + Create > Material | `engine/reign_editor/src/material_editor.rs`, `engine/reign_editor/src/material_preview.rs` (keep its shading in step with the `MESH` shader), `Open::Material` and `new_material` in `engine/reign_editor/src/assets_ui.rs`, `Tab::Material` in `engine/reign_editor/src/shell.rs` |
 | Instancing (`Renderer::draw_mesh_instances`, `mesh_stats`, batching by mesh/material in `draw_objects`), LODs (`LodGroup`, `MeshData::simplified`, `Camera3D::screen_share`, `lod_mesh` in `app/src/view.rs`) | `engine/reign_render/src/lib.rs`, `engine/reign_render/src/mesh.rs`, `engine/reign_render/src/math3d.rs`, `app/src/scene3d.rs`, `app/src/view.rs` |
+| The mesh list kept between frames, and which foliage patches are drawn | `Resident` (`move_entries`, `settle`) and `refresh_resident` in `app/src/view.rs`, `Ground` and `Placed` in `app/src/foliage.rs`, `Renderer::may_see` |
+| Measuring frames: scopes and counts, GPU pass times, `--profile` | `engine/reign_profile`, `engine/reign_render/src/timing.rs`, `app/src/live.rs` |
 | Foliage (`Foliage`, `Shape::Grass`/`MeshData::grass`, wind sway via `MeshFlags::wind` in the `MESH` shader) | `app/src/foliage.rs`, `draw_foliage` in `app/src/view.rs` |
 | 3D particles (`ParticleSystem3D`, the 3D emitter, billboards, additive mesh materials) | `app/src/particles3d.rs`, `draw_particles3d` and `prewarm_particles` in `app/src/view.rs`, `MeshMaterial::additive` in `engine/reign_render/src/mesh.rs` |
 | Character controllers (`CharacterController3D` move/step/slope/snap/carry, `PlayerController3D` and its camera rig, the Third Person Player preset) | `app/src/character3d.rs` (a child of `physics3d`, tests in `character3d_tests.rs`), `character_system` in `app/src/runtime.rs`, `create_player` in `app/src/scene3d.rs` |

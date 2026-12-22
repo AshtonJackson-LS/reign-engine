@@ -364,13 +364,13 @@ mod tests {
             |s, id, _| s.get_mut::<Transform3D>(id).unwrap().position = FxVec3::from_units(9, 9, 9),
             |s, _, p| s.get_mut::<Transform3D>(p).unwrap().rotation = FxVec3::from_units(0, 45, 0),
             |s, id, _| s.get_mut::<BoxCollider3D>(id).unwrap().is_trigger = true,
-            |s, id, _| drop(s.insert(id, Rigidbody3D::default())),
+            |s, id, _| assert!(s.insert(id, Rigidbody3D::default()).is_none()),
             |s, id, _| s.get_mut::<Rigidbody3D>(id).unwrap().body_type = BodyType::Static,
-            |s, id, _| drop(s.insert(id, SphereCollider3D::default())),
-            |s, id, _| drop(s.remove::<BoxCollider3D>(id)),
+            |s, id, _| assert!(s.insert(id, SphereCollider3D::default()).is_none()),
+            |s, id, _| assert!(s.remove::<BoxCollider3D>(id).is_some()),
             |s, _, p| s.object_mut(p).unwrap().active = false,
             |s, _, p| s.object_mut(p).unwrap().active = true,
-            |s, id, _| drop(s.remove::<Transform3D>(id)),
+            |s, id, _| assert!(s.remove::<Transform3D>(id).is_some()),
             |s, id, _| assert!(s.despawn(id)),
         ];
         for (n, change) in changes.into_iter().enumerate() {

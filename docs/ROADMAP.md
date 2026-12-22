@@ -381,3 +381,16 @@ in the renderer first, then into scenes and the editor.
   `ctx.touches_anything` don't.
 - [ ] Prefab variants and per-frame hurtboxes (see ENGINE.md's known
   limitations).
+- [x] A big 3D game (9,000 objects) ran at 35 to 70 FPS in the editor's
+  Play. The editor drew every Hierarchy row, checksummed the scene twice a
+  frame and, by touching each object, had the mesh list made again. Rows
+  out of sight are skipped, scenes are compared, and the mesh list, the 3D
+  colliders and foliage's ground follow what changed. `--profile` says
+  where a frame's time goes, in the real window.
+- [x] `Camera3D.render_scale` draws the world smaller and enlarges it.
+- [ ] What's left of a frame of that game is mostly wgpu's submit (1 ms),
+  queueing every mesh each frame (0.6 ms) though few change, and the
+  shadow pass (1.6 ms of GPU). Mesh instances kept on the GPU would cut the
+  first two.
+- [ ] Tests in `reign_render` can hang NVIDIA's Windows driver unless run
+  with `--test-threads 1`: each makes its own device.

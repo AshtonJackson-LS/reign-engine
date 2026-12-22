@@ -2438,7 +2438,7 @@ mod tests {
                 let id = s.spawn_child(tree, "New, in the empty slot");
                 s.insert(id, MeshRenderer::default());
             },
-            |s, _, tree| drop(s.remove::<Transform3D>(tree)),
+            |s, _, tree| assert!(s.remove::<Transform3D>(tree).is_some()),
         ];
         for (n, change) in changes.into_iter().enumerate() {
             change(&mut scene, &ids, tree);
