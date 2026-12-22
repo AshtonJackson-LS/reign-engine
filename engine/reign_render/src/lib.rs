@@ -2493,6 +2493,43 @@ fn create_texture_binding(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu
 mod tests {
     use super::*;
 
+    /// The world is drawn smaller and fills the same window.
+    #[cfg(feature = "hooks")]
+    #[test]
+    fn render_scale_draws_a_smaller_world_into_the_same_window() {
+        let size = (VIEW_WIDTH * 4, VIEW_HEIGHT * 4);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut r = match pollster::block_on(Renderer::headless(size, format)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("No GPU adapter available ({e}): skipping the render scale test");
+                return;
+            }
+        };
+        let mut look = |percent| {
+            r.set_render_scale(percent);
+            // Half the view red, the other half as it's cleared.
+            let (w, h) = (VIEW_WIDTH as f32, VIEW_HEIGHT as f32);
+            r.rect(0.0, 0.0, w / 2.0, h, Color::rgb8(255, 0, 0));
+            r.present(Color::rgb8(0, 0, 255));
+            let pixels = r.read_offscreen().expect("headless");
+            let at = |x: u32, y: u32| {
+                let i = ((y * size.0 + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            };
+            let (x, y) = (size.0 / 4, size.1 / 2);
+            (r.target.size(), at(x, y), at(x * 3, y))
+        };
+        let (full, red, blue) = look(100);
+        assert_eq!(full, size);
+        assert!(red[0] > 200 && red[2] < 60 && blue[2] > 200 && blue[0] < 60, "{red:?} {blue:?}");
+        for (percent, scale) in [(75, 3), (65, 3), (50, 2), (25, 1), (1, 1)] {
+            let (target, r, b) = look(percent);
+            assert_eq!(target, (VIEW_WIDTH * scale, VIEW_HEIGHT * scale), "at {percent}%");
+            assert_eq!((r, b), (red, blue), "the picture at {percent}%");
+        }
+    }
+
     /// egui wants a texture of plain bytes, so the editor must be able to
     /// view the sRGB frame as non-sRGB without a validation error.
     #[cfg(feature = "hooks")]

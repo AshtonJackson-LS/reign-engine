@@ -607,3 +607,34 @@ fn a_buttons_message_reaches_its_canvas_too() {
     );
     assert_eq!(es.events.iter().filter(|e| e.1 == "Click").count(), 1);
 }
+
+#[test]
+fn selectables_are_the_active_controls_on_canvases_in_hierarchy_order() {
+    let mut scene = Scene::new();
+    let canvas = scene.spawn("Canvas");
+    scene.insert(canvas, Canvas::default());
+    let low = scene.spawn_child(canvas, "Low");
+    let slider = scene.spawn_child(low, "Slider");
+    let button = scene.spawn_child(canvas, "Button");
+    let toggle = scene.spawn("Toggle");
+    // Made last, but moved under the first child.
+    assert!(scene.set_parent(toggle, Some(low), None));
+    let stray = scene.spawn("Off any canvas");
+    let hidden = scene.spawn_child(canvas, "Hidden");
+    scene.insert(button, UiButton::default());
+    scene.insert(slider, UiSlider::default());
+    scene.insert(toggle, UiToggle::default());
+    scene.insert(stray, UiButton::default());
+    scene.insert(hidden, UiButton::default());
+    scene.object_mut(hidden).unwrap().active = false;
+    // As walking the whole scene finds them.
+    let walked: Vec<ObjectId> = scene
+        .walk()
+        .into_iter()
+        .filter(|&id| {
+            is_selectable(&scene, id) && scene.is_active(id) && canvas_of(&scene, id).is_some()
+        })
+        .collect();
+    assert_eq!(super::system::selectables(&scene), walked);
+    assert_eq!(walked, [slider, toggle, button]);
+}

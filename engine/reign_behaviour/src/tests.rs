@@ -416,3 +416,21 @@ fn no_physics_game_uses_optional_input_and_replays_systems() {
     assert_eq!(checksum(&original), checksum(&replay));
     assert_eq!(original.tick, 70);
 }
+
+/// What has started is the same state whatever order it started in, and is
+/// kept by object and type.
+#[test]
+fn what_has_started_does_not_depend_on_the_order_it_started_in() {
+    let mut scene = Scene::new();
+    let ids = [scene.spawn("a"), scene.spawn("b")];
+    let (mut one, mut two) = (BehaviourState::default(), BehaviourState::default());
+    let all = [("Zebra", ids[0]), ("Ant", ids[1]), ("Mole", ids[0])];
+    all.iter().for_each(|&(name, id)| one.mark(name, id));
+    all.iter().rev().chain(&all).for_each(|&(name, id)| two.mark(name, id));
+    assert!(one == two && checksum(&one) == checksum(&two));
+    assert!(all.iter().all(|&(name, id)| one.is_started(name, id)));
+    assert!(!one.is_started("Zebra", ids[1]) && !one.is_started("Ant", ids[0]));
+    let copied = one.carried(&[(ids[0], ids[1])]);
+    assert!(copied.is_started("Zebra", ids[1]) && copied.is_started("Mole", ids[1]));
+    assert!(!copied.is_started("Ant", ids[1]));
+}

@@ -1085,6 +1085,14 @@ mod tests {
     }
 
     #[test]
+    fn a_heightfields_bounds_are_its_lowest_and_highest_points() {
+        let mut heights = vec![ONE; 9];
+        (heights[2], heights[7]) = (-3 * ONE, 5 * ONE);
+        let f = Heightfield::new(P3::units(10, 1, 0), (ONE, 2 * ONE), 2, heights);
+        assert_eq!(f.aabb(), Aabb3 { min: P3::units(10, -2, 0), max: P3::units(12, 6, 4) });
+    }
+
+    #[test]
     fn spheres_overlap_along_their_centres() {
         let t = touch(&ball(0, 0, 0, ONE), &ball(1, 0, 0, ONE), 0).unwrap();
         assert_eq!(t, Touch { normal: P3::X, depth: ONE });

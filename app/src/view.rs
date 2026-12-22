@@ -310,6 +310,7 @@ pub struct Sprites {
 
 /// What it takes to draw one [`MeshRenderer`], worked out once and kept
 /// while nothing it came from changes.
+#[cfg_attr(test, derive(Debug))]
 struct ResidentEntry {
     id: ObjectId,
     /// The renderer it was worked out from.
@@ -336,6 +337,7 @@ struct ResidentEntry {
 
 /// Where and how far a resident renderer sways: everything the GPU needs
 /// but the wind, worked out once.
+#[cfg_attr(test, derive(Debug))]
 struct Plant {
     /// Its [`crate::WindSway`]'s object and settings, and where that
     /// object is in the entry's `chain`.
@@ -346,8 +348,9 @@ struct Plant {
     /// How far up its mesh reaches above `pivot` (with an owner, as far as
     /// any of the owner's renderers reach), in world units.
     reach: f32,
-    /// How far up its own mesh reaches.
+    /// How far up its own mesh reaches, and that mesh's bounding sphere.
     own_reach: f32,
+    bounds: (Vec3, f32),
     /// World units per unit of a set `height`: the owner's (or its own)
     /// scale along its up.
     scale: f32,
@@ -383,6 +386,7 @@ impl Plant {
         };
         self.pivot = owner_model.transform_point(Vec3::ZERO);
         self.scale = owner_model.transform_vector(Vec3::Y).length();
+        self.own_reach = crate::wind::reach_above(model, self.bounds, self.pivot).max(1e-3);
     }
 }
 
@@ -410,6 +414,7 @@ fn lod_force() -> Option<usize> {
 }
 
 /// A resident object's levels of detail.
+#[cfg_attr(test, derive(Debug))]
 struct EntryLod {
     /// Most detailed first.
     levels: Vec<LodPick>,
@@ -419,6 +424,7 @@ struct EntryLod {
 }
 
 /// One level: the screen share (0 to 1) it's used from, and what it draws.
+#[cfg_attr(test, derive(Debug))]
 struct LodPick {
     min_share: f32,
     mesh: MeshId,
@@ -482,7 +488,8 @@ impl Resident {
     }
 
     /// Takes in the scene's transforms and moves the entries they move.
-    fn move_entries(&mut self, scene: &Scene) {
+    /// Whether any of those sways (see [`Resident::bend_together`]).
+    fn move_entries(&mut self, scene: &Scene) -> bool {
         let slots = scene.object_stamps().len();
         self.locals.resize(slots.max(self.locals.len()), None);
         let (mut changed, mut seen) = (vec![false; self.locals.len()], vec![false; slots]);
@@ -504,8 +511,9 @@ impl Resident {
                 any = true;
             }
         }
+        let mut plants = false;
         if !any {
-            return;
+            return plants;
         }
         let locals = &self.locals;
         for e in &mut self.entries {
@@ -516,27 +524,21 @@ impl Resident {
                 }
                 if let Some(plant) = &mut e.plant {
                     plant.place(locals, &e.chain, &e.model);
+                    plants = true;
                 }
             }
         }
+        plants
     }
 
     /// After entries came, went or changed: how plants bend together, and
     /// the drawing order.
     fn settle(&mut self, winds: &HashMap<MaterialId, crate::wind::SwaySettings>) {
-        // A WindSway's renderers bend as one plant, as tall as the tallest.
-        let mut tallest: HashMap<ObjectId, f32> = HashMap::new();
-        for e in &self.entries {
-            if let Some(Plant { owner: Some((o, ..)), own_reach, .. }) = e.plant.as_deref() {
-                let top = tallest.entry(*o).or_insert(0.0);
-                *top = top.max(*own_reach);
-            }
-        }
+        self.bend_together();
         self.interactive = false;
         for e in &mut self.entries {
             if let Some(plant) = &mut e.plant {
-                if let Some((o, _, s)) = &plant.owner {
-                    plant.reach = tallest.get(o).copied().unwrap_or(plant.own_reach);
+                if let Some((_, _, s)) = &plant.owner {
                     self.interactive |= s.interactive && s.moves();
                 } else {
                     self.interactive |=
@@ -548,6 +550,23 @@ impl Resident {
         let place = |(i, e): (usize, &ResidentEntry)| (e.z, e.batch, e.id, i as u32);
         self.order.extend(self.entries.iter().enumerate().map(place));
         self.order.sort_unstable();
+    }
+}
+
+impl Resident {
+    /// A WindSway's renderers bend as one plant, as tall as the tallest.
+    fn bend_together(&mut self) {
+        let mut tallest: HashMap<ObjectId, f32> = HashMap::new();
+        for e in &self.entries {
+            if let Some(Plant { owner: Some((o, ..)), own_reach, .. }) = e.plant.as_deref() {
+                let top = tallest.entry(*o).or_insert(0.0);
+                *top = top.max(*own_reach);
+            }
+        }
+        for plant in self.entries.iter_mut().filter_map(|e| e.plant.as_deref_mut()) {
+            let together = plant.owner.as_ref().and_then(|(o, ..)| tallest.get(o));
+            plant.reach = together.copied().unwrap_or(plant.own_reach);
+        }
     }
 }
 
@@ -593,7 +612,9 @@ impl Sprites {
         let transforms = scene.content_stamp::<scene3d::Transform3D>();
         let same_objects = self.resident.objects == objects;
         if all || !same_objects || self.resident.transforms != transforms {
-            self.resident.move_entries(scene);
+            if self.resident.move_entries(scene) {
+                self.resident.bend_together();
+            }
             self.resident.transforms = transforms;
         }
         if !all && same_objects && self.resident.renderers == renderers {
@@ -704,11 +725,10 @@ impl Sprites {
             .any(|(_, mat)| self.material_winds.contains_key(mat));
         let plant = (owner.is_some() || material_wind).then(|| {
             let owner = owner.map(|(o, w)| (o, owner_at, crate::wind::SwaySettings::of(w)));
-            let mut plant =
-                Plant { owner, pivot: Vec3::ZERO, reach: 0.0, own_reach: 0.0, scale: 1.0 };
-            plant.place(&self.resident.locals, &chain, &model);
             let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
-            plant.own_reach = crate::wind::reach_above(&model, bounds, plant.pivot).max(1e-3);
+            let mut plant =
+                Plant { owner, pivot: Vec3::ZERO, reach: 0.0, own_reach: 0.0, bounds, scale: 1.0 };
+            plant.place(&self.resident.locals, &chain, &model);
             plant.reach = plant.own_reach;
             Box::new(plant)
         });
@@ -2350,5 +2370,87 @@ impl Sprites {
             .map_or(clear, |c| Color::rgb8(c.r, c.g, c.b));
         r.present(clear);
         origin
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene3d::{Shape, Transform3D};
+    use reign::core::{Fx, FxVec3};
+    use reign::render::{VIEW_HEIGHT, VIEW_WIDTH, wgpu::TextureFormat};
+
+    /// After every kind of change, the mesh list brought up to date is the
+    /// one made from nothing.
+    #[test]
+    fn the_kept_mesh_list_is_what_a_new_one_would_be() {
+        let size = (VIEW_WIDTH, VIEW_HEIGHT);
+        let mut r =
+            match pollster::block_on(Renderer::headless(size, TextureFormat::Rgba8UnormSrgb)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("No GPU adapter available ({e}): skipping the mesh list test");
+                    return;
+                }
+            };
+        let dir = std::env::temp_dir().join(format!("reign_mesh_list_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = AssetDb::loose(&dir).unwrap();
+        let mut sprites = Sprites::default();
+        let list = |r: &mut Renderer, sprites: &mut Sprites, scene: &Scene| {
+            sprites.refresh_resident(r, scene, &db);
+            let l = &sprites.resident;
+            format!("{:#?} {:?} {}", l.entries, l.order, l.interactive)
+        };
+        let at = |x, y, z| Transform3D::at(FxVec3::from_units(x, y, z));
+        let mut scene = Scene::new();
+        let tree = scene.spawn("Tree");
+        scene.insert(tree, at(1, 0, 0));
+        scene.insert(tree, crate::WindSway::default());
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let id = if i < 3 { scene.spawn_child(tree, "Part") } else { scene.spawn("Thing") };
+            scene.insert(id, at(i, i, 0));
+            let shape = if i % 2 == 0 { Shape::Cube } else { Shape::Sphere };
+            scene.insert(id, MeshRenderer { shape, ..Default::default() });
+            ids.push(id);
+        }
+        let first = scene.clone();
+        type Change = fn(&mut Scene, &[ObjectId], ObjectId);
+        let changes: [Change; 14] = [
+            |_, _, _| (),
+            |s, ids, _| s.get_mut::<Transform3D>(ids[5]).unwrap().position.x += Fx::ONE,
+            |s, _, tree| {
+                s.get_mut::<Transform3D>(tree).unwrap().rotation = FxVec3::from_units(0, 30, 0);
+            },
+            |s, _, tree| {
+                s.get_mut::<Transform3D>(tree).unwrap().scale = FxVec3::from_units(2, 3, 2);
+            },
+            |s, ids, _| s.get_mut::<Transform3D>(ids[1]).unwrap().position.y += Fx::from_px(9),
+            |s, ids, _| s.get_mut::<MeshRenderer>(ids[4]).unwrap().shape = Shape::Sphere,
+            |s, ids, _| s.object_mut(ids[6]).unwrap().transform.z = 3,
+            |s, ids, _| s.object_mut(ids[7]).unwrap().active = false,
+            |s, _, tree| s.object_mut(tree).unwrap().active = false,
+            |s, _, tree| s.object_mut(tree).unwrap().active = true,
+            |s, ids, tree| assert!(s.set_parent(ids[8], Some(tree), None)),
+            |s, ids, _| assert!(s.despawn(ids[9])),
+            |s, _, tree| {
+                let id = s.spawn_child(tree, "New, in the empty slot");
+                s.insert(id, MeshRenderer::default());
+            },
+            |s, _, tree| drop(s.remove::<Transform3D>(tree)),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            change(&mut scene, &ids, tree);
+            let kept = list(&mut r, &mut sprites, &scene);
+            sprites.resident = Resident::default();
+            let new = list(&mut r, &mut sprites, &scene);
+            assert!(kept == new, "change {n}: kept\n{kept}\nnew\n{new}");
+        }
+        // Play stopped: back to another scene's objects.
+        let kept = list(&mut r, &mut sprites, &first);
+        sprites.resident = Resident::default();
+        assert!(kept == list(&mut r, &mut sprites, &first));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
