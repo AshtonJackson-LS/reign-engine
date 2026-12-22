@@ -380,7 +380,8 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             material_preview: None,
             material_preview_unsupported: false,
             canvas_design: None,
-            fullscreen_applied: false,
+            // The window itself opens fullscreen then.
+            fullscreen_applied: self.config.game_fullscreen,
             fullscreen_applied_at: Instant::now(),
             dock,
             layout_file,
@@ -639,6 +640,7 @@ impl<A: EditorApp> Session<A> {
                 self.fullscreen_applied_at = Instant::now();
             }
             FullscreenSync::UserLeft => {
+                log::info!("the window left fullscreen: the Game view follows");
                 self.panels.game_fullscreen = false;
                 self.panels.fullscreen_since = None;
                 self.fullscreen_applied = false;
@@ -757,6 +759,7 @@ impl<A: EditorApp> Session<A> {
         let output = egui.run_ui(input, |ui| {
             shortcuts(ui, app, panels, &mut requests);
             let fullscreen = panels.game_fullscreen;
+            reign_profile::count("game fullscreen", f64::from(u8::from(fullscreen)));
             let panels_maximized = panels.maximized;
             if !fullscreen {
                 let state = ToolbarState {
@@ -766,6 +769,7 @@ impl<A: EditorApp> Session<A> {
                     dirty_at_play,
                     dock: &mut *dock,
                 };
+                let _t = reign_profile::scope("editor: toolbar");
                 toolbar(ui, app, play, panels, state, &mut requests);
             }
             let style = crate::theme::dock_style(ui.style());
@@ -2437,6 +2441,15 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        let _t = reign_profile::scope(match tab {
+            Tab::Scene => "editor: Scene tab",
+            Tab::Game => "editor: Game tab",
+            Tab::Hierarchy => "editor: Hierarchy tab",
+            Tab::Inspector => "editor: Inspector tab",
+            Tab::Project => "editor: Project tab",
+            Tab::Console => "editor: Console tab",
+            _ => "editor: other tabs",
+        });
         match tab {
             Tab::Scene => self.scene_view(ui),
             Tab::Game if self.prefab_mode.is_some() => {

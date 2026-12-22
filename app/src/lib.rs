@@ -185,7 +185,7 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
   --screenshot draw the last tick (or, without --simulate, the scene as it starts) into a PNG,
               as the game's window shows it
   --size      the screenshot's (and --click's screen's) size in pixels (default: the game window's,
-              from Project Settings)
+              from Project Settings); without a command, the editor window's
   --bench     draw the last tick FRAMES times on the GPU; print frame times and draw-call counts
   --spawn     add an object called NAME to the scene
   --set       set a field: Object.Component.field=value, or Object.position / name / tag / active /
@@ -452,6 +452,10 @@ pub fn run(scripts: Scripts) {
     };
     config.start_playing = start_playing;
     config.game_fullscreen = fullscreen;
+    config.app.fullscreen = fullscreen;
+    if let Some(size) = shot_size {
+        config.app.size = size;
+    }
     config.vsync = live.no_vsync.then_some(false);
     live.input = sim_input;
     if let Err(e) = live.begin(DB.get()) {
