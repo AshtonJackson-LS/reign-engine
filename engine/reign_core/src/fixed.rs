@@ -307,6 +307,18 @@ impl Div<i32> for Fx {
     }
 }
 
+impl Fx {
+    /// `self / rhs`, or `None` when `rhs` is zero. Rounds towards zero and
+    /// saturates rather than overflowing.
+    pub fn checked_div(self, rhs: Fx) -> Option<Fx> {
+        if rhs.0 == 0 {
+            return None;
+        }
+        let q = ((self.0 as i64) << Self::FRAC_BITS) / rhs.0 as i64;
+        Some(Fx(q.clamp(i32::MIN as i64, i32::MAX as i64) as i32))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FxVec2 {
     pub x: Fx,
@@ -322,6 +334,32 @@ impl FxVec2 {
 
     pub const fn from_px(x: i32, y: i32) -> Self {
         FxVec2 { x: Fx::from_px(x), y: Fx::from_px(y) }
+    }
+
+    /// (1, 1): a scale that changes nothing.
+    pub const ONE: FxVec2 = FxVec2 { x: Fx::ONE, y: Fx::ONE };
+
+    /// Both axes as floats, for drawing.
+    pub fn to_f32(self) -> (f32, f32) {
+        (self.x.to_f32(), self.y.to_f32())
+    }
+
+    /// Each axis multiplied by the other vector's: a scale.
+    pub fn scaled(self, scale: FxVec2) -> FxVec2 {
+        FxVec2::new(self.x * scale.x, self.y * scale.y)
+    }
+
+    /// Turned `degrees` about the origin: clockwise on screen, where y
+    /// grows downwards (from +x towards +y). Integer maths only, so it's
+    /// the same on every machine; no turn returns it unchanged.
+    pub fn rotated_deg(self, degrees: Fx) -> FxVec2 {
+        if degrees.wrap_deg() == Fx::ZERO {
+            return self;
+        }
+        let (s, c) = (sin_q16(degrees.0) as i64, cos_q16(degrees.0) as i64);
+        let (x, y) = (self.x.0 as i64, self.y.0 as i64);
+        let at = |v: i64| Fx(round_shift(v, 16).clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        FxVec2::new(at(x * c - y * s), at(x * s + y * c))
     }
 }
 
@@ -532,6 +570,27 @@ impl Mul<Fx> for FxVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vec2_turns_and_stretches() {
+        let v = FxVec2::new(Fx::from_px(10), Fx::from_subpx(-3, 77));
+        assert_eq!(v.rotated_deg(Fx::ZERO), v);
+        assert_eq!(v.rotated_deg(Fx::from_px(360)), v);
+        assert_eq!(v.scaled(FxVec2::ONE), v);
+        let x = FxVec2::from_px(10, 0);
+        // Clockwise on screen: +x turns towards +y (down).
+        assert_eq!(x.rotated_deg(Fx::from_px(90)), FxVec2::from_px(0, 10));
+        assert_eq!(x.rotated_deg(Fx::from_px(180)), FxVec2::from_px(-10, 0));
+        assert_eq!(x.rotated_deg(Fx::from_px(-90)), FxVec2::from_px(0, -10));
+        let d = x.rotated_deg(Fx::from_px(45));
+        assert_eq!((d.x, d.y), (Fx::from_subpx(7, 18), Fx::from_subpx(7, 18)));
+        let back = v.rotated_deg(Fx::from_px(33)).rotated_deg(Fx::from_px(-33));
+        assert!((back.x - v.x).abs() <= Fx::from_raw(1) && (back.y - v.y).abs() <= Fx::from_raw(1));
+        let s = FxVec2::new(Fx::from_px(2), Fx::from_subpx(-2, 128));
+        assert_eq!(FxVec2::from_px(3, 4).scaled(s), FxVec2::new(Fx::from_px(6), Fx::from_px(-6)));
+        assert_eq!(Fx::from_px(-6).checked_div(s.y), Some(Fx::from_px(4)));
+        assert_eq!(Fx::ONE.checked_div(Fx::ZERO), None);
+    }
 
     #[test]
     fn vec3_arithmetic_is_exact() {

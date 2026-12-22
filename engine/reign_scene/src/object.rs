@@ -1,8 +1,9 @@
 //! Object ids, game objects and their built-in [`Transform`].
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
-use reign_core::FxVec2;
+use reign_core::{Fx, FxVec2};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Reflect;
@@ -49,8 +50,10 @@ impl<'de> Deserialize<'de> for ObjectId {
 /// Where an object is, relative to its parent: every object has one.
 ///
 /// Positions are fixed-point world pixels, so they can feed the simulation.
-/// There is no rotation or scale: this is a pixel-art engine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+/// Rotation and scale turn and size what the object draws and its
+/// colliders, and carry to its children; an object that is neither turned
+/// nor scaled is drawn exactly on the pixel grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct Transform {
     /// Relative to the parent, or to the world for a root object.
@@ -59,9 +62,48 @@ pub struct Transform {
     pub z: i32,
     pub flip_x: bool,
     pub flip_y: bool,
+    /// Degrees, clockwise on screen (y grows downwards), about the
+    /// object's position. Relative to the parent.
+    pub rotation: Fx,
+    /// 1 is the art's own size; a negative axis mirrors it. Relative to the
+    /// parent.
+    pub scale: FxVec2,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Transform {
+            position: FxVec2::ZERO,
+            z: 0,
+            flip_x: false,
+            flip_y: false,
+            rotation: Fx::ZERO,
+            scale: FxVec2::ONE,
+        }
+    }
+}
+
+/// Rotation and scale count only when they're not the default, so scenes
+/// saved before they existed keep the `state_hash` they had.
+impl Hash for Transform {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.position.hash(state);
+        self.z.hash(state);
+        self.flip_x.hash(state);
+        self.flip_y.hash(state);
+        if self.rotation != Fx::ZERO || self.scale != FxVec2::ONE {
+            self.rotation.hash(state);
+            self.scale.hash(state);
+        }
+    }
 }
 
 impl Transform {
+    /// Whether it turns or scales anything: neither is the default.
+    pub fn is_turned_or_scaled(&self) -> bool {
+        self.rotation != Fx::ZERO || self.scale != FxVec2::ONE
+    }
+
     pub fn at(position: FxVec2) -> Self {
         Transform { position, ..Transform::default() }
     }

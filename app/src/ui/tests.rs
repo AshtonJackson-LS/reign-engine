@@ -50,9 +50,60 @@ fn anchors_keep_elements_on_their_corners_at_any_window_size() {
     assert_eq!(at(&scene, child, 640, 360), [592, 342, 40, 10]);
     // Twice the size: everything twice as big, still in the corner.
     assert_eq!(at(&scene, child, 1280, 720), [1184, 684, 80, 20]);
-    // Tall and narrow: scale 2 (pixel perfect), the corner moves with
-    // the window.
-    assert_eq!(at(&scene, child, 800, 1000), [704, 964, 80, 20]);
+    // Tall and narrow: the blend would be 2, but 640 canvas pixels at 2
+    // are wider than the window, so it fits the width at 1; the corner
+    // moves with the window.
+    assert_eq!(at(&scene, child, 800, 1000), [752, 982, 40, 10]);
+}
+
+#[test]
+fn ultrawide_screens_keep_the_hud_at_their_edges_and_menus_on_screen() {
+    let (zero, one) = (Fx::ZERO, Fx::ONE);
+    let corner = |a: Fx| RectTransform {
+        anchor_min: FxVec2::new(a, a),
+        anchor_max: FxVec2::new(a, a),
+        pivot: FxVec2::new(a, a),
+        position: FxVec2::ZERO,
+        size: FxVec2::from_px(60, 30),
+    };
+    let mut scene = Scene::new();
+    let canvas = scene.spawn("Canvas");
+    scene.insert(canvas, Canvas::default());
+    let add = |scene: &mut Scene, rt: RectTransform| {
+        let id = scene.spawn_child(canvas, "Child");
+        scene.insert(id, rt);
+        scene.insert(id, UiImage::default());
+        id
+    };
+    let top_left = add(&mut scene, corner(zero));
+    let bottom_right = add(&mut scene, corner(one));
+    // A menu designed to nearly fill the reference's 360 pixels of height.
+    let menu = add(
+        &mut scene,
+        RectTransform {
+            anchor_min: FxVec2::new(half(), half()),
+            anchor_max: FxVec2::new(half(), half()),
+            pivot: FxVec2::new(half(), half()),
+            position: FxVec2::ZERO,
+            size: FxVec2::from_px(200, 340),
+        },
+    );
+    // 21:9 (2560x1080, 3440x1440) and 32:9 (5120x1440): scale by the
+    // height, corners at the screen's corners, the menu whole and centred.
+    for (w, h, s) in [(2560, 1080, 3), (3440, 1440, 4), (5120, 1440, 4)] {
+        assert_eq!(at(&scene, top_left, w, h), [0, 0, 60 * s, 30 * s], "{w}x{h}");
+        let br = [w - 60 * s, h - 30 * s, 60 * s, 30 * s];
+        assert_eq!(at(&scene, bottom_right, w, h), br, "{w}x{h}");
+        let m = at(&scene, menu, w, h);
+        assert_eq!([m[2], m[3]], [200 * s, 340 * s], "{w}x{h}");
+        assert!(m[1] >= 0 && m[1] + m[3] <= h, "the menu fits {w}x{h}: {m:?}");
+        assert_eq!(m[0] * 2 + m[2], w, "centred across {w}x{h}");
+    }
+    // Without fitting, 32:9's half-and-half blend (6) runs the menu off
+    // the top and bottom: what `fit_reference` is for.
+    scene.get_mut::<Canvas>(canvas).unwrap().fit_reference = false;
+    let m = at(&scene, menu, 5120, 1440);
+    assert!(m[1] < 0 && m[1] + m[3] > 1440, "{m:?}");
 }
 
 #[test]
@@ -85,13 +136,18 @@ fn the_pivot_is_what_position_places_and_unplace_inverts_place() {
 
 #[test]
 fn canvas_scale_matches_width_height_or_a_blend() {
-    let mut c = Canvas { pixel_perfect: false, match_height: 0, ..Canvas::default() };
+    let mut c =
+        Canvas { pixel_perfect: false, match_height: 0, fit_reference: false, ..Canvas::default() };
     let (w, h) = (Fx::from_px(1280), Fx::from_px(1440));
     assert_eq!(c.scale_for(w, h), Fx::from_px(2));
     c.match_height = 100;
     assert_eq!(c.scale_for(w, h), Fx::from_px(4));
     c.match_height = 50;
     assert_eq!(c.scale_for(w, h), Fx::from_px(3));
+    // Fitting keeps the 640 reference pixels inside the 1280 width.
+    c.fit_reference = true;
+    assert_eq!(c.scale_for(w, h), Fx::from_px(2));
+    c.fit_reference = false;
     c.pixel_perfect = true;
     assert_eq!(c.scale_for(Fx::from_px(1000), Fx::from_px(700)), Fx::from_px(1));
     c.scale_mode = ScaleMode::ConstantPixelSize;

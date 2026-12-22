@@ -322,6 +322,8 @@ pub fn billboard(camera: &Camera3D, at: Vec3, size: f32) -> Mat4 {
 pub struct SceneParticles3D {
     pub emitters: HashMap<ObjectId, (Handle<ParticleEffect>, u32, Emitter)>,
     last: Option<std::time::Instant>,
+    /// A fixed step instead of the real clock: frames recorded off-line.
+    pub fixed_step: Option<f32>,
 }
 
 impl SceneParticles3D {
@@ -333,6 +335,9 @@ impl SceneParticles3D {
     /// Seconds since the last frame (at most a tenth, so a stall doesn't
     /// throw everything out at once).
     pub fn frame_time(&mut self) -> f32 {
+        if let Some(step) = self.fixed_step {
+            return step;
+        }
         let now = std::time::Instant::now();
         let dt = self.last.map_or(0.0, |l| now.duration_since(l).as_secs_f32());
         self.last = Some(now);

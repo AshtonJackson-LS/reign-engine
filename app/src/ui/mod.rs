@@ -66,7 +66,9 @@ pub enum ScaleMode {
 /// out in canvas pixels: with `ScaleWithScreenSize`, `reference` (640x360,
 /// the game's view) is what fills the window, so at 1920x1080 a canvas pixel
 /// is three screen pixels. Anchors keep elements on the edges and corners
-/// they belong to when the window has another shape.
+/// they belong to when the window has another shape: on an ultrawide, a
+/// HUD anchored to the left and right edges sits at the screen's edges,
+/// and `fit_reference` keeps what's designed for the reference on screen.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Component)]
 #[serde(default)]
 pub struct Canvas {
@@ -79,6 +81,12 @@ pub struct Canvas {
     /// its height, in between blends the two.
     #[reflect(range(0, 100))]
     pub match_height: u8,
+    /// With `ScaleWithScreenSize`: never scales so far that the whole
+    /// `reference` stops fitting the window, so on an ultrawide (21:9,
+    /// 32:9) or a 4:3 screen a panel designed to fit the reference stays
+    /// on screen and the extra room goes to the sides (or top and bottom).
+    /// Changes nothing on a window of the reference's shape.
+    pub fit_reference: bool,
     /// With `ConstantPixelSize`: screen pixels per canvas pixel, in percent.
     #[reflect(range(10, 1000))]
     pub scale_percent: u16,
@@ -111,6 +119,7 @@ impl Default for Canvas {
             scale_mode: ScaleMode::ScaleWithScreenSize,
             reference: [640, 360],
             match_height: 50,
+            fit_reference: true,
             scale_percent: 100,
             pixel_perfect: true,
             sort_order: 0,
@@ -136,10 +145,11 @@ impl Canvas {
                     if self.pixel_perfect && s >= Fx::ONE { Fx::from_px(s.floor_px()) } else { s };
                 s.max(Fx::from_subpx(0, 16))
             }
-            ScaleMode::ScaleWithScreenSize => reign::ui::scale_with_screen(
+            ScaleMode::ScaleWithScreenSize => reign::ui::scale_with_screen_fit(
                 self.reference,
                 (w, h),
                 self.match_height,
+                self.fit_reference,
                 self.pixel_perfect,
             ),
         }

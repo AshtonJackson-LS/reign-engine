@@ -29,11 +29,14 @@ pub struct Scripts {
     pub register: fn(&mut ComponentRegistry),
     /// Registers the project's Behaviours.
     pub behaviours: fn(&mut Behaviours<World>),
+    /// How an online game reaches peers that aren't UDP addresses: the
+    /// project's [`crate::NetTransport`], if it has one.
+    pub transport: Option<crate::net::Connect>,
 }
 
 impl Scripts {
     pub const fn none() -> Self {
-        Scripts { project: None, register: |_| {}, behaviours: |_| {} }
+        Scripts { project: None, register: |_| {}, behaviours: |_| {}, transport: None }
     }
 }
 
@@ -197,6 +200,11 @@ pub fn pan_at(scene: &Scene, at: FxVec2) -> i8 {
 pub struct World {
     pub scene: Scene,
     input: InputBuffer,
+    /// Seats 1 and up's input when more than one player plays (seat 0's is
+    /// `input`): see [`crate::seat`].
+    seat_inputs: Vec<InputBuffer>,
+    /// Their input that arrived while frozen, as `held_input` is seat 0's.
+    held_seats: Vec<Option<InputFrame>>,
     rng: Rng,
     tick: u64,
     behaviours: BehaviourState,
@@ -232,7 +240,7 @@ pub struct World {
 }
 
 /// Adds `next` to `held`: buttons held in either, mouse motion summed.
-fn merge_input(held: InputFrame, next: InputFrame) -> InputFrame {
+pub(crate) fn merge_input(held: InputFrame, next: InputFrame) -> InputFrame {
     let mut merged = InputFrame::from_bits(held.bits() | next.bits());
     let ((ax, ay), (bx, by)) = (held.look(), next.look());
     merged.set_look(ax + bx, ay + by);
@@ -269,6 +277,8 @@ impl World {
         World {
             scene,
             input: InputBuffer::default(),
+            seat_inputs: Vec::new(),
+            held_seats: Vec::new(),
             rng: Rng::new(0x52_45_49_47_4e), // "REIGN"
             tick: 0,
             behaviours: BehaviourState::default(),
@@ -428,6 +438,39 @@ impl World {
         schedule: &Schedule<World>,
         assets: Option<&AssetDb>,
     ) -> Vec<Event> {
+        self.step_seats_with(&[input], behaviours, schedule, assets)
+    }
+
+    /// How many seats have played: 1 unless [`World::step_seats_with`]
+    /// was given more than one input.
+    pub fn seat_count(&self) -> usize {
+        1 + self.seat_inputs.len()
+    }
+
+    /// Seat `seat`'s input.
+    pub fn seat_input(&self, seat: usize) -> Option<&InputBuffer> {
+        if seat == 0 { Some(&self.input) } else { self.seat_inputs.get(seat - 1) }
+    }
+
+    fn seat_input_mut(&mut self, seat: usize) -> Option<&mut InputBuffer> {
+        if seat == 0 { Some(&mut self.input) } else { self.seat_inputs.get_mut(seat - 1) }
+    }
+
+    /// [`World::step_with`] for several players: one input per seat, in
+    /// seat order (see [`crate::seat`]).
+    pub fn step_seats_with(
+        &mut self,
+        inputs: &[InputFrame],
+        behaviours: &Behaviours<World>,
+        schedule: &Schedule<World>,
+        assets: Option<&AssetDb>,
+    ) -> Vec<Event> {
+        let input = inputs.first().copied().unwrap_or_default();
+        let rest = inputs.get(1..).unwrap_or(&[]);
+        if self.seat_inputs.len() < rest.len() {
+            self.seat_inputs.resize_with(rest.len(), InputBuffer::default);
+            self.held_seats.resize(rest.len(), None);
+        }
         // Hitstop: hold everything still, but keep the input for after.
         if self.hitstop > 0 {
             self.hitstop -= 1;
@@ -435,6 +478,12 @@ impl World {
                 Some(held) => merge_input(held, input),
                 None => input,
             });
+            for (held, &next) in self.held_seats.iter_mut().zip(rest) {
+                *held = Some(match *held {
+                    Some(h) => merge_input(h, next),
+                    None => next,
+                });
+            }
             self.tick += 1;
             return Vec::new();
         }
@@ -443,6 +492,13 @@ impl World {
             None => input,
         };
         self.input.push(input);
+        for (i, &next) in rest.iter().enumerate() {
+            let next = match self.held_seats[i].take() {
+                Some(held) => merge_input(held, next),
+                None => next,
+            };
+            self.seat_inputs[i].push(next);
+        }
         let events = if self.paused {
             paused_schedule().run(behaviours, self, assets)
         } else {
@@ -467,7 +523,7 @@ impl Game for World {
     }
 
     fn input(&mut self, player: usize) -> Option<&mut InputBuffer> {
-        (player == 0).then_some(&mut self.input)
+        self.seat_input_mut(player)
     }
 
     fn rng(&mut self) -> &mut Rng {
@@ -617,16 +673,37 @@ pub fn tick(
     registry: &ComponentRegistry,
     assets: Option<&AssetDb>,
 ) -> Vec<Event> {
+    tick_seats(world, &[input], behaviours, schedule, registry, assets)
+}
+
+/// [`tick`] with one input per seat (see [`crate::seat`]).
+pub fn tick_seats(
+    world: &mut World,
+    inputs: &[InputFrame],
+    behaviours: &Behaviours<World>,
+    schedule: &Schedule<World>,
+    registry: &ComponentRegistry,
+    assets: Option<&AssetDb>,
+) -> Vec<Event> {
     world.use_registry(registry);
-    let mut events = world.step_with(input, behaviours, schedule, assets);
+    let mut events = world.step_seats_with(inputs, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
+        let started = std::time::Instant::now();
+        let mut ready = false;
         let loaded = match assets {
-            Some(db) => crate::player::load_scene(db, registry, &path),
+            Some(db) => match take_ready_scene(&path) {
+                Some(scene) => {
+                    ready = true;
+                    Ok(scene)
+                }
+                None => crate::player::load_scene(db, registry, &path),
+            },
             None => Err("the project's assets aren't loaded".to_owned()),
         };
         match loaded {
             Ok(scene) => {
-                log::info!("entering {path}");
+                let how = if ready { "read ahead" } else { "read now" };
+                log::info!("entering {path} ({how}, {} ms)", started.elapsed().as_millis());
                 let ui = (world.ui.events.iter())
                     .map(|(from, m, v)| {
                         (world.scene.name(*from).unwrap_or("?").to_owned(), m.clone(), *v)
@@ -634,11 +711,25 @@ pub fn tick(
                     .collect();
                 world.enter(scene);
                 events.push(Event::SceneEntered { path, ui });
+                // The new scene's objects start now, with a paused tick (UI
+                // and `late_update` too, nothing moving), not at the top of
+                // the next tick: the frame drawn in between would show them
+                // as saved, before any `start` had put them right (a player
+                // carried in through a door, a menu not yet hidden).
+                let started = paused_schedule().run(behaviours, world, assets);
+                events.extend(started);
+                crate::components::update_cameras(&mut world.scene);
             }
             Err(e) => log::error!("load_scene({path:?}): {e}"),
         }
     }
     events
+}
+
+/// The seat whose input the running Behaviour reads: its object's (see
+/// [`crate::seat`]), or 0.
+fn acting_seat(ctx: &Ctx) -> usize {
+    ctx.current().and_then(|id| crate::seat::seat_of(&ctx.game.scene, id)).unwrap_or(0) as usize
 }
 
 /// Says something once, however many ticks ask.
@@ -819,6 +910,22 @@ pub trait CtxExt {
     fn set_position(&mut self, id: ObjectId, at: FxVec2);
     /// Moves an object by `delta` pixels.
     fn translate(&mut self, id: ObjectId, delta: FxVec2);
+    /// How far an object is turned in the world, in degrees clockwise on
+    /// screen: its own rotation plus its parents'.
+    fn rotation(&self, id: ObjectId) -> Fx;
+    /// Turns an object to `degrees` in the world (clockwise on screen). Its
+    /// own rotation is kept in (-180, 180], so 270 becomes -90.
+    fn set_rotation(&mut self, id: ObjectId, degrees: Fx);
+    /// Turns an object `delta` degrees further, clockwise on screen:
+    /// `ctx.rotate(me, Fx::from_px(90) / TICKS_PER_SECOND as i32)` spins it a
+    /// quarter turn a second. Its children turn with it.
+    fn rotate(&mut self, id: ObjectId, delta: Fx);
+    /// An object's own scale (Unity's `localScale`): (1, 1) is its own size,
+    /// and a negative axis mirrors it. Its children stretch with it.
+    fn scale(&self, id: ObjectId) -> FxVec2;
+    /// Sets an object's own scale: `ctx.set_scale(me, FxVec2::from_px(2, 2))`
+    /// draws it twice the size, and its colliders grow with it.
+    fn set_scale(&mut self, id: ObjectId, scale: FxVec2);
     /// What this object is touching right now: solid contacts and trigger
     /// overlaps, by object id.
     fn touching(&self, id: ObjectId) -> Vec<ObjectId>;
@@ -837,6 +944,18 @@ pub trait CtxExt {
     fn buffered(&self, button: Button, ticks: u16) -> bool;
     /// Uses up a buffered press, so one press does one thing.
     fn consume(&mut self, button: Button);
+    /// The seat (player) the running Behaviour's object belongs to: its
+    /// own or an ancestor's [`crate::seat::PlayerSeat`], or 0. Input calls
+    /// read this seat's input.
+    fn seat(&self) -> u8;
+    /// The seat an object belongs to, if any.
+    fn seat_of(&self, id: ObjectId) -> Option<u8>;
+    /// How many seats are playing (1 in single player).
+    fn seat_count(&self) -> u8;
+    /// Whether seat `seat` holds an action, wherever this runs.
+    fn seat_action(&self, seat: u8, name: &str) -> bool;
+    /// Whether seat `seat` pressed an action this tick.
+    fn seat_action_pressed(&self, seat: u8, name: &str) -> bool;
     /// Whether a named input action (from `assets/input.ron`) is held.
     fn action(&self, name: &str) -> bool;
     /// Whether a named action went down this tick.
@@ -861,7 +980,8 @@ pub trait CtxExt {
     /// kills. Nothing moves, animates or runs scripts; what's drawn holds
     /// still and sounds play on. Input isn't lost: a press or mouse motion
     /// during the freeze arrives on the first tick after. Asking during a
-    /// freeze already set keeps the longer of the two.
+    /// freeze already set keeps the longer of the two. With more than one
+    /// seat it does nothing: it would freeze everyone.
     fn hitstop(&mut self, ticks: u16);
     /// Pauses the game (`true`) or carries on. While paused only new
     /// objects' `start`, the UI, messages, `late_update` and queued
@@ -947,6 +1067,24 @@ pub trait CtxExt {
     /// now; its Behaviours `start` before their first update. `None` (and a
     /// warning) if there's no prefab at that path.
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId>;
+    /// Loads a prefab and the models, materials and textures it draws with
+    /// (nested prefabs included), so its first [`spawn`](Self::spawn)
+    /// doesn't stall a tick decoding them: call it from `start` for what a
+    /// level will spawn later (enemies, gibs, effects). Only the asset cache
+    /// changes, never the world, so it's safe online and in replays.
+    fn preload(&mut self, path: &str);
+    /// Gets a scene ready ahead of [`load_scene`](Self::load_scene): reads
+    /// and stamps it, and decodes every model, material and texture it
+    /// draws with, on a thread of its own in the game's window (here and
+    /// now elsewhere), so walking into it later is a quick swap rather than
+    /// a stall. Call it when the way out opens. Only caches change, never
+    /// the world, so it's safe online and in replays.
+    fn preload_scene(&mut self, path: &str);
+    /// Whether a scene [`preload_scene`](Self::preload_scene) was asked for
+    /// is read and decoded, so [`load_scene`](Self::load_scene) would be a
+    /// quick swap: an elevator can ride until it is. It depends on this
+    /// machine's speed, so don't let it decide anything with several seats.
+    fn scene_ready(&self, path: &str) -> bool;
     /// Turns an object (and everything under it) on or off, like its
     /// `active` box: a menu panel, a pickup.
     fn set_active(&mut self, id: ObjectId, active: bool);
@@ -1180,6 +1318,34 @@ impl CtxExt for Ctx<'_> {
         self.set_position(id, at);
     }
 
+    fn rotation(&self, id: ObjectId) -> Fx {
+        self.game.scene.world_rotation(id)
+    }
+
+    fn set_rotation(&mut self, id: ObjectId, degrees: Fx) {
+        let scene = &mut self.game.scene;
+        let parent = scene.parent(id).map(|p| scene.world_transform(p)).unwrap_or_default();
+        if let Some(t) = scene.transform_mut(id) {
+            t.rotation = parent.local_rotation(degrees).wrap_deg();
+        }
+    }
+
+    fn rotate(&mut self, id: ObjectId, delta: Fx) {
+        if let Some(t) = self.game.scene.transform_mut(id) {
+            t.rotation = (t.rotation + delta).wrap_deg();
+        }
+    }
+
+    fn scale(&self, id: ObjectId) -> FxVec2 {
+        self.game.scene.transform(id).map_or(FxVec2::ONE, |t| t.scale)
+    }
+
+    fn set_scale(&mut self, id: ObjectId, scale: FxVec2) {
+        if let Some(t) = self.game.scene.transform_mut(id) {
+            t.scale = scale;
+        }
+    }
+
     fn touching(&self, id: ObjectId) -> Vec<ObjectId> {
         self.game.touching(id)
     }
@@ -1193,19 +1359,48 @@ impl CtxExt for Ctx<'_> {
     }
 
     fn held(&self, button: Button) -> bool {
-        self.game.input.frame().held(button)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.frame().held(button))
     }
 
     fn pressed(&self, button: Button) -> bool {
-        self.game.input.just_pressed(button)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.just_pressed(button))
     }
 
     fn buffered(&self, button: Button, ticks: u16) -> bool {
-        self.game.input.buffered(button, ticks)
+        self.game.seat_input(acting_seat(self)).is_some_and(|i| i.buffered(button, ticks))
     }
 
     fn consume(&mut self, button: Button) {
-        self.game.input.consume(button);
+        let seat = acting_seat(self);
+        if let Some(i) = self.game.seat_input_mut(seat) {
+            i.consume(button);
+        }
+    }
+
+    fn seat(&self) -> u8 {
+        acting_seat(self) as u8
+    }
+
+    fn seat_of(&self, id: ObjectId) -> Option<u8> {
+        crate::seat::seat_of(&self.game.scene, id)
+    }
+
+    fn seat_count(&self) -> u8 {
+        self.game.seat_count() as u8
+    }
+
+    fn seat_action(&self, seat: u8, name: &str) -> bool {
+        let button = crate::input::button(name);
+        self.game
+            .seat_input(seat as usize)
+            .is_some_and(|i| button.is_some_and(|b| i.frame().held(b)))
+    }
+
+    fn seat_action_pressed(&self, seat: u8, name: &str) -> bool {
+        let button = crate::input::button(name);
+        self.game
+            .seat_input(seat as usize)
+            .is_some_and(|i| button.is_some_and(|b| i.just_pressed(b)))
     }
 
     fn action(&self, name: &str) -> bool {
@@ -1227,24 +1422,35 @@ impl CtxExt for Ctx<'_> {
     }
 
     fn axis_x(&self) -> i32 {
-        self.game.input.frame().axis_x()
+        self.game.seat_input(acting_seat(self)).map_or(0, |i| i.frame().axis_x())
     }
 
     fn axis_y(&self) -> i32 {
-        let f = self.game.input.frame();
-        f.held(Button::Down) as i32 - f.held(Button::Up) as i32
+        self.game.seat_input(acting_seat(self)).map_or(0, |i| {
+            let f = i.frame();
+            f.held(Button::Down) as i32 - f.held(Button::Up) as i32
+        })
     }
 
     fn mouse_delta(&self) -> FxVec2 {
-        let (x, y) = self.game.input.frame().look();
+        let (x, y) = self.game.seat_input(acting_seat(self)).map_or((0, 0), |i| i.frame().look());
         FxVec2::from_px(x, y)
     }
 
     fn hitstop(&mut self, ticks: u16) {
+        // With more than one player, one player's hit would freeze the
+        // others' game too.
+        if self.game.seat_count() > 1 {
+            return;
+        }
         self.game.hitstop = self.game.hitstop.max(ticks);
     }
 
     fn set_paused(&mut self, paused: bool) {
+        // Nor can one player stop the world for everyone.
+        if self.game.seat_count() > 1 && paused {
+            return;
+        }
         self.game.paused = paused;
     }
 
@@ -1420,12 +1626,31 @@ impl CtxExt for Ctx<'_> {
 
     fn find(&self, name: &str) -> Option<ObjectId> {
         let scene = &self.game.scene;
-        scene.walk().into_iter().find(|id| scene.name(*id) == Some(name))
+        let all = scene.walk();
+        // From an object of a seat, that seat's own objects first.
+        if let Some(root) = self.current().and_then(|c| crate::seat::seat_root(scene, c))
+            && let Some(id) = all
+                .iter()
+                .copied()
+                .find(|&id| scene.name(id) == Some(name) && crate::seat::is_under(scene, id, root))
+        {
+            return Some(id);
+        }
+        all.into_iter().find(|id| scene.name(*id) == Some(name))
     }
 
     fn find_with_tag(&self, tag: &str) -> Option<ObjectId> {
         let scene = &self.game.scene;
-        scene.walk().into_iter().find(|id| self.has_tag(*id, tag))
+        let all = scene.walk();
+        if let Some(root) = self.current().and_then(|c| crate::seat::seat_root(scene, c))
+            && let Some(id) = all
+                .iter()
+                .copied()
+                .find(|&id| self.has_tag(id, tag) && crate::seat::is_under(scene, id, root))
+        {
+            return Some(id);
+        }
+        all.into_iter().find(|id| self.has_tag(*id, tag))
     }
 
     fn find_all_with_tag(&self, tag: &str) -> Vec<ObjectId> {
@@ -1443,6 +1668,66 @@ impl CtxExt for Ctx<'_> {
         {
             o.tag = tag.to_owned();
         }
+    }
+
+    fn preload(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
+            warn_once(format!("ctx.preload: no prefab at {path:?}"));
+            return;
+        };
+        let Some(prefabs) = self.game.prefabs.0.clone() else { return };
+        match prefabs.with(db).template(Handle::new(guid)) {
+            Ok(template) => preload_scene_assets(db, &template.scene),
+            Err(e) => warn_once(format!("ctx.preload({path:?}): {e}")),
+        }
+    }
+
+    fn preload_scene(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(registry) = self.game.prefabs.0.as_ref().map(|p| p.registry().clone()) else {
+            return;
+        };
+        if db.guid(path).is_none_or(|g| db.kind(g) != Some(AssetKind::Scene)) {
+            warn_once(format!("ctx.preload_scene: no scene at {path:?}"));
+            return;
+        }
+        {
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            if ready.iter().any(|(p, _)| p == path) {
+                return;
+            }
+            // Claimed now (with no scene yet), so it's only read once.
+            ready.push((path.to_owned(), None));
+        }
+        let path = path.to_owned();
+        let work = move |db: &AssetDb| {
+            let scene = crate::player::load_scene(db, &registry, &path);
+            if let Ok(scene) = &scene {
+                preload_scene_assets(db, scene);
+            }
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            match (scene, ready.iter_mut().find(|(p, _)| *p == path)) {
+                (Ok(scene), Some(slot)) => slot.1 = Some(scene),
+                (Err(e), _) => {
+                    log::warn!("ctx.preload_scene({path:?}): {e}");
+                    ready.retain(|(p, _)| *p != path);
+                }
+                _ => {}
+            }
+        };
+        // The game's window holds the database for the whole run, so a
+        // thread can borrow it; anywhere else it's done here and now.
+        match crate::DB.get().filter(|d| std::ptr::eq(*d, db)) {
+            Some(db) => {
+                std::thread::spawn(move || work(db));
+            }
+            None => work(db),
+        }
+    }
+
+    fn scene_ready(&self, path: &str) -> bool {
+        READY_SCENES.lock().expect("ready scenes").iter().any(|(p, s)| p == path && s.is_some())
     }
 
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId> {
@@ -1810,6 +2095,9 @@ impl Keyboard {
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed && !event.repeat {
+                    crate::input::hear_key(code);
+                }
                 match event.state {
                     ElementState::Pressed if !self.held.contains(&code) => self.held.push(code),
                     ElementState::Released => self.held.retain(|k| *k != code),
@@ -1817,7 +2105,10 @@ impl Keyboard {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed if !self.mouse.contains(button) => self.mouse.push(*button),
+                ElementState::Pressed if !self.mouse.contains(button) => {
+                    crate::input::hear_mouse(*button);
+                    self.mouse.push(*button)
+                }
                 ElementState::Released => self.mouse.retain(|b| b != button),
                 _ => {}
             },
@@ -1844,7 +2135,9 @@ impl Keyboard {
     /// the cursor is over and whether the left button is held. While the
     /// pointer is on UI, the mouse buttons don't press the game's actions.
     pub fn frame_with_ui(&mut self, pads: Option<&reign::app::Pads>, scene: &Scene) -> InputFrame {
-        let down = self.mouse.contains(&MouseButton::Left);
+        // Binding a mouse button mustn't also click the screen under it.
+        let quiet = crate::input::quiet(&self.held, &self.mouse, pads);
+        let down = !quiet && self.mouse.contains(&MouseButton::Left);
         let pointer = self.pointer.pointer(
             scene,
             self.screen,
@@ -1891,4 +2184,58 @@ impl Keyboard {
 #[cfg(test)]
 pub fn touching_for_tests(world: &World, id: ObjectId) -> Vec<ObjectId> {
     world.touching(id)
+}
+
+/// Decodes (in parallel) every model, material and texture `scene`'s mesh
+/// renderers and 3D particle systems use, into the asset cache.
+/// Scenes [`Ctx::preload_scene`] has read (or is reading: `None`), by path.
+static READY_SCENES: std::sync::Mutex<Vec<(String, Option<Scene>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A scene [`Ctx::preload_scene`] finished reading, taken out; `None` if it
+/// isn't ready (then it's read now, as before). Any other ready scene is
+/// dropped: a scene is only kept ready until the next load.
+fn take_ready_scene(path: &str) -> Option<Scene> {
+    let mut ready = READY_SCENES.lock().expect("ready scenes");
+    let found = ready.iter().position(|(p, s)| p == path && s.is_some());
+    let scene = found.and_then(|i| ready.swap_remove(i).1);
+    ready.retain(|(_, s)| s.is_none());
+    scene
+}
+
+fn preload_scene_assets(db: &AssetDb, scene: &Scene) {
+    use reign::assets::{Material, Texture};
+    let mut meshes = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures: Vec<Handle<Texture>> = Vec::new();
+    for (_, m) in scene.iter::<crate::scene3d::MeshRenderer>() {
+        meshes.push(m.mesh);
+        materials.push(m.material);
+        materials.extend(m.materials.iter().copied());
+    }
+    for (_, p) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
+        textures.push(p.texture);
+    }
+    db.preload(meshes.iter().copied());
+    db.preload(materials.iter().copied());
+    let mut maps = |m: &Material| {
+        textures.extend([
+            m.base_map,
+            m.emission_map,
+            m.normal_map,
+            m.metallic_map,
+            m.occlusion_map,
+        ]);
+    };
+    for h in materials.iter().filter(|h| !h.is_none()) {
+        if let Ok(m) = db.load(*h) {
+            maps(&m);
+        }
+    }
+    for h in meshes.iter().filter(|h| !h.is_none()) {
+        if let Ok(mesh) = db.load(*h) {
+            mesh.materials.iter().for_each(&mut maps);
+        }
+    }
+    db.preload(textures);
 }

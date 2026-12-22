@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use reign_core::FxVec2;
+use reign_core::{Fx, FxVec2};
 use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +74,7 @@ fn yes() -> bool {
 }
 
 /// The transform, leaving out what's default.
-#[derive(Serialize, Deserialize, Default, PartialEq)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct TransformFile {
     #[serde(skip_serializing_if = "is_default")]
@@ -85,6 +85,46 @@ struct TransformFile {
     flip_x: bool,
     #[serde(skip_serializing_if = "is_default")]
     flip_y: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    rotation: Fx,
+    #[serde(skip_serializing_if = "is_one")]
+    scale: FxVec2,
+}
+
+impl Default for TransformFile {
+    fn default() -> Self {
+        Transform::default().into()
+    }
+}
+
+impl From<Transform> for TransformFile {
+    fn from(t: Transform) -> Self {
+        TransformFile {
+            position: t.position,
+            z: t.z,
+            flip_x: t.flip_x,
+            flip_y: t.flip_y,
+            rotation: t.rotation,
+            scale: t.scale,
+        }
+    }
+}
+
+impl From<TransformFile> for Transform {
+    fn from(t: TransformFile) -> Self {
+        Transform {
+            position: t.position,
+            z: t.z,
+            flip_x: t.flip_x,
+            flip_y: t.flip_y,
+            rotation: t.rotation,
+            scale: t.scale,
+        }
+    }
+}
+
+fn is_one(scale: &FxVec2) -> bool {
+    *scale == FxVec2::ONE
 }
 
 #[derive(Serialize)]
@@ -169,12 +209,7 @@ impl Scene {
                 tag: &object.tag,
                 parent: object.parent(),
                 active: object.active,
-                transform: TransformFile {
-                    position: t.position,
-                    z: t.z,
-                    flip_x: t.flip_x,
-                    flip_y: t.flip_y,
-                },
+                transform: t.into(),
                 components,
             });
         }
@@ -214,10 +249,7 @@ impl Scene {
                     object.name
                 )));
             }
-            scene.fill_slot(id, object.name, object.parent, object.active, {
-                let t = object.transform;
-                Transform { position: t.position, z: t.z, flip_x: t.flip_x, flip_y: t.flip_y }
-            });
+            scene.fill_slot(id, object.name, object.parent, object.active, object.transform.into());
             if let Some(o) = scene.object_mut(id) {
                 o.tag = object.tag;
             }

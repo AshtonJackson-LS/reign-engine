@@ -113,6 +113,28 @@ pub struct Frame {
     pub pivot: [i32; 2],
 }
 
+/// How an object's world rotation and scale turn and stretch the sprites
+/// it draws, about its position: presentation only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Degrees, clockwise on screen.
+    pub degrees: f32,
+    /// A negative axis mirrors.
+    pub scale: (f32, f32),
+}
+
+impl Look {
+    pub fn of(world: &reign::scene::WorldTransform) -> Look {
+        Look { degrees: world.rotation.to_f32(), scale: world.scale.to_f32() }
+    }
+
+    /// Turns and stretches the sprite queued last about `pivot` (world
+    /// pixels). Neither turned nor stretched, it's left exactly as queued.
+    pub fn turn(self, r: &mut Renderer, pivot: (f32, f32)) {
+        r.turn_sprite(self.degrees, self.scale, pivot);
+    }
+}
+
 /// The sprite an object shows right now: the frame its [`Animator`] is on,
 /// else the sprite its renderer names. An animation's frames come from
 /// the clip's own sheet: cell `n` of the clip's row in a sheet with a grid,
@@ -452,6 +474,8 @@ impl EntryLod {
     }
 }
 
+type ResidentKey = (u64, u64, u64, (u64, u64, u8));
+
 /// Every [`MeshRenderer`]'s [`ResidentEntry`], with what they were made
 /// from. An entry is worked out again when its renderer, its object or an
 /// ancestor changes; all of them when levels of detail, wind sways or
@@ -459,9 +483,10 @@ impl EntryLod {
 /// an ancestor's [`scene3d::Transform3D`] changed.
 #[derive(Default)]
 struct Resident {
-    /// The levels of detail's and wind sways' content stamps, and the asset
-    /// generation.
-    key: Option<(u64, u64, u64)>,
+    /// The levels of detail's and wind sways' content stamps, the asset
+    /// generation, and what [`crate::seat::look`] goes by: the seats' and
+    /// seat views' stamps and this machine's seat.
+    key: Option<ResidentKey>,
     /// [`Scene::object_stamps`], and the renderers' and transforms' stamps.
     objects: Vec<u64>,
     renderers: u64,
@@ -605,6 +630,11 @@ impl Sprites {
             scene.content_stamp::<scene3d::LodGroup>(),
             scene.content_stamp::<crate::WindSway>(),
             db.generation(),
+            (
+                scene.content_stamp::<crate::seat::PlayerSeat>(),
+                scene.content_stamp::<crate::seat::SeatView>(),
+                crate::seat::local_seat(),
+            ),
         );
         let all = self.resident.key != Some(key);
         let objects = scene.object_stamps();
@@ -632,17 +662,23 @@ impl Sprites {
             while old.next_if(|e| e.id < id).is_some() {
                 same = false;
             }
-            if let Some(e) = old.next_if(|e| e.id == id)
-                && !all
-                && e.renderer == *m
-                && !e.chain.iter().any(touched)
-            {
-                entries.push(e);
+            if let Some(e) = old.next_if(|e| e.id == id) {
+                if !all && e.renderer == *m && !e.chain.iter().any(touched) {
+                    entries.push(e);
+                    continue;
+                }
+                same = false;
+            }
+            // Another seat's viewmodel, or your own body seen from inside.
+            let look = crate::seat::look(scene, id);
+            if look == crate::seat::Look::Hide {
                 continue;
             }
             same = false;
             reign::profile::count("mesh list entries made", 1.0);
-            entries.push(self.resident_entry(r, scene, db, id, m));
+            let mut entry = self.resident_entry(r, scene, db, id, m);
+            entry.flags.shadow_only = look == crate::seat::Look::Shadow;
+            entries.push(entry);
         }
         same &= old.next().is_none();
         self.resident.entries = entries;
@@ -789,6 +825,14 @@ impl Sprites {
         self.wind_time = Some(seconds.max(0.0));
         // The frame drawn next carries on from here, not from a stale clock.
         self.particles3d.frame_time();
+    }
+
+    /// Recording frames off-line: effects step `step` seconds a frame, and
+    /// the wind blows as it would `seconds` into the game, whatever the
+    /// real clock says.
+    pub fn record_clock(&mut self, seconds: f32, step: f32) {
+        self.wind_time = Some(seconds.max(0.0));
+        self.particles3d.fixed_step = Some(step);
     }
 
     pub fn reset_particles(&mut self) {
@@ -939,6 +983,7 @@ impl Sprites {
         text: &Text,
         (x, y): (f32, f32),
         size: f32,
+        look: Look,
     ) {
         let Ok(font) = db.load(text.font) else { return };
         let Some((tex, _)) = self.texture(r, db, font.texture) else { return };
@@ -960,6 +1005,7 @@ impl Sprites {
                     }
                     let (gx, gy) = (left + column as f32 * w, y + oy + row as f32 * h);
                     r.sprite(tex, src.map(|v| v as f32), gx, gy, w, h, false, tint(color));
+                    look.turn(r, (x, y));
                 }
             }
         }
@@ -1858,7 +1904,11 @@ impl Sprites {
         if snaps {
             self.ground.refresh(scene);
         }
-        for (id, _) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
+        // What this machine's seat doesn't see (see crate::seat).
+        let shown = |id: ObjectId| crate::seat::look(scene, id) != crate::seat::Look::Hide;
+        for (id, _) in
+            scene.iter::<crate::particles3d::ParticleSystem3D>().filter(|(id, _)| shown(*id))
+        {
             items.push((z(id), false, PARTICLES_3D, id));
         }
         for (id, _) in scene.iter::<crate::terrain::Terrain3D>() {
@@ -1883,19 +1933,19 @@ impl Sprites {
             let _t = reign::profile::scope("draw: particles");
             self.particles3d.sync(scene, dt, &wind, time, |h| load_effect(db, h));
         }
-        for (id, _) in scene.iter::<TilemapRenderer>() {
+        for (id, _) in scene.iter::<TilemapRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<SpriteRenderer>() {
+        for (id, _) in scene.iter::<SpriteRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<Image>() {
+        for (id, _) in scene.iter::<Image>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<Text>() {
+        for (id, _) in scene.iter::<Text>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
-        for (id, _) in scene.iter::<TrailRenderer>() {
+        for (id, _) in scene.iter::<TrailRenderer>().filter(|(id, _)| shown(*id)) {
             items.push((z(id), true, 0, id));
         }
         // World canvases draw at their object's z, overlay ones after
@@ -2221,11 +2271,15 @@ impl Sprites {
                     |r: &mut Renderer, h: Handle<Texture>| self.texture(r, db, h).map(|(t, _)| t);
                 crate::ui::draw::draw_world_canvas(r, db, scene, ui, id, &mut tex);
             }
-            let pos = scene.world_position(id);
+            let world = scene.world_transform(id);
+            let pos = world.position;
+            let look = Look::of(&world);
             // Behind its own object.
             if let Some(trail) = scene.get::<TrailRenderer>(id) {
                 trail::draw(r, trail, pos);
             }
+            // Tilemaps stay on their grid: they ignore rotation and scale,
+            // as their colliders do.
             if let Some(tm) = scene.get::<TilemapRenderer>(id) {
                 let at = (pos.x.round_px(), pos.y.round_px());
                 self.draw_tilemap(r, db, tm, at, view);
@@ -2239,6 +2293,7 @@ impl Sprites {
                 let (w, h) = (w as f32, h as f32);
                 let d = d as f32;
                 r.sprite(tex, [0.0, 0.0, w, h], x, y, w / d, h / d, t.flip_x, Color::WHITE);
+                look.turn(r, (x, y));
             }
             if let Some(sr) = scene.get::<SpriteRenderer>(id)
                 && let Some(frame) = current_frame(db, sr, scene.get::<Animator>(id))
@@ -2273,6 +2328,7 @@ impl Sprites {
                     }
                     r.sway_sprite(lean);
                 }
+                look.turn(r, (x, y));
             }
             if let Some(text) = scene.get::<Text>(id) {
                 // Screen text counts from the view's corner, wherever the
@@ -2285,7 +2341,7 @@ impl Sprites {
                 } else {
                     (x.round(), y.round())
                 };
-                self.draw_text(r, db, text, at, 1.0 / zoom);
+                self.draw_text(r, db, text, at, 1.0 / zoom, look);
             }
         }
         r.set_sprite_depth(None);
@@ -2417,7 +2473,7 @@ mod tests {
         }
         let first = scene.clone();
         type Change = fn(&mut Scene, &[ObjectId], ObjectId);
-        let changes: [Change; 14] = [
+        let changes: [Change; 20] = [
             |_, _, _| (),
             |s, ids, _| s.get_mut::<Transform3D>(ids[5]).unwrap().position.x += Fx::ONE,
             |s, _, tree| {
@@ -2439,6 +2495,25 @@ mod tests {
                 s.insert(id, MeshRenderer::default());
             },
             |s, _, tree| assert!(s.remove::<Transform3D>(tree).is_some()),
+            // Another seat's, hidden here: everything under it goes.
+            |s, _, tree| {
+                s.insert(tree, crate::seat::PlayerSeat { seat: 200 });
+                s.insert(tree, crate::seat::SeatView::default());
+            },
+            |s, ids, _| s.get_mut::<MeshRenderer>(ids[1]).unwrap().shape = Shape::Cube,
+            |s, _, tree| {
+                s.get_mut::<crate::seat::SeatView>(tree).unwrap().show =
+                    crate::seat::SeatShow::OthersOnly;
+            },
+            |s, _, tree| {
+                s.get_mut::<crate::seat::SeatView>(tree).unwrap().show =
+                    crate::seat::SeatShow::ShadowForOwner;
+            },
+            |s, _, tree| {
+                let local = crate::seat::local_seat();
+                s.get_mut::<crate::seat::PlayerSeat>(tree).unwrap().seat = local;
+            },
+            |s, _, tree| assert!(s.remove::<crate::seat::SeatView>(tree).is_some()),
         ];
         for (n, change) in changes.into_iter().enumerate() {
             change(&mut scene, &ids, tree);

@@ -11,8 +11,9 @@
 //! The file is an ordinary asset: it hot-reloads in the editor and is
 //! packed into exported games.
 
-pub mod dialog;
+pub(crate) mod dialog;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 
 use reign::app::gilrs::Button as Pad;
@@ -139,9 +140,44 @@ impl InputMap {
     }
 }
 
-/// The map in use: the project's `input.ron`, reloaded when it changes,
-/// or the defaults.
+/// The map in use: the player's own ([`set_player_bindings`]) if they've
+/// set one, else the project's `input.ron`, reloaded when it changes, or the
+/// defaults.
 pub fn current() -> Arc<InputMap> {
+    if let Some(map) = PLAYER.read().expect("player map").as_ref() {
+        return map.clone();
+    }
+    project_map()
+}
+
+/// A player's own bindings, used instead of the project's: only which keys
+/// make which actions on this machine, never the world.
+static PLAYER: RwLock<Option<Arc<InputMap>>> = RwLock::new(None);
+
+/// Uses `text` (in `input.ron`'s format, with the project's actions in the
+/// project's order) instead of the project's map, or goes back to it (`None`).
+pub fn set_player_bindings(text: Option<&str>) -> Result<(), String> {
+    let map = match text {
+        None => None,
+        Some(text) => {
+            let map = InputMap::parse(text)?;
+            let names = |m: &InputMap| m.actions.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+            if names(&map) != names(&project_map()) {
+                return Err("a player's bindings need the project's actions, in its order".into());
+            }
+            let unknown = map.unknown_bindings();
+            if !unknown.is_empty() {
+                log::warn!("player bindings: unknown keys or buttons: {}", unknown.join(", "));
+            }
+            Some(Arc::new(map))
+        }
+    };
+    *PLAYER.write().expect("player map") = map;
+    Ok(())
+}
+
+/// The project's own map (`input.ron`), whatever the player has bound.
+pub fn project_map() -> Arc<InputMap> {
     type Cache = Option<(Option<u32>, Arc<InputMap>)>;
     static CACHE: RwLock<Cache> = RwLock::new(None);
     let db = crate::DB.get();
@@ -194,6 +230,9 @@ pub fn button(name: &str) -> Option<Button> {
 /// The input frame for this tick: which actions the held keys, mouse
 /// buttons and pads trigger.
 pub fn frame(keys: &[KeyCode], mouse: &[MouseButton], pads: Option<&Pads>) -> InputFrame {
+    if quiet(keys, mouse, pads) {
+        return InputFrame::default();
+    }
     let map = current();
     let direction = pads.map_or((0, 0), Pads::direction);
     let mut frame = InputFrame::default();
@@ -240,6 +279,106 @@ const PAD_NAMES: [(&str, PadInput); 21] = [
     ("LeftStickUp", PadInput::Stick(0, -1)),
     ("LeftStickDown", PadInput::Stick(0, 1)),
 ];
+
+/// An input heard while [`listen`]ing, by its name in `input.ron`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Key(String),
+    Mouse(String),
+    Pad(String),
+}
+
+struct Listener {
+    on: bool,
+    heard: VecDeque<Heard>,
+    /// Pad inputs down last frame, so a held one is heard once.
+    pads: Vec<&'static str>,
+    /// After listening: give the game nothing until every input is let go,
+    /// so the key that was bound doesn't also act.
+    swallow: bool,
+}
+
+static LISTENER: Mutex<Listener> =
+    Mutex::new(Listener { on: false, heard: VecDeque::new(), pads: Vec::new(), swallow: false });
+
+/// Starts (or stops) hearing the next key, mouse button or pad input for a
+/// controls screen. While on, and afterwards until everything is let go,
+/// the keys, mouse buttons and pads press no actions and the UI pointer
+/// doesn't click.
+pub fn listen(on: bool) {
+    let mut l = LISTENER.lock().expect("listener");
+    if l.on == on {
+        return;
+    }
+    l.on = on;
+    l.heard.clear();
+    l.pads.clear();
+    if !on {
+        l.swallow = true;
+    }
+}
+
+/// The next input pressed since [`listen`]`(true)`, oldest first.
+pub fn heard() -> Option<Heard> {
+    LISTENER.lock().expect("listener").heard.pop_front()
+}
+
+pub(crate) fn hear_key(code: KeyCode) {
+    let mut l = LISTENER.lock().expect("listener");
+    if l.on
+        && let Some(name) = key_name(code)
+    {
+        l.heard.push_back(Heard::Key(name));
+    }
+}
+
+pub(crate) fn hear_mouse(button: MouseButton) {
+    let mut l = LISTENER.lock().expect("listener");
+    let name = MOUSE_NAMES.iter().find(|n| mouse_button(n) == Some(button));
+    if l.on
+        && let Some(name) = name
+    {
+        l.heard.push_back(Heard::Mouse((*name).to_owned()));
+    }
+}
+
+fn pad_down(pads: &Pads, input: PadInput) -> bool {
+    let direction = pads.direction();
+    match input {
+        PadInput::Button(b) => pads.any_pressed(b),
+        PadInput::Stick(dx, dy) => (dx != 0 && direction.0 == dx) || (dy != 0 && direction.1 == dy),
+    }
+}
+
+/// Whether the game gets nothing from the keys, mouse and pads this tick
+/// (listening, or swallowing what was held when it stopped). Asking twice in
+/// a tick gives the same answer.
+pub(crate) fn quiet(keys: &[KeyCode], mouse: &[MouseButton], pads: Option<&Pads>) -> bool {
+    let mut l = LISTENER.lock().expect("listener");
+    if l.on {
+        // Pads aren't events: hear a press as it goes down.
+        let down: Vec<&'static str> = pads.map_or(Vec::new(), |p| {
+            PAD_NAMES.iter().filter(|(_, i)| pad_down(p, *i)).map(|(n, _)| *n).collect()
+        });
+        for name in &down {
+            if !l.pads.contains(name) {
+                l.heard.push_back(Heard::Pad((*name).to_owned()));
+            }
+        }
+        l.pads = down;
+        return true;
+    }
+    if l.swallow {
+        let held = !keys.is_empty()
+            || !mouse.is_empty()
+            || pads.is_some_and(|p| PAD_NAMES.iter().any(|(_, i)| pad_down(p, *i)));
+        if held {
+            return true;
+        }
+        l.swallow = false;
+    }
+    false
+}
 
 /// Every pad name a binding can use, for menus.
 pub fn pad_names() -> impl Iterator<Item = &'static str> {
@@ -480,5 +619,34 @@ mod tests {
             map.actions.push(Action { name, ..Action::default() });
         }
         assert!(InputMap::parse(&map.to_text()).is_err());
+    }
+    /// One test, as the player map and the listener are process-wide.
+    #[test]
+    fn player_bindings_and_listening() {
+        let mut mine = InputMap::default();
+        mine.actions[0].keys = vec!["KeyZ".into()];
+        set_player_bindings(Some(&mine.to_text())).unwrap();
+        assert_eq!(current().actions[0].keys, ["KeyZ"]);
+        let mut renamed = InputMap::default();
+        renamed.actions[0].name = "Somewhere".into();
+        assert!(set_player_bindings(Some(&renamed.to_text())).is_err(), "other actions");
+        assert_eq!(current().actions[0].keys, ["KeyZ"], "a refused map changes nothing");
+        set_player_bindings(None).unwrap();
+        assert_eq!(*current(), InputMap::default());
+
+        hear_key(KeyCode::KeyQ);
+        assert_eq!(heard(), None, "not listening");
+        listen(true);
+        hear_key(KeyCode::KeyQ);
+        hear_mouse(MouseButton::Back);
+        assert!(quiet(&[KeyCode::KeyQ], &[], None));
+        assert_eq!(heard(), Some(Heard::Key("KeyQ".into())));
+        assert_eq!(heard(), Some(Heard::Mouse("Back".into())));
+        assert_eq!(heard(), None);
+        listen(false);
+        assert!(quiet(&[KeyCode::KeyQ], &[], None), "held from binding");
+        assert_eq!(frame(&[KeyCode::KeyQ], &[], None), InputFrame::default());
+        assert!(!quiet(&[], &[], None), "let go");
+        assert!(!quiet(&[KeyCode::KeyQ], &[], None), "pressed again: heard as usual");
     }
 }

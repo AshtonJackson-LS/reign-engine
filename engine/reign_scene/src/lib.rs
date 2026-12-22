@@ -38,4 +38,4 @@ pub use reflect::{FieldHint, FieldInfo, Mut, Reflect, Rgba8};
 pub use registry::{ComponentInfo, ComponentRegistry};
 /// `#[derive(Component)]` and `#[derive(Reflect)]`.
 pub use reign_derive::{Component, Reflect};
-pub use scene::{Commands, ComponentViewMut, QueryMut, Scene, Target};
+pub use scene::{Commands, ComponentViewMut, QueryMut, Scene, Target, WorldTransform};

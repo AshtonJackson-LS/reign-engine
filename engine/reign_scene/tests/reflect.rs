@@ -126,7 +126,7 @@ fn reading_through_reflection() {
     assert_eq!(field(s, "inner").type_name(), "Inner");
     let mut transform = Transform::default();
     let t = struct_of(&mut transform);
-    assert_eq!(t.fields().len(), 4);
+    assert_eq!(t.fields().len(), 6);
     assert!(t.fields()[1].tooltip.is_some());
 }
 

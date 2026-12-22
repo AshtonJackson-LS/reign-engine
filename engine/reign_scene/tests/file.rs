@@ -13,8 +13,14 @@ fn sample_scene() -> Scene {
     let root = scene.spawn("Root");
     scene.insert(root, Everything::sample());
     let child = scene.spawn_child(root, "Child");
-    scene.object_mut(child).unwrap().transform =
-        Transform { position: FxVec2::from_px(-3, 2), z: 5, flip_x: true, flip_y: false };
+    scene.object_mut(child).unwrap().transform = Transform {
+        position: FxVec2::from_px(-3, 2),
+        z: 5,
+        flip_x: true,
+        flip_y: false,
+        rotation: Fx::from_subpx(-30, 64),
+        scale: FxVec2::new(Fx::from_px(2), Fx::from_subpx(-1, 128)),
+    };
     scene.insert(child, Marker { tag: 1 });
     let doomed = scene.spawn("Doomed");
     let other = scene.spawn("Other");
@@ -116,4 +122,58 @@ fn bad_files_say_what_is_wrong() {
     assert!(err(r#"(version: 2, objects: [])"#).contains("version 2"));
     assert!(err(r#"(version: 1, objects: [(id: (0, 0), name: "A", components: {"Marker": (tag: 300)})])"#)
         .contains("Marker"));
+}
+
+#[test]
+fn rotation_and_scale_are_left_out_when_default_and_old_files_load_without_them() {
+    // A scene file from before Transform had rotation and scale.
+    let old = r#"(
+    version: 1,
+    objects: [
+        (id: (0, 0), name: "Player", transform: (position: (x: "10", y: "-2.5"), z: 3)),
+    ],
+)"#;
+    let scene = Scene::from_ron(old, &registry()).unwrap();
+    let id = scene.roots()[0];
+    let t = *scene.transform(id).unwrap();
+    assert_eq!(t.rotation, Fx::ZERO);
+    assert_eq!(t.scale, FxVec2::ONE);
+    assert_eq!(
+        t,
+        Transform { z: 3, ..Transform::at(FxVec2::new(Fx::from_px(10), Fx::from_subpx(-3, 128))) }
+    );
+    let text = scene.to_ron().unwrap();
+    assert!(!text.contains("rotation") && !text.contains("scale"), "{text}");
+
+    // Set, they're saved as quoted decimals and read back exactly.
+    let mut scene = scene;
+    let t = scene.transform_mut(id).unwrap();
+    t.rotation = Fx::from_px(45);
+    t.scale = FxVec2::new(Fx::from_px(2), Fx::from_subpx(0, 128));
+    let text = scene.to_ron().unwrap();
+    assert!(text.contains(r#"rotation: "45""#), "{text}");
+    assert!(text.contains(r#"scale: (x: "2", y: "0.5")"#), "{text}");
+    let loaded = Scene::from_ron(&text, &registry()).unwrap();
+    assert_eq!(loaded.transform(id), scene.transform(id));
+}
+
+#[test]
+fn a_plain_transform_hashes_as_it_did_before_rotation_and_scale() {
+    use std::hash::{Hash, Hasher};
+    let hash = |v: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        v(&mut h);
+        h.finish()
+    };
+    let t = Transform { z: 2, flip_x: true, ..Transform::at_px(5, -7) };
+    // The fields Transform had before, hashed in order.
+    let before = hash(&|h| {
+        t.position.hash(h);
+        t.z.hash(h);
+        t.flip_x.hash(h);
+        t.flip_y.hash(h);
+    });
+    assert_eq!(hash(&|h| t.hash(h)), before);
+    let turned = Transform { rotation: Fx::from_px(10), ..t };
+    assert_ne!(hash(&|h| turned.hash(h)), before);
 }
