@@ -287,8 +287,8 @@ struct Session<A: EditorApp> {
     /// A hash of the scene file's text when last saved or opened; `None`
     /// until the next frame takes it.
     saved: Option<u64>,
-    /// The scene hash the dirty flag was last worked out for, and the flag.
-    dirty_cache: Option<(u64, bool)>,
+    /// The scene the dirty flag was last worked out for, and the flag.
+    dirty_cache: Option<(Scene, bool)>,
     /// Unsaved changes when the run began (the title keeps them).
     dirty_at_play: bool,
     /// The configured title, and the title as last shown.
@@ -698,10 +698,7 @@ impl<A: EditorApp> Session<A> {
             // Bring outside state into the scene, and note it before the UI.
             self.app.sync_scene();
         }
-        let checking = reign_profile::scope("editor: scene copy and checksum");
         let base = self.app.scene().cloned();
-        let base_hash = base.as_ref().map(checksum);
-        drop(checking);
         if self.saved.is_none() {
             self.saved = base.as_ref().map(saved_text_hash);
             self.dirty_cache = None;
@@ -711,8 +708,7 @@ impl<A: EditorApp> Session<A> {
         {
             self.panels.selected = None;
         }
-        let dirty =
-            if self.play.in_run() { self.dirty_at_play } else { self.dirty(&base, base_hash) };
+        let dirty = if self.play.in_run() { self.dirty_at_play } else { self.dirty(&base) };
         self.update_title(dirty);
 
         // The editor UI, over the whole window.
@@ -871,7 +867,7 @@ impl<A: EditorApp> Session<A> {
         let quit = requests.quit;
         {
             let _t = reign_profile::scope("editor: notice edits");
-            self.track_edits(base, base_hash, requests);
+            self.track_edits(base, requests);
         }
         self.auto_save_prefab();
         self.answer_switch();
@@ -1384,12 +1380,12 @@ impl<A: EditorApp> Session<A> {
 
     /// Notices scene edits made through the UI and records them for undo,
     /// then carries out undo, redo, save and open.
-    fn track_edits(&mut self, base: Option<Scene>, base_hash: Option<u64>, requests: Requests) {
+    fn track_edits(&mut self, base: Option<Scene>, requests: Requests) {
         if requests.run_changed || std::mem::take(&mut self.swapped) {
             // Play, Stop or Prefab Mode swapped the scene; that isn't an
             // edit.
             self.edit_base = None;
-        } else if self.app.scene().map(checksum) != base_hash {
+        } else if self.app.scene() != base.as_ref() {
             if self.edit_base.is_none() {
                 self.edit_base = base;
             }
@@ -1449,8 +1445,7 @@ impl<A: EditorApp> Session<A> {
             return self.dirty_at_play;
         }
         let scene = self.app.scene().cloned();
-        let hash = scene.as_ref().map(checksum);
-        self.dirty(&scene, hash)
+        self.dirty(&scene)
     }
 
     /// Carries out the "Save changes?" answer, once given.
@@ -1686,8 +1681,7 @@ impl<A: EditorApp> Session<A> {
         let pointer_down = self.egui.input(|i| i.pointer.any_down());
         let typing = self.egui.egui_wants_keyboard_input();
         let scene = self.app.scene().cloned();
-        let hash = scene.as_ref().map(checksum);
-        let dirty = self.dirty(&scene, hash);
+        let dirty = self.dirty(&scene);
         if prefab_ui::auto_save_due(true, dirty, pointer_down, typing) {
             self.save_prefab();
         }
@@ -1930,13 +1924,13 @@ impl<A: EditorApp> Session<A> {
     /// Whether saving would change the file. Worked out from the text that
     /// would be written, so runtime-only objects and fields don't count, and
     /// only again when the scene changed.
-    fn dirty(&mut self, scene: &Option<Scene>, hash: Option<u64>) -> bool {
-        let (Some(scene), Some(hash)) = (scene, hash) else { return false };
-        match self.dirty_cache {
-            Some((seen, dirty)) if seen == hash => dirty,
+    fn dirty(&mut self, scene: &Option<Scene>) -> bool {
+        let Some(scene) = scene else { return false };
+        match &self.dirty_cache {
+            Some((seen, dirty)) if seen == scene => *dirty,
             _ => {
                 let dirty = Some(saved_text_hash(scene)) != self.saved;
-                self.dirty_cache = Some((hash, dirty));
+                self.dirty_cache = Some((scene.clone(), dirty));
                 dirty
             }
         }

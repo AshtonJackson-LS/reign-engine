@@ -406,7 +406,7 @@ impl AssetDb {
     }
 
     /// Changes whenever any asset is added, reloaded or removed: equal
-    /// generations mean every asset is as it was.
+    /// generations mean every asset and folder is as it was.
     pub fn generation(&self) -> u64 {
         self.read().generation
     }
@@ -588,7 +588,7 @@ impl AssetDb {
         }
         if !changes.is_empty() {
             let mut state = self.write_state();
-            state.folders = folders(root);
+            state.list_folders(root);
             let paths: Vec<(&str, bool)> =
                 changes.iter().zip(&moved).map(|(c, &m)| (c.path.as_str(), m)).collect();
             let dependents = state.reload_dependents(&paths);
@@ -663,7 +663,7 @@ impl AssetDb {
     pub fn create_folder(&self, path: &str) -> Result<(), AssetError> {
         let root = self.loose_root()?;
         std::fs::create_dir_all(root.join(path)).map_err(|e| AssetError(e.to_string()))?;
-        self.write_state().folders = folders(root);
+        self.write_state().list_folders(root);
         Ok(())
     }
 
@@ -685,7 +685,7 @@ impl AssetDb {
         state.generation += 1;
         state.by_path.insert(new_path.to_owned(), guid);
         state.entries.get_mut(&guid).expect("listed").path = new_path.to_owned();
-        state.folders = folders(root);
+        state.list_folders(root);
         let changes = state.reload_dependents(&[(old.as_str(), true), (new_path, true)]);
         drop(state);
         self.applied.lock().unwrap_or_else(|e| e.into_inner()).extend(changes);
@@ -718,7 +718,7 @@ impl AssetDb {
             state.by_path.insert(new_path.clone(), guid);
             state.entries.get_mut(&guid).expect("listed").path = new_path;
         }
-        state.folders = folders(root);
+        state.list_folders(root);
         Ok(())
     }
 
@@ -750,7 +750,7 @@ impl AssetDb {
     pub fn delete_folder(&self, path: &str) -> Result<(), AssetError> {
         let root = self.loose_root()?;
         std::fs::remove_dir(root.join(path)).map_err(|e| AssetError(format!("{path}: {e}")))?;
-        self.write_state().folders = folders(root);
+        self.write_state().list_folders(root);
         Ok(())
     }
 
@@ -765,6 +765,15 @@ impl AssetDb {
 }
 
 impl State {
+    /// Reads the folders again, as another generation if they changed.
+    fn list_folders(&mut self, root: &Path) {
+        let now = folders(root);
+        if now != self.folders {
+            self.folders = now;
+            self.generation += 1;
+        }
+    }
+
     /// Drops the cached assets that depend on any of `paths` (see
     /// [`LoadContext`]) and bumps their versions, as if they had changed.
     /// Each path says whether a different asset (or none) is now there:

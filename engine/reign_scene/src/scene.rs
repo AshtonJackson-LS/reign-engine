@@ -60,17 +60,22 @@ impl Hash for Scene {
     }
 }
 
+/// Quick for a scene and a clone of it: only the objects and storages one of
+/// them has changed since are compared.
 impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
-        fn filled(s: &Scene) -> Vec<(&'static str, &dyn ErasedStorage)> {
-            s.components.iter().filter(|(_, c)| c.len() > 0).map(|(n, c)| (*n, &**c)).collect()
+        fn filled(s: &Scene) -> Vec<&(&'static str, Arc<dyn ErasedStorage>)> {
+            s.components.iter().filter(|(_, c)| c.len() > 0).collect()
         }
         let (a, b) = (filled(self), filled(other));
         self.slots == other.slots
             && self.free == other.free
             && self.roots == other.roots
             && a.len() == b.len()
-            && a.iter().zip(&b).all(|((na, sa), (nb, sb))| na == nb && sa.eq_dyn(*sb))
+            && a.iter().zip(&b).all(|((na, sa), (nb, sb))| {
+                // Still shared by both, as after a clone: nothing to compare.
+                na == nb && (Arc::ptr_eq(sa, sb) || sa.eq_dyn(&**sb))
+            })
     }
 }
 

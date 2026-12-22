@@ -3550,6 +3550,7 @@ dependencies = [
  "reign_net",
  "reign_particles",
  "reign_physics",
+ "reign_profile",
  "reign_render",
  "reign_scene",
  "reign_ui",
@@ -3565,6 +3566,7 @@ dependencies = [
  "pollster 1.0.1",
  "reign_assets",
  "reign_core",
+ "reign_profile",
  "reign_render",
  "winit",
 ]
@@ -3601,6 +3603,7 @@ version = "0.3.0"
 dependencies = [
  "reign_assets",
  "reign_core",
+ "reign_profile",
  "reign_scene",
  "serde",
 ]
@@ -3652,6 +3655,7 @@ dependencies = [
  "reign_combat",
  "reign_core",
  "reign_particles",
+ "reign_profile",
  "reign_render",
  "reign_scene",
  "ron",
@@ -3726,6 +3730,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "reign_profile"
+version = "0.3.0"
+
+[[package]]
 name = "reign_render"
 version = "0.3.0"
 dependencies = [
@@ -3733,6 +3741,7 @@ dependencies = [
  "log",
  "pollster 1.0.1",
  "reign_assets",
+ "reign_profile",
  "wgpu",
 ]
 

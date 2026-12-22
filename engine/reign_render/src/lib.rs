@@ -1508,6 +1508,8 @@ impl Renderer {
     fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
         let _t = reign_profile::scope("render: wait for a window image");
         let surface = self.surface.as_ref()?;
+        reign_profile::count("window width", f64::from(self.config.width));
+        reign_profile::count("window height", f64::from(self.config.height));
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {

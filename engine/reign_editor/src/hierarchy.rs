@@ -5,7 +5,8 @@
 //! whose names match, as a flat list. Double-click frames an object in the
 //! Scene view, as in Unity; F2 or Ctrl/Cmd+I renames it.
 
-use egui::{Color32, RichText, Sense, Ui};
+use egui::collapsing_header::{CollapsingState, paint_default_icon};
+use egui::{Color32, RichText, Sense, Ui, UiBuilder};
 use reign_scene::{ObjectId, Scene};
 
 use crate::create::{self, CreateRequest};
@@ -78,14 +79,19 @@ pub fn hierarchy(
             flat: searching,
             // Back from a search: open the tree down to what was picked.
             reveal: if was_searching && !searching { *selected } else { None },
+            row_height: None,
         };
-        let shown = if searching { search(scene, &state.search) } else { scene.roots().to_vec() };
-        if searching && shown.is_empty() {
-            ui.weak("No objects match");
-        }
-        for id in shown {
-            row(ui, scene, id, selected, &mut ops, &mut menus);
-        }
+        let found;
+        let shown = if searching {
+            found = search(scene, &state.search);
+            if found.is_empty() {
+                ui.weak("No objects match");
+            }
+            &found[..]
+        } else {
+            scene.roots()
+        };
+        rows(ui, scene, shown, selected, &mut ops, &mut menus);
         // Dropping below the tree moves an object to the top level, and
         // right-clicking there creates one.
         let space = ui.available_size().max(egui::vec2(0.0, 32.0));
@@ -118,7 +124,8 @@ struct Ops {
     delete: Option<ObjectId>,
     /// An object and its new name.
     rename: Option<(ObjectId, String)>,
-    toggled: bool,
+    /// An object and whether it should be active.
+    active: Option<(ObjectId, bool)>,
     /// A row was double-clicked.
     frame: bool,
 }
@@ -150,36 +157,92 @@ struct Menus<'a> {
     flat: bool,
     /// Open the tree down to this object.
     reveal: Option<ObjectId>,
+    /// How tall a row is, once one has been drawn this frame: rows scrolled
+    /// out of sight only take up this much space.
+    row_height: Option<f32>,
+}
+
+impl Menus<'_> {
+    /// Whether an object's row, with its top at `top`, is out of the sight
+    /// that `seen` is, and so needn't be made. Not while its name is being
+    /// typed: the box has the keyboard only while it's drawn.
+    fn hidden(&self, id: ObjectId, name: &str, top: f32, seen: egui::Rangef) -> bool {
+        self.row_height.is_some_and(|height| top + height < seen.min || top > seen.max)
+            && self.rename.as_ref().is_none_or(|r| r.id != id)
+            && !name.contains('\n')
+    }
+}
+
+/// Whether an object's children are shown, and how far the row's arrow has
+/// turned.
+fn tree_state(ui: &Ui, id: ObjectId, children: usize) -> CollapsingState {
+    let id = ui.make_persistent_id(("hierarchy", id));
+    CollapsingState::load_with_default_open(ui.ctx(), id, children <= 16)
+}
+
+/// The rows of `ids` and of what's open under them. Rows scrolled out of
+/// sight only leave room: a scene has thousands.
+fn rows(
+    ui: &mut Ui,
+    scene: &Scene,
+    ids: &[ObjectId],
+    selected: &mut Option<ObjectId>,
+    ops: &mut Ops,
+    menus: &mut Menus,
+) {
+    let seen = ui.clip_rect().y_range();
+    let spacing = ui.spacing().item_spacing.y;
+    // Opening the way to an object goes through every row.
+    let opening = menus.reveal.is_some() || menus.rename.as_ref().is_some_and(|r| r.focus);
+    // The height of the rows left out since the last one made.
+    let mut gap = 0.0;
+    for &id in ids {
+        let object = scene.object(id).expect("listed");
+        if let Some(height) = menus.row_height
+            && !opening
+            && menus.hidden(id, &object.name, ui.cursor().top() + gap, seen)
+        {
+            let children = object.children().len();
+            let single = children == 0 || menus.flat || {
+                let state = tree_state(ui, id, children);
+                !state.is_open() && state.openness(ui.ctx()) <= 0.0
+            };
+            if single {
+                gap += height + spacing;
+                continue;
+            }
+        }
+        if gap > 0.0 {
+            ui.allocate_space(egui::vec2(0.0, gap - spacing));
+            gap = 0.0;
+        }
+        row(ui, scene, id, selected, ops, menus);
+    }
+    if gap > 0.0 {
+        ui.allocate_space(egui::vec2(0.0, gap - spacing));
+    }
 }
 
 fn row(
     ui: &mut Ui,
-    scene: &mut Scene,
+    scene: &Scene,
     id: ObjectId,
     selected: &mut Option<ObjectId>,
     ops: &mut Ops,
     menus: &mut Menus,
 ) {
     let items = menus.items;
-    let children = scene.children(id).to_vec();
     let object = scene.object(id).expect("listed");
-    let mut active = object.active;
-    let name = object.name.clone();
-    let mut text = RichText::new(&object.name);
-    if !scene.is_active(id) {
-        text = text.weak();
-    }
-    if object.dont_save {
-        text = text.italics();
-    }
+    let children = object.children();
+    let name = &object.name;
     let header = |ui: &mut Ui,
                   ops: &mut Ops,
                   selected: &mut Option<ObjectId>,
-                  active: &mut bool,
                   create: &mut Option<CreateRequest>,
                   rename: &mut Option<Rename>| {
-        if ui.checkbox(active, "").on_hover_text("Active").changed() {
-            ops.toggled = true;
+        let mut active = object.active;
+        if ui.checkbox(&mut active, "").on_hover_text("Active").changed() {
+            ops.active = Some((id, active));
         }
         if let Some(r) = rename.as_mut().filter(|r| r.id == id) {
             let edit = ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(160.0));
@@ -205,9 +268,15 @@ fn row(
             }
             return;
         }
-        let response = ui
-            .selectable_label(*selected == Some(id), text.clone())
-            .interact(Sense::click_and_drag());
+        let mut text = RichText::new(name);
+        if !scene.is_active(id) {
+            text = text.weak();
+        }
+        if object.dont_save {
+            text = text.italics();
+        }
+        let response =
+            ui.selectable_label(*selected == Some(id), text).interact(Sense::click_and_drag());
         if response.clicked() || response.drag_started() {
             *selected = Some(id);
         }
@@ -248,39 +317,48 @@ fn row(
             }
         });
     };
+    // Each row's widgets are named after its object, not counted from the
+    // top, so skipping rows above doesn't change which widget is which.
+    let place = || UiBuilder::new().id(egui::Id::new(("hierarchy row", id)));
     if children.is_empty() || menus.flat {
-        ui.horizontal(|ui| {
-            if !menus.flat {
-                // Line up with rows that have a collapse arrow.
-                ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
-            }
-            header(ui, ops, selected, &mut active, menus.create, menus.rename);
+        let row = ui.scope_builder(place(), |ui| {
+            ui.horizontal(|ui| {
+                if !menus.flat {
+                    // Line up with rows that have a collapse arrow.
+                    ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
+                }
+                header(ui, ops, selected, menus.create, menus.rename);
+            });
         });
+        menus.row_height = Some(row.response.rect.height());
     } else {
-        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            ui.make_persistent_id(("hierarchy", id)),
-            children.len() <= 16,
-        );
+        let mut state = tree_state(ui, id, children.len());
         // Open the way to an object about to be renamed, or just found.
         let renaming = menus.rename.as_ref().filter(|r| r.focus).map(|r| r.id);
         if renaming.or(menus.reveal).is_some_and(|target| scene.is_ancestor(id, target)) {
             state.set_open(true);
         }
-        state
-            .show_header(ui, |ui| {
-                header(ui, ops, selected, &mut active, menus.create, menus.rename)
-            })
-            .body(|ui| {
-                for child in children {
-                    row(ui, scene, child, selected, ops, menus);
-                }
+        let hidden = menus.hidden(id, name, ui.cursor().top(), ui.clip_rect().y_range());
+        if let Some(height) = menus.row_height.filter(|_| hidden) {
+            ui.allocate_space(egui::vec2(0.0, height));
+        } else {
+            let row = ui.scope_builder(place(), |ui| {
+                ui.horizontal(|ui| {
+                    // As `CollapsingState::show_header` lays it out.
+                    let spacing = ui.spacing().item_spacing;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    state.show_toggle_button(ui, paint_default_icon);
+                    ui.spacing_mut().item_spacing = spacing;
+                    header(ui, ops, selected, menus.create, menus.rename);
+                });
             });
-    }
-    if let Some(object) = scene.object_mut(id)
-        && object.active != active
-    {
-        object.active = active;
+            menus.row_height = Some(row.response.rect.height());
+        }
+        state.show_body_unindented(ui, |ui| {
+            ui.indent(("hierarchy body", id), |ui| {
+                rows(ui, scene, children, selected, ops, menus);
+            });
+        });
     }
 }
 
@@ -307,7 +385,9 @@ fn apply(scene: &mut Scene, selected: &mut Option<ObjectId>, ops: Ops) -> Option
         }
         return Some("Delete".to_owned());
     }
-    ops.toggled.then(|| "Toggle active".to_owned())
+    let (id, active) = ops.active?;
+    scene.object_mut(id)?.active = active;
+    Some("Toggle active".to_owned())
 }
 
 #[cfg(test)]
@@ -379,6 +459,72 @@ mod tests {
         assert_eq!(search(&scene, "PLAY"), [player]);
         assert_eq!(search(&scene, " enemy "), [enemy, gun]);
         assert!(search(&scene, "boss").is_empty());
+    }
+
+    /// 5,000 objects, and one parent whose children start closed.
+    fn big_scene() -> (Scene, Vec<ObjectId>) {
+        let mut scene = Scene::new();
+        let ids = (0..5000).map(|i| scene.spawn(format!("Crate {i}"))).collect();
+        (scene, ids)
+    }
+
+    #[test]
+    fn drawing_the_tree_changes_nothing() {
+        // Touching an object counts as a change to the scene, which makes
+        // the renderer and the scripts look everything over again.
+        let ctx = egui::Context::default();
+        let (mut scene, ids) = big_scene();
+        scene.spawn_child(ids[3], "Lid");
+        let before = scene.revision();
+        for _ in 0..3 {
+            frame(&ctx, &mut scene, &mut None, &mut None, vec![]);
+        }
+        assert_eq!(scene.revision(), before);
+    }
+
+    /// Draws the tree in a scroll area at `offset`; returns the height of
+    /// its content, and how many shapes were painted.
+    fn scrolled(ctx: &egui::Context, scene: &mut Scene, offset: f32) -> (f32, usize) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut height = 0.0;
+        let mut state = HierarchyState::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            let area = egui::ScrollArea::vertical().vertical_scroll_offset(offset);
+            height = area
+                .show(ui, |ui| {
+                    hierarchy(ui, scene, &mut None, true, &[], &mut None, &mut state);
+                })
+                .content_size
+                .y;
+        });
+        output.textures_delta.clear();
+        (height, output.shapes.len())
+    }
+
+    #[test]
+    fn only_rows_in_sight_are_drawn_and_the_scroll_bar_does_not_notice() {
+        let ctx = egui::Context::default();
+        let (mut scene, ids) = big_scene();
+        for i in 0..40 {
+            scene.spawn_child(ids[2000], format!("Lid {i}"));
+            scene.spawn_child(ids[1000 + i], "Lid");
+        }
+        scrolled(&ctx, &mut scene, 0.0);
+        let (top, shapes) = scrolled(&ctx, &mut scene, 0.0);
+        assert!(shapes < 400, "{shapes} shapes for the few rows that fit");
+        // As tall wherever it's scrolled to, so the bar holds still.
+        for offset in [500.0, 25_000.0, 60_000.0, top] {
+            scrolled(&ctx, &mut scene, offset);
+            let (height, shapes) = scrolled(&ctx, &mut scene, offset);
+            assert!((height - top).abs() < 1.0, "{height} at {offset}, {top} at the top");
+            assert!((10..400).contains(&shapes), "{shapes} shapes at {offset}");
+        }
     }
 
     #[test]

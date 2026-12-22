@@ -677,8 +677,10 @@ impl EditorApp for ReignEngine {
     fn toolbar_ui(&mut self, ui: &mut egui::Ui) -> EditorRequests {
         let scene_file = self.scene_file.clone();
         self.settings.menu(ui);
-        let scenes = DB.get().map(player::scene_paths).unwrap_or_default();
-        self.settings.dialog(ui.ctx(), &self.project.root, &scenes);
+        if self.settings.is_open() {
+            let scenes = DB.get().map(player::scene_paths).unwrap_or_default();
+            self.settings.dialog(ui.ctx(), &self.project.root, &scenes);
+        }
         if let Some(saved) = self.settings.take_saved() {
             self.use_settings(&saved);
         }
