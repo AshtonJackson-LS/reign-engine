@@ -36,6 +36,7 @@ pub struct HierarchyState {
     /// A row was double-clicked: open it in its own tab, if it has one
     /// (a canvas's UI in the Canvas tab).
     pub open: bool,
+    plain: PlainRows,
 }
 
 /// Objects whose names contain `query`, ignoring case, in tree order.
@@ -72,7 +73,9 @@ pub fn hierarchy(
         let searching = !state.search.trim().is_empty();
         ui.separator();
         let mut ops = Ops::default();
+        state.plain.refresh(scene);
         let mut menus = Menus {
+            plain: &state.plain.rows,
             items,
             create: &mut *create,
             rename: &mut state.rename,
@@ -150,6 +153,8 @@ fn search_box(ui: &mut Ui, search: &mut String) {
 /// The Create menu's items, what the menus and rename asked for, and how
 /// rows are laid out.
 struct Menus<'a> {
+    /// [`PlainRows::rows`].
+    plain: &'a [bool],
     items: &'a [String],
     create: &'a mut Option<CreateRequest>,
     rename: &'a mut Option<Rename>,
@@ -170,6 +175,38 @@ impl Menus<'_> {
         self.row_height.is_some_and(|height| top + height < seen.min || top > seen.max)
             && self.rename.as_ref().is_none_or(|r| r.id != id)
             && !name.contains('\n')
+    }
+}
+
+/// Which objects' rows are sure to be one plain row: no children, and a name
+/// on one line. Kept beside the scene, so passing thousands of rows out of
+/// sight doesn't mean a look at each object.
+#[derive(Clone, Debug, Default)]
+struct PlainRows {
+    /// By the object's slot.
+    rows: Vec<bool>,
+    /// The scene's object stamps when `rows` was right.
+    stamps: Vec<u64>,
+    newest: u64,
+}
+
+impl PlainRows {
+    fn refresh(&mut self, scene: &Scene) {
+        if self.newest == scene.objects_stamp() {
+            return;
+        }
+        self.newest = scene.objects_stamp();
+        let now = scene.object_stamps();
+        self.stamps.resize(now.len(), 0);
+        self.rows.resize(now.len(), false);
+        for (slot, now) in now.iter().enumerate() {
+            if self.stamps[slot] != *now {
+                self.stamps[slot] = *now;
+                let object = scene.object_in_slot(slot);
+                self.rows[slot] =
+                    object.is_some_and(|o| o.children().is_empty() && !o.name.contains('\n'));
+            }
+        }
     }
 }
 
@@ -194,13 +231,25 @@ fn rows(
     let spacing = ui.spacing().item_spacing.y;
     // Opening the way to an object goes through every row.
     let opening = menus.reveal.is_some() || menus.rename.as_ref().is_some_and(|r| r.focus);
-    // The height of the rows left out since the last one made.
+    let renamed = menus.rename.as_ref().map(|r| r.id);
+    // The height of the rows left out since the last one made, and where
+    // they start.
     let mut gap = 0.0;
+    let mut top = ui.cursor().top();
     for &id in ids {
+        if let Some(height) = menus.row_height
+            && !opening
+            && menus.plain.get(id.index as usize) == Some(&true)
+            && (top + gap + height < seen.min || top + gap > seen.max)
+            && renamed != Some(id)
+        {
+            gap += height + spacing;
+            continue;
+        }
         let object = scene.object(id).expect("listed");
         if let Some(height) = menus.row_height
             && !opening
-            && menus.hidden(id, &object.name, ui.cursor().top() + gap, seen)
+            && menus.hidden(id, &object.name, top + gap, seen)
         {
             let children = object.children().len();
             let single = children == 0 || menus.flat || {
@@ -217,6 +266,7 @@ fn rows(
             gap = 0.0;
         }
         row(ui, scene, id, selected, ops, menus);
+        top = ui.cursor().top();
     }
     if gap > 0.0 {
         ui.allocate_space(egui::vec2(0.0, gap - spacing));
@@ -405,12 +455,7 @@ mod tests {
         let input = egui::RawInput { events, ..Default::default() };
         let mut edit = None;
         let mut create = None;
-        let mut state = HierarchyState {
-            rename: rename.take(),
-            search: String::new(),
-            frame: false,
-            open: false,
-        };
+        let mut state = HierarchyState { rename: rename.take(), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
             edit = hierarchy(ui, scene, selected, true, &[], &mut create, &mut state);
         });
@@ -525,6 +570,25 @@ mod tests {
             assert!((height - top).abs() < 1.0, "{height} at {offset}, {top} at the top");
             assert!((10..400).contains(&shapes), "{shapes} shapes at {offset}");
         }
+    }
+
+    #[test]
+    fn plain_rows_follow_the_scene() {
+        let (mut scene, ids) = big_scene();
+        let mut plain = PlainRows::default();
+        let mut is = |scene: &Scene, id: ObjectId| {
+            plain.refresh(scene);
+            plain.rows[id.index as usize]
+        };
+        assert!(is(&scene, ids[5]) && is(&scene, ids[6]));
+        let child = scene.spawn_child(ids[5], "Lid");
+        assert!(!is(&scene, ids[5]) && is(&scene, child));
+        let before = scene.clone();
+        scene.despawn(child);
+        assert!(is(&scene, ids[5]) && !is(&scene, child));
+        scene.object_mut(ids[6]).unwrap().name = "two\nlines".into();
+        assert!(!is(&scene, ids[6]));
+        assert!(is(&before, ids[6]) && !is(&before, ids[5]), "Play stopped: as it was");
     }
 
     #[test]

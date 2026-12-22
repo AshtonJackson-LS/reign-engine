@@ -103,7 +103,8 @@ impl Scene {
 
     /// Live objects.
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.object.is_some()).count()
+        // Every empty slot is free.
+        self.slots.len() - self.free.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -171,6 +172,11 @@ impl Scene {
     pub fn object(&self, id: ObjectId) -> Option<&GameObject> {
         let slot = self.slots.get(id.index as usize)?;
         slot.object.as_ref().filter(|_| slot.generation == id.generation)
+    }
+
+    /// The object whose id has this `index`, if there is one now.
+    pub fn object_in_slot(&self, index: usize) -> Option<&GameObject> {
+        self.slots.get(index)?.object.as_ref()
     }
 
     pub fn object_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {

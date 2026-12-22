@@ -312,6 +312,7 @@ fn stamps_show_which_objects_were_written() {
     assert_eq!(copy.objects_stamp(), newest, "a clone keeps its own");
     scene.despawn(b);
     assert_eq!(moved(&scene), [true, true], "a parent loses a child");
+    assert_eq!((copy.len(), scene.len()), (2, 1));
 }
 
 #[test]
