@@ -1239,6 +1239,13 @@ impl Renderer {
         self.meshes.bounds(mesh)
     }
 
+    /// Whether anything in this sphere may show this frame other than by its
+    /// shadow: it's in the current 3D camera's view, or a reflection probe
+    /// is being captured. For leaving out whole groups of copies.
+    pub fn may_see(&self, centre: Vec3, radius: f32) -> bool {
+        mesh::sphere_in_view(&self.camera3d.0, centre, radius) || self.meshes.will_capture()
+    }
+
     pub fn submesh_count(&self, mesh: MeshId) -> usize {
         self.meshes.submesh_count(mesh)
     }

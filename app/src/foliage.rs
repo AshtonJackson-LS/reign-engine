@@ -11,7 +11,7 @@
 use reign::assets::{Handle, Material, Mesh};
 use reign::core::{Fx, FxVec2, FxVec3};
 use reign::render::{Mat4, Vec3};
-use reign::scene::{Component, ObjectId, Rgba8, Scene};
+use reign::scene::{Component, Rgba8, Scene};
 use serde::{Deserialize, Serialize};
 
 use crate::scene3d::Shape;
@@ -114,61 +114,196 @@ impl Stream {
     }
 }
 
-/// Where `f`'s copies go around `centre` (the object's world position).
-/// With `snap_to_ground`, each is dropped onto the 3D colliders of `scene`.
-pub fn place(f: &Foliage, scene: &Scene, centre: Vec3) -> Vec<Placement> {
-    let mut rng = Stream(u64::from(f.seed).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5EED);
-    let (w, d) = (f.area.x.to_f32().abs(), f.area.y.to_f32().abs());
-    let (lo, hi) = (f.min_scale.min(f.max_scale), f.min_scale.max(f.max_scale));
-    let variation = f32::from(f.color_variation.min(100)) / 100.0;
-    let mut copies = Vec::with_capacity(f.count.min(100_000) as usize);
-    for _ in 0..f.count.min(100_000) {
-        // Every copy uses the same numbers, placed or not, so dropping one
-        // doesn't move the rest.
-        let (x, z) = ((rng.next() - 0.5) * w, (rng.next() - 0.5) * d);
-        let size = (f32::from(lo) + rng.next() * f32::from(hi - lo)) / 100.0;
-        let turn = rng.next() * std::f32::consts::TAU;
-        let shade = 1.0 + (rng.next() * 2.0 - 1.0) * variation;
-        let mut at = Vec3::new(centre.x + x, centre.y, centre.z + z);
-        if f.snap_to_ground {
-            let fx = |v: f32| Fx::from_raw((v * 256.0).round() as i32);
-            let from = FxVec3::new(fx(at.x), fx(centre.y + 100.0), fx(at.z));
-            let down = FxVec3::new(Fx::ZERO, Fx::from_px(-1), Fx::ZERO);
-            match crate::physics3d::raycast(scene, from, down, Fx::from_px(400), u32::MAX, false) {
-                Some(hit) => at.y = hit.point.y.to_f32(),
-                None => continue,
-            }
-        }
-        let turn = if f.random_rotation { turn } else { 0.0 };
-        let model = Mat4::translation(at)
-            * Mat4::rotation_y(turn)
-            * Mat4::scale(Vec3::new(size, size, size));
-        copies.push(Placement { model, at, shade });
-    }
-    copies
+/// One copy as `seed` has it, before it's put on the ground.
+struct Spot {
+    x: f32,
+    z: f32,
+    size: f32,
+    turn: f32,
+    shade: f32,
+    /// How high it stands; `None` where there's no ground.
+    y: Option<f32>,
 }
 
-/// What [`place`] last made for an object, and what it was made from, so
-/// copies are placed again only when the foliage or its object moves.
-pub type Placed = (u64, Vec<Placement>);
+/// An object's copies, and what they were placed from: placed again only
+/// when the foliage or its object changes, and put on the ground again only
+/// where a collider did.
+pub struct Placed {
+    of: Foliage,
+    centre: Vec3,
+    /// The [`Ground::version`] they stand on.
+    ground: u64,
+    spots: Vec<Spot>,
+    pub copies: Vec<Placement>,
+    /// A sphere round where the copies stand (not round the copies
+    /// themselves), and the largest one's size.
+    pub around: (Vec3, f32),
+    pub largest: f32,
+}
 
-/// A key for what `place` depends on: the foliage's settings and where its
-/// object is (and, snapping to the ground, every 3D collider's place and
-/// every terrain's ground).
-pub fn key(f: &Foliage, centre: Vec3, scene: &Scene, id: ObjectId) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (f, id).hash(&mut h);
-    centre.to_array().map(f32::to_bits).hash(&mut h);
-    if f.snap_to_ground {
-        for (shape_id, shape, _) in crate::physics3d::colliders(scene) {
-            (shape_id, format!("{shape:?}")).hash(&mut h);
+impl Placed {
+    /// Where `f`'s copies go around `centre` (the object's world position).
+    /// With `snap_to_ground`, each is dropped onto the 3D colliders of
+    /// `scene`, which `ground` has been brought up to date with.
+    pub fn new(f: &Foliage, scene: &Scene, centre: Vec3, ground: &Ground) -> Placed {
+        let mut rng = Stream(u64::from(f.seed).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5EED);
+        let (w, d) = (f.area.x.to_f32().abs(), f.area.y.to_f32().abs());
+        let (lo, hi) = (f.min_scale.min(f.max_scale), f.min_scale.max(f.max_scale));
+        let variation = f32::from(f.color_variation.min(100)) / 100.0;
+        let spots = (0..f.count.min(100_000))
+            .map(|_| {
+                // Every copy uses the same numbers, placed or not, so
+                // dropping one doesn't move the rest.
+                let (x, z) = ((rng.next() - 0.5) * w, (rng.next() - 0.5) * d);
+                let size = (f32::from(lo) + rng.next() * f32::from(hi - lo)) / 100.0;
+                let turn = rng.next() * std::f32::consts::TAU;
+                let shade = 1.0 + (rng.next() * 2.0 - 1.0) * variation;
+                let (x, z) = (centre.x + x, centre.z + z);
+                let turn = if f.random_rotation { turn } else { 0.0 };
+                let y =
+                    if f.snap_to_ground { drop_to(scene, centre, x, z) } else { Some(centre.y) };
+                Spot { x, z, size, turn, shade, y }
+            })
+            .collect();
+        let mut placed = Placed {
+            of: f.clone(),
+            centre,
+            ground: ground.version,
+            spots,
+            copies: Vec::new(),
+            around: (centre, 0.0),
+            largest: 0.0,
+        };
+        placed.stand();
+        placed
+    }
+
+    /// Whether these are still `f`'s copies around `centre`, once those over
+    /// ground that has changed are put back on it.
+    pub fn refresh(&mut self, f: &Foliage, scene: &Scene, centre: Vec3, ground: &Ground) -> bool {
+        if self.centre != centre || self.of != *f {
+            return false;
         }
-        for (terrain_id, t, field) in crate::terrain::colliders(scene) {
-            (terrain_id, t.layer, &*field).hash(&mut h);
+        if f.snap_to_ground && self.ground != ground.version {
+            // It may have missed changes while it wasn't drawn.
+            if self.ground != ground.before {
+                return false;
+            }
+            self.ground = ground.version;
+            let mut moved = false;
+            for s in &mut self.spots {
+                if ground.changed.iter().any(|c| c.covers(s.x, s.z)) {
+                    let y = drop_to(scene, centre, s.x, s.z);
+                    moved |= y != s.y;
+                    s.y = y;
+                }
+            }
+            if moved {
+                self.stand();
+            }
+        }
+        true
+    }
+
+    /// Makes the copies from the spots that have ground.
+    fn stand(&mut self) {
+        self.copies.clear();
+        self.copies.extend(self.spots.iter().filter_map(|s| {
+            let at = Vec3::new(s.x, s.y?, s.z);
+            let model = Mat4::translation(at)
+                * Mat4::rotation_y(s.turn)
+                * Mat4::scale(Vec3::new(s.size, s.size, s.size));
+            Some(Placement { model, at, shade: s.shade })
+        }));
+        let (mut lo, mut hi) = (self.centre, self.centre);
+        for c in &self.copies {
+            lo = Vec3::new(lo.x.min(c.at.x), lo.y.min(c.at.y), lo.z.min(c.at.z));
+            hi = Vec3::new(hi.x.max(c.at.x), hi.y.max(c.at.y), hi.z.max(c.at.z));
+        }
+        let half = (hi - lo) * 0.5;
+        self.around = (lo + half, half.length());
+        self.largest = self.spots.iter().map(|s| s.size).fold(0.0, f32::max);
+    }
+}
+
+/// The height of the 3D collider under a copy at `x`, `z`, if there is one.
+fn drop_to(scene: &Scene, centre: Vec3, x: f32, z: f32) -> Option<f32> {
+    let fx = |v: f32| Fx::from_raw((v * 256.0).round() as i32);
+    let from = FxVec3::new(fx(x), fx(centre.y + 100.0), fx(z));
+    let down = FxVec3::new(Fx::ZERO, Fx::from_px(-1), Fx::ZERO);
+    crate::physics3d::raycast(scene, from, down, Fx::from_px(400), u32::MAX, false)
+        .map(|hit| hit.point.y.to_f32())
+}
+
+/// A box on the map (x by z).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    lo: (f32, f32),
+    hi: (f32, f32),
+}
+
+impl Area {
+    /// Whether a copy at `x`, `z` may stand on what's here. A little wide:
+    /// copies are dropped at `x` and `z` rounded to an [`Fx`].
+    fn covers(&self, x: f32, z: f32) -> bool {
+        const ROUND: f32 = 0.01;
+        x >= self.lo.0 - ROUND
+            && x <= self.hi.0 + ROUND
+            && z >= self.lo.1 - ROUND
+            && z <= self.hi.1 + ROUND
+    }
+}
+
+/// The 3D colliders copies stand on, and where they have changed.
+#[derive(Default)]
+pub struct Ground {
+    colliders: Vec<crate::physics3d::GroundCollider>,
+    /// Goes up when a collider changes; and what it was before that.
+    version: u64,
+    before: u64,
+    /// Where they changed between those two.
+    changed: Vec<Area>,
+}
+
+impl Ground {
+    /// Brings it up to date with the scene.
+    pub fn refresh(&mut self, scene: &Scene) {
+        let now = crate::physics3d::ground_colliders(scene);
+        let mut changed = Vec::new();
+        let mut note = |c: &crate::physics3d::GroundCollider| {
+            let b = c.bounds;
+            let f = |v| reign::physics::precise::to_fx(v).to_f32();
+            changed.push(Area { lo: (f(b.min.x), f(b.min.z)), hi: (f(b.max.x), f(b.max.z)) });
+        };
+        // Both go by object; one with several has them in a fixed order.
+        let mut old = self.colliders.iter().peekable();
+        for c in &now {
+            while let Some(gone) = old.next_if(|o| o.key < c.key) {
+                note(gone);
+            }
+            match old.next_if(|o| o.key == c.key) {
+                Some(was) if was == c => {}
+                Some(was) => {
+                    note(was);
+                    note(c);
+                }
+                None => note(c),
+            }
+        }
+        old.for_each(&mut note);
+        if !changed.is_empty() {
+            self.before = self.version;
+            self.version += 1;
+            self.changed = changed;
+            self.colliders = now;
         }
     }
-    h.finish()
+}
+
+/// Where `f`'s copies go around `centre`, in `scene`.
+#[cfg(test)]
+fn place(f: &Foliage, scene: &Scene, centre: Vec3) -> Vec<Placement> {
+    Placed::new(f, scene, centre, &Ground::default()).copies
 }
 
 #[cfg(test)]
@@ -209,5 +344,59 @@ mod tests {
             assert!((c.at.y - 2.0).abs() < 0.02, "{c:?}");
             assert!(c.at.x.abs() <= 2.01 && c.at.z.abs() <= 2.01);
         }
+    }
+
+    #[test]
+    fn only_copies_over_a_changed_collider_are_dropped_again() {
+        let mut scene = Scene::new();
+        let slab = |scene: &mut Scene, x: i32, y: i32| {
+            let id = scene.spawn("Slab");
+            let position = FxVec3::new(Fx::from_px(x), Fx::from_px(y), Fx::ZERO);
+            scene.insert(id, Transform3D { position, ..Default::default() });
+            let size = FxVec3::new(Fx::from_px(4), Fx::from_px(2), Fx::from_px(10));
+            scene.insert(id, BoxCollider3D { size, ..Default::default() });
+            id
+        };
+        let left = slab(&mut scene, -3, 0);
+        let right = slab(&mut scene, 3, 0);
+        let f = Foliage { count: 300, snap_to_ground: true, ..Foliage::default() };
+        let mut ground = Ground::default();
+        ground.refresh(&scene);
+        let mut placed = Placed::new(&f, &scene, Vec3::ZERO, &ground);
+
+        // Raised, moved over the other half, and taken away: always as if
+        // placed afresh.
+        let edits: [&dyn Fn(&mut Scene); 4] = [
+            &|s| s.get_mut::<Transform3D>(left).unwrap().position.y = Fx::from_px(3),
+            &|s| s.get_mut::<Transform3D>(left).unwrap().position.x = Fx::from_px(2),
+            &|_| {},
+            &|s| {
+                s.despawn(right);
+            },
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut scene);
+            ground.refresh(&scene);
+            assert!(placed.refresh(&f, &scene, Vec3::ZERO, &ground), "edit {i}");
+            assert_eq!(placed.copies, place(&f, &scene, Vec3::ZERO), "edit {i}");
+        }
+        // Other settings, another place, or changes it never saw: again.
+        let other = Foliage { seed: 9, ..f.clone() };
+        assert!(!placed.refresh(&other, &scene, Vec3::ZERO, &ground));
+        assert!(!placed.refresh(&f, &scene, Vec3::new(1.0, 0.0, 0.0), &ground));
+        for y in [5, 6] {
+            scene.get_mut::<Transform3D>(left).unwrap().position.y = Fx::from_px(y);
+            ground.refresh(&scene);
+        }
+        assert!(!placed.refresh(&f, &scene, Vec3::ZERO, &ground));
+    }
+
+    #[test]
+    fn the_sphere_holds_every_copy() {
+        let f = Foliage { count: 100, area: FxVec2::from_px(6, 2), ..Foliage::default() };
+        let placed = Placed::new(&f, &Scene::new(), Vec3::new(4.0, 1.0, 2.0), &Ground::default());
+        let (centre, radius) = placed.around;
+        assert!(placed.copies.iter().all(|c| (c.at - centre).length() <= radius + 1e-4));
+        assert!(radius < 3.3 && placed.largest <= 0.7, "{radius} {}", placed.largest);
     }
 }

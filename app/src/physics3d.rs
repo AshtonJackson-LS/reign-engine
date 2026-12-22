@@ -633,9 +633,35 @@ pub(crate) fn solids(scene: &Scene) -> Vec<(ObjectId, Shape3D, u8, bool)> {
         .collect()
 }
 
+/// A collider things can stand on, for [`crate::Foliage`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GroundCollider {
+    /// Its object, and which of that object's colliders it is.
+    pub key: (ObjectId, usize),
+    pub bounds: shape3d::Aabb3,
+    shape: Shape3D,
+    field: Option<Arc<Heightfield>>,
+}
+
+/// Every solid 3D collider and terrain, by [`GroundCollider::key`].
+pub(crate) fn ground_colliders(scene: &Scene) -> Vec<GroundCollider> {
+    let mut out: Vec<GroundCollider> = Vec::new();
+    for c in gather(scene).into_iter().filter(|c| !c.surface.trigger) {
+        let n = out.last().filter(|l| l.key.0 == c.id).map_or(0, |l| l.key.1 + 1);
+        out.push(GroundCollider {
+            key: (c.id, n),
+            bounds: c.shape.aabb(),
+            shape: c.shape,
+            field: c.field,
+        });
+    }
+    out
+}
+
 /// Every active 3D collider in the scene, in object order (boxes, then
 /// spheres, then capsules for an object with more than one).
 fn gather(scene: &Scene) -> Vec<Collider> {
+    let _t = reign::profile::scope("physics: list colliders");
     let mut out = Vec::new();
     let moves = |id| scene.get::<Rigidbody3D>(id).is_some_and(|b| b.body_type != BodyType::Static);
     let centre =

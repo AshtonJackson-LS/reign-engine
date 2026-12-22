@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn foliage_grows_on_the_terrain() {
-        use crate::foliage::{Foliage, key, place};
+        use crate::foliage::{Foliage, Ground, Placed};
         let mut scene = Scene::new();
         let id = land(&mut scene, Terrain3D::default());
         let f = Foliage {
@@ -607,9 +607,11 @@ mod tests {
             snap_to_ground: true,
             ..Foliage::default()
         };
-        let copies = place(&f, &scene, Vec3::ZERO);
-        assert_eq!(copies.len(), 200);
-        for c in &copies {
+        let mut ground = Ground::default();
+        ground.refresh(&scene);
+        let mut placed = Placed::new(&f, &scene, Vec3::ZERO, &ground);
+        assert_eq!(placed.copies.len(), 200);
+        for c in &placed.copies {
             let h = height_at(
                 &scene,
                 Fx::from_raw((c.at.x * 256.0) as i32),
@@ -620,9 +622,11 @@ mod tests {
             assert!((c.at.y - h).abs() < 0.05, "{c:?} {h}");
         }
         // Other hills, other places.
-        let before = key(&f, Vec3::ZERO, &scene, ObjectId::default());
+        let before = placed.copies.clone();
         scene.get_mut::<Terrain3D>(id).unwrap().seed = 9;
-        assert_ne!(before, key(&f, Vec3::ZERO, &scene, ObjectId::default()));
+        ground.refresh(&scene);
+        assert!(placed.refresh(&f, &scene, Vec3::ZERO, &ground));
+        assert_ne!(before, placed.copies);
     }
 
     #[test]

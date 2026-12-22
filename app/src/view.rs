@@ -272,6 +272,8 @@ pub struct Sprites {
     particle_materials: HashMap<(Guid, bool, bool), MaterialId>,
     /// Each foliage object's placed copies, with what they were placed from.
     foliage: HashMap<ObjectId, crate::foliage::Placed>,
+    /// What copies that snap to the ground stand on.
+    ground: crate::foliage::Ground,
     /// Each terrain's mesh, with a key for what it was made from.
     terrains: HashMap<ObjectId, (u64, MeshId)>,
     /// Simplified meshes for levels of detail: by model (or shape) and
@@ -310,11 +312,13 @@ pub struct Sprites {
 /// while nothing it came from changes.
 struct ResidentEntry {
     id: ObjectId,
+    /// The renderer it was worked out from.
+    renderer: MeshRenderer,
     /// Where it sorts among the frame's draws (see `draw_objects`).
     z: i32,
     batch: u64,
-    /// Indices into [`Resident::locals`]: its own transform, then each
-    /// ancestor's that has one, nearest first.
+    /// The slots (see [`Resident::locals`]) of the object and then of each
+    /// ancestor, nearest first.
     chain: Vec<u32>,
     model: reign::render::Mat4,
     /// Each submesh with its material; empty when it's drawn the slow
@@ -334,14 +338,16 @@ struct ResidentEntry {
 /// but the wind, worked out once.
 struct Plant {
     /// Its [`crate::WindSway`]'s object and settings, and where that
-    /// object is in the entry's `chain` (`None`: it has no transform).
-    owner: Option<(ObjectId, Option<usize>, crate::wind::SwaySettings)>,
+    /// object is in the entry's `chain`.
+    owner: Option<(ObjectId, usize, crate::wind::SwaySettings)>,
     /// What it bends about, in the world: the `WindSway`'s object's origin,
     /// or its own.
     pivot: Vec3,
     /// How far up its mesh reaches above `pivot` (with an owner, as far as
     /// any of the owner's renderers reach), in world units.
     reach: f32,
+    /// How far up its own mesh reaches.
+    own_reach: f32,
     /// World units per unit of a set `height`: the owner's (or its own)
     /// scale along its up.
     scale: f32,
@@ -365,12 +371,14 @@ impl Plant {
     /// Where it bends about now that `model` (its own world matrix) moved.
     fn place(
         &mut self,
-        locals: &[(ObjectId, scene3d::Transform3D)],
+        locals: &[Option<scene3d::Transform3D>],
         chain: &[u32],
         model: &reign::render::Mat4,
     ) {
         let owner_model = match &self.owner {
-            Some((_, Some(k), _)) => Resident::world(locals, &chain[*k..]),
+            Some((_, k, _)) if locals[chain[*k] as usize].is_some() => {
+                Resident::world(locals, &chain[*k..])
+            }
             _ => *model,
         };
         self.pivot = owner_model.transform_point(Vec3::ZERO);
@@ -439,30 +447,107 @@ impl EntryLod {
 }
 
 /// Every [`MeshRenderer`]'s [`ResidentEntry`], with what they were made
-/// from: rebuilt when objects, renderers, levels of detail or assets
-/// change; world matrices recomputed only for objects whose own or an
-/// ancestor's [`scene3d::Transform3D`] changed.
+/// from. An entry is worked out again when its renderer, its object or an
+/// ancestor changes; all of them when levels of detail, wind sways or
+/// assets do. World matrices are recomputed only for objects whose own or
+/// an ancestor's [`scene3d::Transform3D`] changed.
 #[derive(Default)]
 struct Resident {
-    /// Scene revision, then the renderers', levels of detail's and
-    /// wind sways' content stamps, and the asset generation.
-    key: Option<(u64, u64, u64, u64, u64)>,
+    /// The levels of detail's and wind sways' content stamps, and the asset
+    /// generation.
+    key: Option<(u64, u64, u64)>,
+    /// [`Scene::object_stamps`], and the renderers' and transforms' stamps.
+    objects: Vec<u64>,
+    renderers: u64,
     transforms: u64,
-    /// Every active object's transform, in id order.
-    locals: Vec<(ObjectId, scene3d::Transform3D)>,
+    /// Each active object's transform, at its id's index.
+    locals: Vec<Option<scene3d::Transform3D>>,
+    /// By object.
     entries: Vec<ResidentEntry>,
+    /// The entries in the order they're drawn: their `z`, `batch` and
+    /// object, and where each is in `entries`.
+    order: Vec<(i32, u64, ObjectId, u32)>,
     /// Some entry sways and is pushed aside by benders.
     interactive: bool,
 }
 
 impl Resident {
     /// The world matrix from a chain of [`Resident::locals`] (self first).
-    fn world(locals: &[(ObjectId, scene3d::Transform3D)], chain: &[u32]) -> reign::render::Mat4 {
+    fn world(locals: &[Option<scene3d::Transform3D>], chain: &[u32]) -> reign::render::Mat4 {
         let mut m = reign::render::Mat4::IDENTITY;
-        for &i in chain.iter().rev() {
-            m = m * locals[i as usize].1.local_matrix();
+        for local in chain.iter().rev().filter_map(|&i| locals[i as usize].as_ref()) {
+            m = m * local.local_matrix();
         }
         m
+    }
+
+    /// Takes in the scene's transforms and moves the entries they move.
+    fn move_entries(&mut self, scene: &Scene) {
+        let slots = scene.object_stamps().len();
+        self.locals.resize(slots.max(self.locals.len()), None);
+        let (mut changed, mut seen) = (vec![false; self.locals.len()], vec![false; slots]);
+        let mut any = false;
+        for (id, t) in scene.iter::<scene3d::Transform3D>() {
+            let i = id.index as usize;
+            seen[i] = true;
+            if self.locals[i].as_ref() != Some(t) {
+                self.locals[i] = Some(t.clone());
+                changed[i] = true;
+                any = true;
+            }
+        }
+        // Those gone, or not active any more.
+        for (i, local) in self.locals.iter_mut().enumerate() {
+            if local.is_some() && !seen.get(i).is_some_and(|&s| s) {
+                *local = None;
+                changed[i] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let locals = &self.locals;
+        for e in &mut self.entries {
+            if e.chain.iter().any(|&c| changed[c as usize]) {
+                e.model = Resident::world(locals, &e.chain);
+                if let Some(lod) = &mut e.lod {
+                    lod.world = EntryLod::place(lod.local, &e.model);
+                }
+                if let Some(plant) = &mut e.plant {
+                    plant.place(locals, &e.chain, &e.model);
+                }
+            }
+        }
+    }
+
+    /// After entries came, went or changed: how plants bend together, and
+    /// the drawing order.
+    fn settle(&mut self, winds: &HashMap<MaterialId, crate::wind::SwaySettings>) {
+        // A WindSway's renderers bend as one plant, as tall as the tallest.
+        let mut tallest: HashMap<ObjectId, f32> = HashMap::new();
+        for e in &self.entries {
+            if let Some(Plant { owner: Some((o, ..)), own_reach, .. }) = e.plant.as_deref() {
+                let top = tallest.entry(*o).or_insert(0.0);
+                *top = top.max(*own_reach);
+            }
+        }
+        self.interactive = false;
+        for e in &mut self.entries {
+            if let Some(plant) = &mut e.plant {
+                if let Some((o, _, s)) = &plant.owner {
+                    plant.reach = tallest.get(o).copied().unwrap_or(plant.own_reach);
+                    self.interactive |= s.interactive && s.moves();
+                } else {
+                    self.interactive |=
+                        e.parts.iter().any(|(_, m)| winds.get(m).is_some_and(|w| w.interactive));
+                }
+            }
+        }
+        self.order.clear();
+        let place = |(i, e): (usize, &ResidentEntry)| (e.z, e.batch, e.id, i as u32);
+        self.order.extend(self.entries.iter().enumerate().map(place));
+        self.order.sort_unstable();
     }
 }
 
@@ -498,185 +583,153 @@ impl Sprites {
     fn refresh_resident(&mut self, r: &mut Renderer, scene: &Scene, db: &AssetDb) {
         let _t = reign::profile::scope("draw: mesh list");
         let key = (
-            scene.revision(),
-            scene.content_stamp::<MeshRenderer>(),
             scene.content_stamp::<scene3d::LodGroup>(),
             scene.content_stamp::<crate::WindSway>(),
             db.generation(),
         );
-        let stamp = scene.content_stamp::<scene3d::Transform3D>();
-        if self.resident.key == Some(key) {
-            if self.resident.transforms == stamp {
-                return;
-            }
-            // Same objects: find the transforms that changed, in one pass.
-            let locals = &mut self.resident.locals;
-            let mut changed = vec![false; locals.len()];
-            let mut any = false;
-            let mut same_objects = true;
-            let mut n = 0;
-            for (id, t) in scene.iter::<scene3d::Transform3D>() {
-                match locals.get_mut(n) {
-                    Some((was, local)) if *was == id => {
-                        if local != t {
-                            *local = t.clone();
-                            changed[n] = true;
-                            any = true;
-                        }
-                    }
-                    _ => {
-                        same_objects = false;
-                        break;
-                    }
-                }
-                n += 1;
-            }
-            if same_objects && n == locals.len() {
-                self.resident.transforms = stamp;
-                if any {
-                    let locals = &self.resident.locals;
-                    for e in &mut self.resident.entries {
-                        if e.chain.iter().any(|&c| changed[c as usize]) {
-                            e.model = Resident::world(locals, &e.chain);
-                            if let Some(lod) = &mut e.lod {
-                                lod.world = EntryLod::place(lod.local, &e.model);
-                            }
-                            if let Some(plant) = &mut e.plant {
-                                plant.place(locals, &e.chain, &e.model);
-                            }
-                        }
-                    }
-                }
-                return;
-            }
+        let all = self.resident.key != Some(key);
+        let objects = scene.object_stamps();
+        let renderers = scene.content_stamp::<MeshRenderer>();
+        let transforms = scene.content_stamp::<scene3d::Transform3D>();
+        let same_objects = self.resident.objects == objects;
+        if all || !same_objects || self.resident.transforms != transforms {
+            self.resident.move_entries(scene);
+            self.resident.transforms = transforms;
         }
-        // Rebuild it all.
-        reign::profile::count("mesh list rebuilds", 1.0);
-        let locals: Vec<(ObjectId, scene3d::Transform3D)> =
-            scene.iter::<scene3d::Transform3D>().map(|(id, t)| (id, t.clone())).collect();
-        let index = |id: ObjectId| locals.binary_search_by_key(&id, |(i, _)| *i).ok();
-        let renderers: Vec<(ObjectId, MeshRenderer)> =
-            scene.iter::<MeshRenderer>().map(|(id, m)| (id, m.clone())).collect();
-        let mut entries = Vec::with_capacity(renderers.len());
-        for (id, m) in renderers {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (m.mesh.guid, m.shape, m.material.guid, &m.materials).hash(&mut h);
-            let mut chain = Vec::new();
-            let owner = crate::wind::sway_owner(scene, id);
-            let mut owner_at = None;
-            let mut at = Some(id);
-            while let Some(o) = at {
-                if let Some(i) = index(o) {
-                    if owner.is_some_and(|(w, _)| w == o) {
-                        owner_at = Some(chain.len());
+        if !all && same_objects && self.resident.renderers == renderers {
+            return;
+        }
+        let was = std::mem::replace(&mut self.resident.objects, objects.to_vec());
+        let touched = |&i: &u32| was.get(i as usize) != objects.get(i as usize);
+        self.resident.key = Some(key);
+        self.resident.renderers = renderers;
+        let mut old = std::mem::take(&mut self.resident.entries).into_iter().peekable();
+        let mut entries = Vec::with_capacity(scene.count::<MeshRenderer>());
+        // Both go by object id.
+        let mut same = true;
+        for (id, m) in scene.iter::<MeshRenderer>() {
+            while old.next_if(|e| e.id < id).is_some() {
+                same = false;
+            }
+            if let Some(e) = old.next_if(|e| e.id == id)
+                && !all
+                && e.renderer == *m
+                && !e.chain.iter().any(touched)
+            {
+                entries.push(e);
+                continue;
+            }
+            same = false;
+            reign::profile::count("mesh list entries made", 1.0);
+            entries.push(self.resident_entry(r, scene, db, id, m));
+        }
+        same &= old.next().is_none();
+        self.resident.entries = entries;
+        if !same {
+            reign::profile::count("mesh list rebuilds", 1.0);
+            self.resident.settle(&self.material_winds);
+        }
+    }
+
+    /// Works out what it takes to draw `id`'s renderer `m`.
+    fn resident_entry(
+        &mut self,
+        r: &mut Renderer,
+        scene: &Scene,
+        db: &AssetDb,
+        id: ObjectId,
+        m: &MeshRenderer,
+    ) -> ResidentEntry {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (m.mesh.guid, m.shape, m.material.guid, &m.materials).hash(&mut h);
+        let mut chain = Vec::new();
+        let owner = crate::wind::sway_owner(scene, id);
+        let mut owner_at = 0;
+        let mut at = Some(id);
+        while let Some(o) = at {
+            if owner.is_some_and(|(w, _)| w == o) {
+                owner_at = chain.len();
+            }
+            chain.push(o.index);
+            at = scene.parent(o);
+        }
+        let mesh = self.mesh_of(r, db, m);
+        let asset = if m.mesh.is_none() { None } else { db.load(m.mesh).ok() };
+        let rigged = asset.as_ref().is_some_and(|a| a.skeleton.is_some());
+        let own: Vec<Option<usize>> = asset
+            .as_ref()
+            .map(|a| a.submeshes.iter().map(|s| s.material_index).collect())
+            .unwrap_or_default();
+        let parts: Vec<(usize, MaterialId)> = if rigged {
+            Vec::new()
+        } else {
+            (0..r.submesh_count(mesh))
+                .map(|submesh| (submesh, self.part_material(r, db, m, &own, submesh)))
+                .collect()
+        };
+        let model = Resident::world(&self.resident.locals, &chain);
+        let lod = match scene.get::<scene3d::LodGroup>(id) {
+            Some(group) if !rigged => {
+                let mut levels = Vec::with_capacity(group.levels.len());
+                for level in &group.levels {
+                    let min_share = f32::from(level.screen_percent) / 100.0;
+                    if !level.mesh.is_none() {
+                        // A model of its own, with its own parts.
+                        let own_m = MeshRenderer { mesh: level.mesh, ..m.clone() };
+                        let lm = self.mesh_of(r, db, &own_m);
+                        let lown: Vec<Option<usize>> = db
+                            .load(level.mesh)
+                            .map(|a| a.submeshes.iter().map(|s| s.material_index).collect())
+                            .unwrap_or_default();
+                        let lparts = (0..r.submesh_count(lm))
+                            .map(|sub| (sub, self.part_material(r, db, &own_m, &lown, sub)))
+                            .collect();
+                        levels.push(LodPick { min_share, mesh: lm, parts: lparts, waiting: None });
+                        continue;
                     }
-                    chain.push(i as u32);
+                    let (lm, waiting) = self.lod_mesh(r, db, m, mesh, level);
+                    levels.push(LodPick { min_share, mesh: lm, parts: parts.clone(), waiting });
                 }
-                at = scene.parent(o);
+                let local = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, f32::INFINITY));
+                let world = EntryLod::place(local, &model);
+                Some(Box::new(EntryLod { levels, local, world }))
             }
-            let mesh = self.mesh_of(r, db, &m);
-            let asset = if m.mesh.is_none() { None } else { db.load(m.mesh).ok() };
-            let rigged = asset.as_ref().is_some_and(|a| a.skeleton.is_some());
-            let own: Vec<Option<usize>> = asset
-                .as_ref()
-                .map(|a| a.submeshes.iter().map(|s| s.material_index).collect())
-                .unwrap_or_default();
-            let parts: Vec<(usize, MaterialId)> = if rigged {
-                Vec::new()
-            } else {
-                (0..r.submesh_count(mesh))
-                    .map(|submesh| (submesh, self.part_material(r, db, &m, &own, submesh)))
-                    .collect()
-            };
-            let model = Resident::world(&locals, &chain);
-            let lod = match scene.get::<scene3d::LodGroup>(id) {
-                Some(group) if !rigged => {
-                    let mut levels = Vec::with_capacity(group.levels.len());
-                    for level in &group.levels {
-                        let min_share = f32::from(level.screen_percent) / 100.0;
-                        if !level.mesh.is_none() {
-                            // A model of its own, with its own parts.
-                            let own_m = MeshRenderer { mesh: level.mesh, ..m.clone() };
-                            let lm = self.mesh_of(r, db, &own_m);
-                            let lown: Vec<Option<usize>> = db
-                                .load(level.mesh)
-                                .map(|a| a.submeshes.iter().map(|s| s.material_index).collect())
-                                .unwrap_or_default();
-                            let lparts = (0..r.submesh_count(lm))
-                                .map(|sub| (sub, self.part_material(r, db, &own_m, &lown, sub)))
-                                .collect();
-                            levels.push(LodPick {
-                                min_share,
-                                mesh: lm,
-                                parts: lparts,
-                                waiting: None,
-                            });
-                            continue;
-                        }
-                        let (lm, waiting) = self.lod_mesh(r, db, &m, mesh, level);
-                        levels.push(LodPick { min_share, mesh: lm, parts: parts.clone(), waiting });
-                    }
-                    let local = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, f32::INFINITY));
-                    let world = EntryLod::place(local, &model);
-                    Some(Box::new(EntryLod { levels, local, world }))
-                }
-                _ => None,
-            };
-            // A plant if it has a WindSway, or any part's material sways.
-            let material_wind = parts
-                .iter()
-                .chain(lod.iter().flat_map(|l| l.levels.iter().flat_map(|level| &level.parts)))
-                .any(|(_, mat)| self.material_winds.contains_key(mat));
-            let plant = (owner.is_some() || material_wind).then(|| {
-                let owner = owner.map(|(o, w)| (o, owner_at, crate::wind::SwaySettings::of(w)));
-                let mut plant = Plant { owner, pivot: Vec3::ZERO, reach: 0.0, scale: 1.0 };
-                plant.place(&locals, &chain, &model);
-                let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
-                plant.reach = crate::wind::reach_above(&model, bounds, plant.pivot).max(1e-3);
-                Box::new(plant)
-            });
-            entries.push(ResidentEntry {
-                plant,
-                id,
-                z: scene.transform(id).map_or(0, |t| t.z),
-                batch: h.finish(),
-                model,
-                chain,
-                parts,
-                mesh,
-                lod,
-                tint: scene3d::color(m.color),
-                flags: reign::render::MeshFlags {
-                    cast_shadows: m.cast_shadows,
-                    receive_shadows: m.receive_shadows,
-                    ..Default::default()
-                },
-            });
+            _ => None,
+        };
+        // A plant if it has a WindSway, or any part's material sways.
+        let material_wind = parts
+            .iter()
+            .chain(lod.iter().flat_map(|l| l.levels.iter().flat_map(|level| &level.parts)))
+            .any(|(_, mat)| self.material_winds.contains_key(mat));
+        let plant = (owner.is_some() || material_wind).then(|| {
+            let owner = owner.map(|(o, w)| (o, owner_at, crate::wind::SwaySettings::of(w)));
+            let mut plant =
+                Plant { owner, pivot: Vec3::ZERO, reach: 0.0, own_reach: 0.0, scale: 1.0 };
+            plant.place(&self.resident.locals, &chain, &model);
+            let bounds = r.mesh_bounds(mesh).unwrap_or((Vec3::ZERO, 1.0));
+            plant.own_reach = crate::wind::reach_above(&model, bounds, plant.pivot).max(1e-3);
+            plant.reach = plant.own_reach;
+            Box::new(plant)
+        });
+        ResidentEntry {
+            plant,
+            id,
+            renderer: m.clone(),
+            z: scene.transform(id).map_or(0, |t| t.z),
+            batch: h.finish(),
+            model,
+            chain,
+            parts,
+            mesh,
+            lod,
+            tint: scene3d::color(m.color),
+            flags: reign::render::MeshFlags {
+                cast_shadows: m.cast_shadows,
+                receive_shadows: m.receive_shadows,
+                ..Default::default()
+            },
         }
-        // A WindSway's renderers bend as one plant, as tall as the tallest.
-        let mut tallest: HashMap<ObjectId, f32> = HashMap::new();
-        for e in &entries {
-            if let Some(Plant { owner: Some((o, ..)), reach, .. }) = e.plant.as_deref() {
-                let top = tallest.entry(*o).or_insert(0.0);
-                *top = top.max(*reach);
-            }
-        }
-        let mut interactive = false;
-        for e in &mut entries {
-            if let Some(plant) = &mut e.plant {
-                if let Some((o, _, s)) = &plant.owner {
-                    plant.reach = tallest.get(o).copied().unwrap_or(plant.reach);
-                    interactive |= s.interactive && s.moves();
-                } else {
-                    let winds = &self.material_winds;
-                    interactive |=
-                        e.parts.iter().any(|(_, m)| winds.get(m).is_some_and(|w| w.interactive));
-                }
-            }
-        }
-        self.resident =
-            Resident { key: Some(key), transforms: stamp, locals, entries, interactive };
     }
 
     /// The material a renderer's `submesh` is drawn with: its own for that
@@ -1112,9 +1165,24 @@ impl Sprites {
         camera: &reign::render::Camera3D,
     ) {
         let centre = scene3d::world_matrix(scene, id).transform_point(Vec3::ZERO);
-        let key = crate::foliage::key(f, centre, scene, id);
-        if self.foliage.get(&id).is_none_or(|(k, _)| *k != key) {
-            self.foliage.insert(id, (key, crate::foliage::place(f, scene, centre)));
+        let current = self
+            .foliage
+            .get_mut(&id)
+            .is_some_and(|placed| placed.refresh(f, scene, centre, &self.ground));
+        if !current {
+            let placed = crate::foliage::Placed::new(f, scene, centre, &self.ground);
+            self.foliage.insert(id, placed);
+        }
+        let far = f.draw_distance.to_f32();
+        let far = if far > 0.0 { far } else { f32::INFINITY };
+        let Some(&crate::foliage::Placed { around: (middle, radius), largest, .. }) =
+            self.foliage.get(&id)
+        else {
+            return;
+        };
+        // All of it too far away (with room for rounding)?
+        if (middle - camera.eye).length() - radius > far * 1.001 {
+            return;
         }
         let renderer = MeshRenderer { mesh: f.mesh, shape: f.shape, ..MeshRenderer::default() };
         let mesh = self.mesh_of(r, db, &renderer);
@@ -1135,10 +1203,19 @@ impl Sprites {
             shadow_only: false,
             sway: None,
         };
-        let far = f.draw_distance.to_f32();
-        let far = if far > 0.0 { far * far } else { f32::INFINITY };
+        // All of it out of view? A copy reaches as far as its mesh, and
+        // further when it sways.
+        let size = (bounds.0.length() + bounds.1) * largest;
+        let sway = plant.as_ref().map_or(0.0, |p| {
+            let s = p.at(Vec3::ZERO, size.max(p.height * largest));
+            s.height * 0.25 * (1.0 + s.bend)
+        });
+        if !f.cast_shadows && !r.may_see(middle, radius + size + sway) {
+            return;
+        }
+        let far = far * far;
         let base = scene3d::color(f.color);
-        let Some((_, copies)) = self.foliage.get(&id) else { return };
+        let Some(crate::foliage::Placed { copies, .. }) = self.foliage.get(&id) else { return };
         for c in copies {
             let d = c.at - camera.eye;
             if d.x * d.x + d.y * d.y + d.z * d.z > far {
@@ -1742,8 +1819,8 @@ impl Sprites {
         view: [f32; 4],
         camera3d: Option<reign::render::Camera3D>,
     ) {
-        // (z, is 2D, batch, object): an object with both a mesh and 2D is
-        // listed twice. Meshes at one z share a depth buffer, so their order
+        // (z, is 2D, batch, object), besides the resident meshes, which are
+        // in order already: an object with both a mesh and 2D is in both. Meshes at one z share a depth buffer, so their order
         // there doesn't show: they go by mesh and material (`batch`), so
         // copies of one queue together and draw as one instanced call.
         let mut items: Vec<(i32, bool, u64, ObjectId)> = Vec::new();
@@ -1751,11 +1828,15 @@ impl Sprites {
         self.preload(r, scene, db);
         self.refresh_resident(r, scene, db);
         self.take_lods(r, false);
-        items.extend(self.resident.entries.iter().map(|e| (e.z, false, e.batch, e.id)));
         // Foliage is drawn with the meshes, keyed apart from a renderer on
         // the same object.
-        for (id, _) in scene.iter::<crate::foliage::Foliage>() {
+        let mut snaps = false;
+        for (id, f) in scene.iter::<crate::foliage::Foliage>() {
             items.push((z(id), false, FOLIAGE, id));
+            snaps |= f.snap_to_ground;
+        }
+        if snaps {
+            self.ground.refresh(scene);
         }
         for (id, _) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
             items.push((z(id), false, PARTICLES_3D, id));
@@ -1838,7 +1919,8 @@ impl Sprites {
         tint.after(&mut environment);
         crate::clouds::apply(scene, &mut environment, &wind, seconds);
         let sky = scene.iter::<scene3d::Environment3D>().next().is_some_and(|(_, e)| e.draw_sky);
-        let in_3d = sky || items.iter().any(|&(_, flat, _, _)| !flat);
+        let in_3d =
+            sky || !self.resident.order.is_empty() || items.iter().any(|&(_, flat, _, _)| !flat);
         // Fog volumes and volumetric height fog, over the finished 3D world.
         r.set_volumetric_fog(if in_3d { crate::fog3d::volumetric(scene) } else { None });
         if in_3d {
@@ -1910,7 +1992,21 @@ impl Sprites {
         let layers = scene3d::layer_depths(scene);
         // The wind 2D sprites with a WindSway lean in, gathered once.
         let mut wind_2d: Option<(reign::render::Wind, f32)> = None;
-        for (z, flat, batch, id) in items {
+        let mut items = items.into_iter().peekable();
+        let mut next_mesh = 0;
+        loop {
+            // The next of the two lists, meshes and the rest.
+            let mesh = self.resident.order.get(next_mesh).copied();
+            let other =
+                items.next_if(|&i| mesh.is_none_or(|(z, batch, id, _)| i <= (z, false, batch, id)));
+            let ((z, flat, batch, id), entry) = match (other, mesh) {
+                (Some(item), _) => (item, None),
+                (None, Some((z, batch, id, entry))) => {
+                    next_mesh += 1;
+                    ((z, false, batch, id), Some(entry as usize))
+                }
+                (None, None) => break,
+            };
             r.set_sprite_depth(if flat { layers.map(|l| l.depth(z)) } else { None });
             if !flat {
                 // Each z is a layer of its own: a new depth buffer.
@@ -1985,14 +2081,8 @@ impl Sprites {
                     continue;
                 }
                 // Resident: everything worked out already.
-                let resident = self
-                    .resident
-                    .entries
-                    .binary_search_by_key(&id, |e| e.id)
-                    .ok()
-                    .filter(|&i| !self.resident.entries[i].parts.is_empty());
-                if let Some(i) = resident {
-                    let e = &self.resident.entries[i];
+                let resident = entry.map(|i| &self.resident.entries[i]);
+                if let Some(e) = resident.filter(|e| !e.parts.is_empty()) {
                     let mut flags = e.flags;
                     let (mesh, parts) = match e.lod.as_ref().filter(|_| lod_enabled()) {
                         Some(lod) => match (lod.pick(&seen_from), lod.levels.last()) {

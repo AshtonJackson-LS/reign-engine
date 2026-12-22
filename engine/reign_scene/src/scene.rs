@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use reign_core::FxVec2;
 
-use crate::component::{Bounds, Component, ErasedStorage, Storage};
+use crate::component::{Bounds, Component, ErasedStorage, Storage, next_stamp};
 use crate::object::{GameObject, ObjectId, Transform};
 use crate::reflect::Reflect;
 use crate::registry::ComponentInfo;
@@ -34,6 +34,11 @@ pub struct Scene {
     /// Shared twice over: the table, and each slot, so a snapshot copies
     /// only the slots changed after it.
     slots: Arc<Vec<Arc<Slot>>>,
+    /// For each slot, a value that changes whenever its object may have:
+    /// see [`Scene::object_stamps`]. Not content.
+    stamps: Arc<Vec<u64>>,
+    /// The newest of `stamps`, or 0.
+    newest: u64,
     /// Free slot indices, highest first: the last (lowest) is reused
     /// first, so objects spawned one after another get ascending ids and
     /// iterate in the order they were made.
@@ -110,6 +115,31 @@ impl Scene {
         self.revision
     }
 
+    /// For each object, at its id's `index`: a value that changes whenever
+    /// it was spawned, despawned or borrowed mutably (its parent, children,
+    /// active flag, name or 2D transform may have changed), and never comes
+    /// back. Components have [`Scene::content_stamp`]. Tells a renderer
+    /// which objects to look at again when [`Scene::revision`] has moved.
+    pub fn object_stamps(&self) -> &[u64] {
+        &self.stamps
+    }
+
+    /// A value that changes whenever any of [`Scene::object_stamps`] does,
+    /// and never comes back.
+    pub fn objects_stamp(&self) -> u64 {
+        self.newest
+    }
+
+    /// Gives the slot at `index` a new stamp.
+    fn touch(&mut self, index: usize) {
+        let stamps = Arc::make_mut(&mut self.stamps);
+        if stamps.len() <= index {
+            stamps.resize_with(index + 1, next_stamp);
+        }
+        self.newest = next_stamp();
+        stamps[index] = self.newest;
+    }
+
     /// A value that changes whenever any `T` in the scene may have changed
     /// (and never comes back), or 0 if the scene has never had a `T`. With
     /// [`Scene::revision`], lets a renderer keep what it worked out from
@@ -133,6 +163,7 @@ impl Scene {
         self.contains(id).then_some(())?;
         // It may become active: count it as a structural change.
         self.revision += 1;
+        self.touch(id.index as usize);
         Arc::make_mut(&mut Arc::make_mut(&mut self.slots)[id.index as usize]).object.as_mut()
     }
 
@@ -226,6 +257,8 @@ impl Scene {
 
     fn allocate(&mut self, object: GameObject) -> ObjectId {
         self.revision += 1;
+        let index = self.free.last().map_or(self.slots.len(), |&i| i as usize);
+        self.touch(index);
         let slots = Arc::make_mut(&mut self.slots);
         match self.free.pop() {
             Some(index) => {
@@ -261,6 +294,9 @@ impl Scene {
                     storage.remove(*d);
                 }
             }
+        }
+        for d in &doomed {
+            self.touch(d.index as usize);
         }
         let slots = Arc::make_mut(&mut self.slots);
         for d in doomed.iter().rev() {
@@ -632,8 +668,9 @@ impl Scene {
         active: bool,
         transform: Transform,
     ) {
-        let slots = Arc::make_mut(&mut self.slots);
         let index = id.index as usize;
+        self.touch(index);
+        let slots = Arc::make_mut(&mut self.slots);
         if slots.len() <= index {
             slots.resize(index + 1, Arc::new(Slot { generation: 0, object: None }));
         }
