@@ -168,7 +168,11 @@ pub struct Listener {
 impl Listener {
     /// The scene's [`AudioListener3D`], or the camera 3D is drawn through.
     pub fn of(scene: &Scene) -> Listener {
-        if let Some((id, _)) = scene.iter::<AudioListener3D>().min_by_key(|(id, _)| *id) {
+        if let Some((id, _)) = scene
+            .iter::<AudioListener3D>()
+            .filter(|(id, _)| crate::seat::is_local_view(scene, *id))
+            .min_by_key(|(id, _)| *id)
+        {
             return Listener::from_matrix(&world_matrix(scene, id));
         }
         let camera = scene_camera(scene);

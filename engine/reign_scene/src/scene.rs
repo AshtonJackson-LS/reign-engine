@@ -5,7 +5,7 @@ use std::iter::Peekable;
 use std::slice::IterMut;
 use std::sync::Arc;
 
-use reign_core::FxVec2;
+use reign_core::{Fx, FxVec2};
 
 use crate::component::{Bounds, Component, ErasedStorage, Storage};
 use crate::object::{GameObject, ObjectId, Transform};
@@ -180,22 +180,53 @@ impl Scene {
         active_in(&self.slots, id)
     }
 
-    /// The object's position in the world: its own plus every ancestor's.
+    /// The object's position in the world: its own, turned and scaled by
+    /// every ancestor's, plus theirs. Without any rotation or scale above it
+    /// that's just its own plus every ancestor's.
     pub fn world_position(&self, id: ObjectId) -> FxVec2 {
-        let mut position = FxVec2::ZERO;
-        let mut at = Some(id);
-        while let Some(object) = at.and_then(|id| self.object(id)) {
-            position += object.transform.position;
-            at = object.parent;
+        self.world_transform(id).position
+    }
+
+    /// Where the object is in the world, which way it's turned and how big
+    /// it is, through every ancestor. A missing object is at the origin.
+    pub fn world_transform(&self, id: ObjectId) -> WorldTransform {
+        match self.object(id) {
+            Some(object) => {
+                let parent =
+                    object.parent.map_or(WorldTransform::IDENTITY, |p| self.world_transform(p));
+                parent.then(&object.transform)
+            }
+            None => WorldTransform::IDENTITY,
         }
-        position
+    }
+
+    /// How far the object is turned in the world, in degrees clockwise on
+    /// screen: its own rotation plus its ancestors'.
+    pub fn world_rotation(&self, id: ObjectId) -> Fx {
+        self.world_transform(id).rotation
+    }
+
+    /// How big the object is in the world: its own scale times its
+    /// ancestors' (Unity's `lossyScale`).
+    pub fn world_scale(&self, id: ObjectId) -> FxVec2 {
+        self.world_transform(id).scale
     }
 
     /// Moves the object so its world position is `position`.
     pub fn set_world_position(&mut self, id: ObjectId, position: FxVec2) {
-        let parent = self.parent(id).map_or(FxVec2::ZERO, |p| self.world_position(p));
+        let parent = self.parent(id).map_or(WorldTransform::IDENTITY, |p| self.world_transform(p));
         if let Some(t) = self.transform_mut(id) {
-            t.position = position - parent;
+            t.position = parent.to_local(position);
+        }
+    }
+
+    /// Turns and scales the object so its world rotation and scale are
+    /// these, as near as its parent's allow.
+    pub fn set_world_rotation_and_scale(&mut self, id: ObjectId, rotation: Fx, scale: FxVec2) {
+        let parent = self.parent(id).map_or(WorldTransform::IDENTITY, |p| self.world_transform(p));
+        if let Some(t) = self.transform_mut(id) {
+            t.rotation = parent.local_rotation(rotation);
+            t.scale = parent.local_scale(scale);
         }
     }
 
@@ -324,10 +355,14 @@ impl Scene {
         parent: Option<ObjectId>,
         index: Option<usize>,
     ) -> bool {
-        let world = self.world_position(id);
+        let world = self.world_transform(id);
         let done = self.set_parent(id, parent, index);
         if done {
-            self.set_world_position(id, world);
+            self.set_world_position(id, world.position);
+            let now = self.world_transform(id);
+            if now.rotation != world.rotation || now.scale != world.scale {
+                self.set_world_rotation_and_scale(id, world.rotation, world.scale);
+            }
         }
         done
     }
@@ -950,5 +985,89 @@ impl Commands {
             });
         }
         self.spawns += std::mem::take(&mut other.spawns);
+    }
+}
+
+/// Where an object is in the world, which way it's turned (degrees,
+/// clockwise on screen) and how big: its [`Transform`] combined with every
+/// ancestor's, from [`Scene::world_transform`].
+///
+/// Rotation and scale combine as Unity's `lossyScale` does: exact unless a
+/// parent is scaled unevenly and a child turned inside it, which would skew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorldTransform {
+    pub position: FxVec2,
+    pub rotation: Fx,
+    pub scale: FxVec2,
+}
+
+impl Default for WorldTransform {
+    fn default() -> Self {
+        WorldTransform::IDENTITY
+    }
+}
+
+impl WorldTransform {
+    /// At the origin, unturned, at its own size.
+    pub const IDENTITY: WorldTransform =
+        WorldTransform { position: FxVec2::ZERO, rotation: Fx::ZERO, scale: FxVec2::ONE };
+
+    /// Whether it turns or scales anything.
+    pub fn is_turned_or_scaled(&self) -> bool {
+        self.rotation != Fx::ZERO || self.scale != FxVec2::ONE
+    }
+
+    /// Whether it mirrors: one axis scaled negatively, not both.
+    pub fn mirrors(&self) -> bool {
+        (self.scale.x < Fx::ZERO) != (self.scale.y < Fx::ZERO)
+    }
+
+    /// A point given in this transform's own space (scaled, then turned,
+    /// then moved), in the world.
+    pub fn to_world(&self, local: FxVec2) -> FxVec2 {
+        self.position + self.to_world_vector(local)
+    }
+
+    /// A direction or offset in this transform's own space, in the world:
+    /// scaled and turned, not moved.
+    pub fn to_world_vector(&self, local: FxVec2) -> FxVec2 {
+        local.scaled(self.scale).rotated_deg(self.rotation)
+    }
+
+    /// A world point in this transform's own space. An axis scaled to zero
+    /// maps to zero.
+    pub fn to_local(&self, world: FxVec2) -> FxVec2 {
+        let d = (world - self.position).rotated_deg(-self.rotation);
+        FxVec2::new(
+            d.x.checked_div(self.scale.x).unwrap_or(Fx::ZERO),
+            d.y.checked_div(self.scale.y).unwrap_or(Fx::ZERO),
+        )
+    }
+
+    /// The local rotation a child needs to be turned `world` degrees.
+    pub fn local_rotation(&self, world: Fx) -> Fx {
+        if self.mirrors() { self.rotation - world } else { world - self.rotation }
+    }
+
+    /// The local scale a child needs to be `world` big. An axis scaled to
+    /// zero keeps one.
+    pub fn local_scale(&self, world: FxVec2) -> FxVec2 {
+        FxVec2::new(
+            world.x.checked_div(self.scale.x).unwrap_or(Fx::ONE),
+            world.y.checked_div(self.scale.y).unwrap_or(Fx::ONE),
+        )
+    }
+
+    /// A child's transform, `local` to this one, in the world.
+    pub fn then(&self, local: &Transform) -> WorldTransform {
+        WorldTransform {
+            position: self.to_world(local.position),
+            rotation: if self.mirrors() {
+                self.rotation - local.rotation
+            } else {
+                self.rotation + local.rotation
+            },
+            scale: local.scale.scaled(self.scale),
+        }
     }
 }

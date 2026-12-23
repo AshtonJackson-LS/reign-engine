@@ -2611,12 +2611,12 @@ impl<A: EditorApp> Viewer<'_, A> {
                     ui.label(format!("{:.0}%", camera.zoom * 100.0));
                 }
                 self.app.scene_view_ui(ui);
+                ui.separator();
+                let tool = &mut self.panels.tool_3d;
+                ui.selectable_value(tool, crate::Tool3D::Move, "Move (W)");
+                ui.selectable_value(tool, crate::Tool3D::Rotate, "Rotate (E)");
+                ui.selectable_value(tool, crate::Tool3D::Scale, "Scale (R)");
                 if self.panels.scene_3d {
-                    ui.separator();
-                    let tool = &mut self.panels.tool_3d;
-                    ui.selectable_value(tool, crate::Tool3D::Move, "Move (W)");
-                    ui.selectable_value(tool, crate::Tool3D::Rotate, "Rotate (E)");
-                    ui.selectable_value(tool, crate::Tool3D::Scale, "Scale (R)");
                     let space = self.panels.handle_space;
                     if ui
                         .button(space.label())
@@ -2639,7 +2639,13 @@ impl<A: EditorApp> Viewer<'_, A> {
                              middle for perspective or isometric",
                     );
                 } else {
-                    ui.weak("Right/Middle/Space-drag: pan · Scroll: zoom · Drag object: move");
+                    ui.weak(
+                        "Right/Middle/Space-drag: pan · Scroll: zoom · Drag object: use the tool",
+                    )
+                    .on_hover_text(
+                        "Move drags it · Rotate turns it about its position · Scale \
+                             stretches it evenly (each axis in the Inspector) · Ctrl: snap",
+                    );
                 }
             });
             let keys = (self.panels.scene_focused || ui.ui_contains_pointer())
@@ -2647,6 +2653,17 @@ impl<A: EditorApp> Viewer<'_, A> {
             let keys = keys && !self.panels.flying;
             focus |= keys && ui.input(|i| i.key_pressed(egui::Key::F));
             focus |= std::mem::take(&mut self.panels.hierarchy.frame);
+            if keys && !self.panels.scene_3d {
+                if ui.input(|i| i.key_pressed(egui::Key::W)) {
+                    self.panels.tool_3d = crate::Tool3D::Move;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::E)) {
+                    self.panels.tool_3d = crate::Tool3D::Rotate;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::R)) {
+                    self.panels.tool_3d = crate::Tool3D::Scale;
+                }
+            }
             if keys && self.panels.scene_3d {
                 if ui.input(|i| i.key_pressed(egui::Key::W)) {
                     self.panels.tool_3d = crate::Tool3D::Move;
@@ -3051,14 +3068,21 @@ impl<A: EditorApp> Viewer<'_, A> {
                 scene,
                 &mut self.panels.selected,
                 &mut self.panels.drag,
+                self.panels.tool_3d,
                 snap,
             );
             if moved {
-                self.panels.edit_label = Some("Move".into());
+                let label = match self.panels.tool_3d {
+                    crate::Tool3D::Move => "Move",
+                    crate::Tool3D::Rotate => "Rotate",
+                    crate::Tool3D::Scale => "Scale",
+                };
+                self.panels.edit_label = Some(label.into());
             }
         }
         let selected = self.panels.selected.filter(|_| !ui_selected);
-        gizmo::draw(ui.painter(), &map, scene, selected, response.hover_pos());
+        let tool = self.panels.tool_3d;
+        gizmo::draw(ui.painter(), &map, scene, selected, response.hover_pos(), tool);
     }
 }
 

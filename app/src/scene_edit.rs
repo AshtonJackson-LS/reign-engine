@@ -17,7 +17,7 @@
 //! of a component the object doesn't have adds that component first;
 //! `Obj.Component=()` just adds it. The object's own `name`, `tag`,
 //! `active`, `parent` and its `Transform` fields (`position`, `z`,
-//! `flip_x`, `flip_y`) are set the same way.
+//! `flip_x`, `flip_y`, `rotation`, `scale`) are set the same way.
 //!
 //! Values are written as in a scene file, with some leeway: numbers needn't
 //! be quoted, a vector is `(x, y)`, a colour `(r, g, b)` / `(r, g, b, a)` or
@@ -109,7 +109,7 @@ fn apply_to(scene: &mut Scene, edit: &Edit, cx: &Context) -> Result<String, Stri
 /// Fields of the object itself rather than of a component.
 const OBJECT_FIELDS: [&str; 4] = ["name", "tag", "active", "parent"];
 /// [`reign::scene::Transform`]'s fields.
-const TRANSFORM_FIELDS: [&str; 4] = ["position", "z", "flip_x", "flip_y"];
+const TRANSFORM_FIELDS: [&str; 6] = ["position", "z", "flip_x", "flip_y", "rotation", "scale"];
 
 fn set(scene: &mut Scene, target: &str, value: &str, cx: &Context) -> Result<String, String> {
     let (id, rest) = find_object(scene, target)?;
@@ -630,6 +630,23 @@ mod tests {
         let collider = scene.get::<BoxCollider>(id).unwrap();
         assert_eq!(collider.mask, 0b1001);
         assert_eq!(scene.get::<SpriteRenderer>(id).unwrap().color, Rgba8::rgb(255, 128, 0));
+    }
+
+    #[test]
+    fn sets_rotation_and_scale() {
+        let mut scene = Scene::new();
+        run(
+            &mut scene,
+            &[
+                Edit::Spawn("Player".into()),
+                set("Player.rotation=45"),
+                set("Player.scale=(2, -1.5)"),
+            ],
+        )
+        .unwrap();
+        let t = scene.transform(scene.ids().next().unwrap()).unwrap();
+        assert_eq!(t.rotation, Fx::from_px(45));
+        assert_eq!(t.scale, FxVec2::new(Fx::from_px(2), Fx::from_subpx(-2, 128)));
     }
 
     #[test]

@@ -473,3 +473,93 @@ fn circles_friction_child_colliders_and_slopes_are_deterministic() {
     assert!(a == b, "same scene");
     assert_eq!(ca, cb, "same contacts every tick");
 }
+
+/// A crowded, messy scene: falling, bouncing, rolling and fast bodies,
+/// kinematic movers, one-way boxes, triggers, layers, a body with a child
+/// collider, turned and stretched colliders, a long floor and slope tiles.
+fn crowd(seed: u64) -> Scene {
+    let mut rng = seed;
+    let mut next = |n: i32| {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((rng >> 33) % n as u64) as i32
+    };
+    let mut scene = Scene::new();
+    wall(&mut scene, 0, 600, 20_000, 16);
+    wall(&mut scene, -700, 300, 16, 600);
+    wall(&mut scene, 700, 300, 16, 600);
+    let map = tilemap(&mut scene);
+    scene.set_world_position(map, FxVec2::from_px(-400, 400));
+    for i in 0..160 {
+        let (x, y) = (next(1300) - 650, next(560) - 40);
+        let id = match i % 8 {
+            0..=2 => crate_at(&mut scene, x, y),
+            3..=4 => ball(&mut scene, x, y, 4 + next(10) as u16),
+            5 => {
+                let id = wall(&mut scene, x, y, 8 + next(60) as u16, 8);
+                scene.get_mut::<BoxCollider>(id).unwrap().one_way = next(2) == 0;
+                scene.get_mut::<BoxCollider>(id).unwrap().is_trigger = next(4) == 0;
+                id
+            }
+            6 => {
+                let id = crate_at(&mut scene, x, y);
+                body(&mut scene, id).body_type = BodyType::Kinematic;
+                id
+            }
+            _ => {
+                let id = crate_at(&mut scene, x, y);
+                let feet = scene.spawn_child(id, "Feet");
+                scene.set_world_position(feet, FxVec2::from_px(x, y + 10));
+                scene.insert(feet, CircleCollider::radius(5));
+                id
+            }
+        };
+        if let Some(rb) = scene.get_mut::<Rigidbody>(id) {
+            rb.velocity = FxVec2::from_px(next(1200) - 600, next(1200) - 600);
+            if i % 17 == 0 {
+                rb.velocity.x = Fx::from_px(4000);
+            }
+            rb.bounciness = [0, 0, 50, 90][next(4) as usize];
+            rb.friction = [0, 30, 100][next(3) as usize];
+            if i % 23 == 0 {
+                rb.drop_through = DROP_THROUGH_TICKS;
+            }
+        }
+        if let Some(c) = scene.get_mut::<BoxCollider>(id) {
+            c.layer = next(3) as u8;
+            c.mask = if next(5) == 0 { 1 } else { u32::MAX };
+        }
+        if i % 13 == 0 {
+            let t = &mut scene.object_mut(id).unwrap().transform;
+            t.rotation = Fx::from_px([30, 90, 270][next(3) as usize]);
+            t.scale = FxVec2::new(Fx::from_px(2), Fx::ONE);
+        }
+    }
+    scene
+}
+
+#[test]
+fn the_broad_phase_changes_nothing() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let map = level(&[
+        "#....................#",
+        "#.....----...........#",
+        r"#............/\......#",
+        r"#........../##\......#",
+        "######################",
+    ]);
+    let tiles = |h: Handle<Tilemap>| (h.guid == MAP).then(|| map.clone());
+    let hash = |s: &Scene| {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
+    for seed in 0..4 {
+        let (mut fast, mut slow) = (crowd(seed), crowd(seed));
+        for tick in 0..300 {
+            let a = step_checked(&mut fast, &fit16, &tiles, true);
+            let b = step_checked(&mut slow, &fit16, &tiles, false);
+            assert_eq!(a, b, "contacts differ at tick {tick} (seed {seed})");
+            assert_eq!(hash(&fast), hash(&slow), "bodies differ at tick {tick} (seed {seed})");
+        }
+    }
+}

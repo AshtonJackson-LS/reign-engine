@@ -188,6 +188,11 @@ impl<'a, G: Game> Ctx<'a, G> {
         self.game.input(player)
     }
 
+    /// The object whose Behaviour is running, if one is.
+    pub fn current(&self) -> Option<ObjectId> {
+        self.current
+    }
+
     /// The simulation's deterministic random numbers.
     pub fn rng(&mut self) -> &mut Rng {
         self.game.rng()

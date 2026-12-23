@@ -54,7 +54,19 @@ struct Sprite {
     @location(5) crimson: vec2<f32>,
     // How far the top edge leans sideways, in pixels.
     @location(7) sway: f32,
+    // Turned and scaled about `pivot`: the images of the x and y axes.
+    @location(8) turn: vec4<f32>,
+    @location(9) pivot: vec2<f32>,
 };
+
+// A corner of a sprite, turned about its pivot. An unturned sprite keeps
+// its corners exactly, so pixel art stays on the pixel grid.
+fn turned(p: vec2<f32>, turn: vec4<f32>, pivot: vec2<f32>) -> vec2<f32> {
+    if all(turn == vec4(1.0, 0.0, 0.0, 1.0)) {
+        return p;
+    }
+    return pivot + mat2x2<f32>(turn.xy, turn.zw) * (p - pivot);
+}
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -72,7 +84,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite) -> VsOut {
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
+    let ndc = turned(s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0), s.turn, s.pivot) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     out.clip = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(s.uv_min, s.uv_max, c);
@@ -232,7 +244,19 @@ struct Sprite {
     @location(5) crimson: vec2<f32>,
     // How far the top edge leans sideways, in pixels.
     @location(7) sway: f32,
+    // Turned and scaled about `pivot`: the images of the x and y axes.
+    @location(8) turn: vec4<f32>,
+    @location(9) pivot: vec2<f32>,
 };
+
+// A corner of a sprite, turned about its pivot. An unturned sprite keeps
+// its corners exactly, so pixel art stays on the pixel grid.
+fn turned(p: vec2<f32>, turn: vec4<f32>, pivot: vec2<f32>) -> vec2<f32> {
+    if all(turn == vec4(1.0, 0.0, 0.0, 1.0)) {
+        return p;
+    }
+    return pivot + mat2x2<f32>(turn.xy, turn.zw) * (p - pivot);
+}
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -240,6 +264,8 @@ struct VsOut {
     @location(1) alpha: f32,
     // 1 when the sprite is drawn mirrored (its u runs backwards).
     @location(2) @interpolate(flat) mirrored: f32,
+    // How the sprite is turned, to turn its normals with it.
+    @location(3) @interpolate(flat) turn: vec4<f32>,
 };
 
 @vertex
@@ -249,12 +275,13 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite) -> VsOut {
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
+    let ndc = turned(s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0), s.turn, s.pivot) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     out.clip = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(s.uv_min, s.uv_max, c);
     out.alpha = s.color.a;
     out.mirrored = select(0.0, 1.0, s.uv_max.x < s.uv_min.x);
+    out.turn = s.turn;
     return out;
 }
 
@@ -268,6 +295,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // A mirrored sprite's surfaces face the other way: flip the normal's x.
     if in.mirrored > 0.5 {
         m.r = 1.0 - m.r;
+    }
+    // A turned sprite's surfaces turn with it. Normals keep y up and the
+    // turn is in y-down view space, so flip y on the way in and out.
+    if !all(in.turn == vec4(1.0, 0.0, 0.0, 1.0)) {
+        let n = m.rg * 2.0 - 1.0;
+        let t = mat2x2<f32>(in.turn.xy, in.turn.zw) * vec2(n.x, -n.y);
+        let len = max(length(t), 1e-6);
+        let along = t / len * length(n);
+        m = vec4(vec2(along.x, -along.y) * 0.5 + 0.5, m.b, m.a);
     }
     return m;
 }
@@ -2624,6 +2660,14 @@ fn ahead(p: vec3<f32>) -> f32 {
     return dot(p - u.eye.xyz, u.forward.xyz);
 }
 
+// The way the camera looks at a point: from the eye for a perspective camera,
+// straight ahead for an orthographic one (its clip w doesn't change).
+fn view_ray(p: vec3<f32>) -> vec3<f32> {
+    let m = u.view_projection;
+    let perspective = any(vec3(m[0][3], m[1][3], m[2][3]) != vec3(0.0));
+    return select(u.forward.xyz, p - u.eye.xyz, perspective);
+}
+
 @fragment
 fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(at.xy);
@@ -2639,14 +2683,19 @@ fn fs_occlude(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let r = world_at(p + vec2(1, 0)).xyz;
     let up = world_at(p - vec2(0, 1)).xyz;
     let dn = world_at(p + vec2(0, 1)).xyz;
-    let dx = select(here - l, r - here, abs(ahead(r) - z) < abs(z - ahead(l)));
-    let dy = select(here - up, dn - here, abs(ahead(dn) - z) < abs(z - ahead(up)));
+    // At the frame's edge there's only one side: the other is this pixel.
+    let last = vec2<i32>(textureDimensions(depth)) - 1;
+    let dx = select(here - l, r - here, p.x == 0 || (p.x < last.x && abs(ahead(r) - z) < abs(z - ahead(l))));
+    let dy = select(here - up, dn - here, p.y == 0 || (p.y < last.y && abs(ahead(dn) - z) < abs(z - ahead(up))));
     var n = cross(dx, dy);
     if dot(n, n) < 1e-20 {
         n = -u.forward.xyz;
     }
     n = normalize(n);
-    if dot(n, u.forward.xyz) > 0.0 {
+    // Turned to face the camera: against the ray to this point (a
+    // perspective camera's rays fan out; against its forward, a floor seen
+    // level would flip with the slightest noise and come out shut in).
+    if dot(n, view_ray(here)) > 0.0 {
         n = -n;
     }
     // Two directions along the surface (Duff et al.), turned by a different
@@ -2934,7 +2983,19 @@ struct Sprite {
     @location(5) crimson: vec2<f32>,
     // How far the top edge leans sideways, in pixels.
     @location(7) sway: f32,
+    // Turned and scaled about `pivot`: the images of the x and y axes.
+    @location(8) turn: vec4<f32>,
+    @location(9) pivot: vec2<f32>,
 };
+
+// A corner of a sprite, turned about its pivot. An unturned sprite keeps
+// its corners exactly, so pixel art stays on the pixel grid.
+fn turned(p: vec2<f32>, turn: vec4<f32>, pivot: vec2<f32>) -> vec2<f32> {
+    if all(turn == vec4(1.0, 0.0, 0.0, 1.0)) {
+        return p;
+    }
+    return pivot + mat2x2<f32>(turn.xy, turn.zw) * (p - pivot);
+}
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -2950,7 +3011,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite, @location(6) depth: f32) ->
         vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
     let c = corners[i];
-    let ndc = (s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0)) / VIEW * 2.0 - 1.0;
+    let ndc = turned(s.pos + c * s.size + vec2(s.sway * (1.0 - c.y), 0.0), s.turn, s.pivot) / VIEW * 2.0 - 1.0;
     var out: VsOut;
     // A sprite with no depth folds to a point off screen: nothing drawn.
     out.clip = select(vec4(ndc.x, -ndc.y, 0.0, 1.0), vec4(2.0, 2.0, 0.0, 1.0), depth < 0.0);

@@ -906,17 +906,10 @@ mod maths_tests {
     #[test]
     fn the_shaders_and_pipelines_validate() {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
+            let Ok((device, _)) = crate::shared_device() else {
                 eprintln!("No GPU adapter available: skipping the depth of field pipeline test");
                 return;
             };
-            let (device, _) =
-                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.unwrap();
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let (layout, _) = crate::create_texture_binding(&device);
             let stride = std::mem::size_of::<crate::SpriteInstance>() as u64;

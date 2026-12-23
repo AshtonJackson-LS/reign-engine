@@ -57,6 +57,41 @@ fn stale_handles_are_rejected() {
 }
 
 #[test]
+fn children_turn_and_stretch_with_their_parents() {
+    let mut scene = Scene::new();
+    let root = scene.spawn("root");
+    let child = scene.spawn_child(root, "child");
+    let grandchild = scene.spawn_child(child, "grandchild");
+    let t = scene.transform_mut(root).unwrap();
+    t.position = FxVec2::from_px(100, 10);
+    t.rotation = Fx::from_px(90);
+    t.scale = FxVec2::from_px(2, 2);
+    scene.transform_mut(child).unwrap().position = FxVec2::from_px(5, 0);
+    scene.transform_mut(child).unwrap().rotation = Fx::from_px(-90);
+    scene.transform_mut(grandchild).unwrap().position = FxVec2::from_px(1, 2);
+    // The child is 5 along the root's x: turned a quarter (clockwise, so
+    // +x becomes +y) and doubled, that's 10 below the root.
+    assert_eq!(scene.world_position(child), FxVec2::from_px(100, 20));
+    assert_eq!(scene.world_rotation(child), Fx::ZERO);
+    assert_eq!(scene.world_scale(grandchild), FxVec2::from_px(2, 2));
+    // The child is upright again, but still doubled.
+    assert_eq!(scene.world_position(grandchild), FxVec2::from_px(102, 24));
+
+    // Reparenting keeps it where it is, turned and stretched as it was.
+    let before = scene.world_transform(grandchild);
+    assert!(scene.set_parent_keep_world(grandchild, None, None));
+    assert_eq!(scene.world_transform(grandchild), before);
+    assert_eq!(scene.transform(grandchild).unwrap().scale, FxVec2::from_px(2, 2));
+    assert!(scene.set_parent_keep_world(grandchild, Some(child), None));
+    assert_eq!(scene.world_transform(grandchild), before);
+    assert_eq!(scene.transform(grandchild).unwrap().position, FxVec2::from_px(1, 2));
+
+    // Setting a world position under a turned, stretched parent.
+    scene.set_world_position(grandchild, FxVec2::from_px(90, 30));
+    assert_eq!(scene.world_position(grandchild), FxVec2::from_px(90, 30));
+}
+
+#[test]
 fn hierarchy_and_world_positions() {
     let mut scene = Scene::new();
     let root = scene.spawn("root");

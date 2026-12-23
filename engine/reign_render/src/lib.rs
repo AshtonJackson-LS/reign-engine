@@ -95,9 +95,9 @@ const MATERIAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_RECT_CAPACITY: usize = 1024;
 const INITIAL_SPRITE_CAPACITY: usize = 64;
 /// A sprite instance's attributes, for the pipelines that draw sprites.
-const SPRITE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+const SPRITE_ATTRS: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2,
-    7 => Float32
+    7 => Float32, 8 => Float32x4, 9 => Float32x2
 ];
 
 #[repr(C)]
@@ -127,7 +127,15 @@ struct SpriteInstance {
     /// How far its top edge is pushed sideways, in pixels (swaying in the
     /// wind); its bottom edge stays put.
     sway: f32,
+    /// How it's turned and scaled about `pivot`: where the x axis goes
+    /// (`turn[0..2]`) and where the y axis goes (`turn[2..4]`), in view
+    /// pixels. [`UNTURNED`] leaves it as placed.
+    turn: [f32; 4],
+    pivot: [f32; 2],
 }
+
+/// A sprite drawn as placed, neither turned nor scaled.
+const UNTURNED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 
 /// A texture loaded with [`Renderer::load_texture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +319,44 @@ struct Target {
     material: wgpu::TextureView,
 }
 
+/// The device every headless renderer and test in this process draws on,
+/// made the first time it's asked for, or why there isn't one.
+///
+/// It's shared because making one per renderer can hang. Tests run on
+/// threads that come and go, and NVIDIA's Windows Vulkan driver (seen with
+/// 621.47) deadlocks when one thread makes a device while another that used
+/// the GPU exits: the first holds a driver lock and waits to load a DLL, the
+/// second holds Windows' DLL lock and waits for the driver's.
+#[cfg(any(test, feature = "hooks"))]
+pub(crate) fn shared_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    static SHARED: std::sync::OnceLock<Result<(wgpu::Device, wgpu::Queue), String>> =
+        std::sync::OnceLock::new();
+    let make = async {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("reign headless device"),
+                // Lets culling on the GPU start indirect draws anywhere in
+                // its buffer of instances; without it the CPU culls.
+                // BC textures, where the GPU reads them, for compressed
+                // model textures. Timestamps, to time passes when asked.
+                required_features: adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TEXTURE_COMPRESSION_BC
+                        | wgpu::Features::TIMESTAMP_QUERY),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())
+    };
+    SHARED.get_or_init(|| pollster::block_on(make)).clone()
+}
+
 impl Renderer {
     /// `target` is the window; `size` its current size in physical pixels.
     pub async fn new(
@@ -368,29 +414,10 @@ impl Renderer {
     /// an offscreen frame ([`Renderer::set_offscreen`]), which starts out
     /// `size` pixels in `format`. For tests and tools that need to see a
     /// frame; [`Renderer::present`] does nothing until an offscreen is set.
+    /// Every headless renderer in a process draws on one shared device.
     #[cfg(feature = "hooks")]
     pub async fn headless(size: (u32, u32), format: wgpu::TextureFormat) -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("reign headless device"),
-                // Lets culling on the GPU start indirect draws anywhere in
-                // its buffer of instances; without it the CPU culls.
-                // BC textures, where the GPU reads them, for compressed
-                // model textures. Timestamps, to time passes when asked.
-                required_features: adapter.features()
-                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
-                        | wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::TIMESTAMP_QUERY),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        let (device, queue) = shared_device()?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -908,6 +935,8 @@ impl Renderer {
             color: tint.to_linear(),
             crimson: [0.0; 2],
             sway: 0.0,
+            turn: UNTURNED,
+            pivot: [0.0; 2],
         });
         self.sprite_depths.push(self.sprite_depth.unwrap_or(-1.0));
         let end = self.sprites.len() as u32;
@@ -950,6 +979,28 @@ impl Renderer {
         if let Some(s) = self.sprites.last_mut() {
             s.sway = top * scale;
         }
+    }
+
+    /// Turns the sprite queued last `degrees` clockwise on screen (y grows
+    /// downwards) about the world point `pivot`, and scales it by `scale`
+    /// about the same point. Its normals turn with it in the lighting pass.
+    /// No turn and a scale of one leave it exactly as queued. Nothing queued,
+    /// nothing happens.
+    pub fn turn_sprite(&mut self, degrees: f32, scale: (f32, f32), pivot: (f32, f32)) {
+        if degrees == 0.0 && scale == (1.0, 1.0) {
+            return;
+        }
+        let (pivot, k) = self.place(pivot);
+        let Some(s) = self.sprites.last_mut() else {
+            return;
+        };
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // In world pixels: scale, then turn. Then into view pixels, whose
+        // axes may be stretched differently (k): K * R * S * K^-1.
+        let (a, b) = (cos * scale.0, sin * scale.0);
+        let (c, d) = (-sin * scale.1, cos * scale.1);
+        s.turn = [a, b * k[1] / k[0], c * k[0] / k[1], d];
+        s.pivot = pivot;
     }
 
     /// Queues a fog volume, shifted by the current offset. It layers with
@@ -2468,17 +2519,10 @@ mod tests {
     #[test]
     fn crimson_sprite_shader_validates_for_world_and_overlay_pipelines() {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
+            let Ok((device, _)) = crate::shared_device() else {
                 eprintln!("No GPU adapter available for sprite pipeline validation");
                 return;
             };
-            let (device, _) =
-                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.unwrap();
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let (layout, _) = create_texture_binding(&device);
             for format in [HDR_FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb] {
@@ -2495,18 +2539,11 @@ mod tests {
 
     /// A device with no window, or `None` where there is no GPU to test on.
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let Ok(adapter) =
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await
-            else {
-                eprintln!("No GPU adapter available: skipping a rendering test");
-                return None;
-            };
-            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.ok()
-        })
+        let shared = shared_device();
+        if let Err(e) = &shared {
+            eprintln!("No GPU adapter available: skipping a rendering test ({e})");
+        }
+        shared.ok()
     }
 
     fn half(bits: u16) -> f32 {
@@ -2748,6 +2785,8 @@ mod tests {
             color: [1.0; 4],
             crimson: [0.0; 2],
             sway: 0.0,
+            turn: UNTURNED,
+            pivot: [0.0; 2],
         };
         let instances = [sprite(10.0, 10.0), sprite(12.0, 10.0)];
         let buffer = create_instance_buffer::<SpriteInstance>(&device, 2);
@@ -3707,6 +3746,52 @@ mod tests {
             assert!(o_on + 6 >= o_off, "open ground stays as it was ({what}): {o_off}, {o_on}");
             // The sky and the 2D round the meshes aren't touched at all.
             assert_eq!(rgb(&off, 320, 2), rgb(&on, 320, 2), "the background ({what})");
+        }
+    }
+
+    /// Open ground seen from a camera looking dead level, as a first-person
+    /// player does: its normal is square to the camera's forward, so it
+    /// must be turned to face the camera by the ray to each point. Turned by
+    /// the forward, it flipped with the depth's noise (more often with
+    /// antialiasing) and the whole floor came out shut in and black.
+    #[cfg(feature = "hooks")]
+    #[test]
+    fn ambient_occlusion_leaves_ground_seen_level_open() {
+        let floor = |occlusion: bool, antialiased: bool| {
+            frame(|r| {
+                r.set_mesh_antialiasing(antialiased);
+                let plane = r.load_mesh(&MeshData::plane(60.0, 60.0));
+                r.set_camera3d(&Camera3D {
+                    eye: Vec3::new(0.0, 1.6, 4.0),
+                    target: Vec3::new(0.0, 1.6, -10.0),
+                    near: 0.02,
+                    far: 120.0,
+                    ..Default::default()
+                });
+                r.set_environment(Some(Environment {
+                    ambient_occlusion: occlusion.then(AmbientOcclusion::default),
+                    ..Environment::default()
+                }));
+                r.mesh(plane, &Mat4::IDENTITY, Color::rgb8(150, 150, 150));
+            })
+        };
+        for antialiased in [true, false] {
+            let (Some(off), Some(on)) = (floor(false, antialiased), floor(true, antialiased))
+            else {
+                return;
+            };
+            // Every pixel of the floor's nearer half, below the horizon.
+            let mut darkest = 100;
+            for y in (VIEW_HEIGHT * 2 / 3..VIEW_HEIGHT).step_by(4) {
+                for x in (0..VIEW_WIDTH).step_by(8) {
+                    let sum = |f: &[u8]| rgb(f, x, y).iter().map(|&c| u32::from(c)).sum::<u32>();
+                    let (o, n) = (sum(&off), sum(&on));
+                    if o > 30 {
+                        darkest = darkest.min(n * 100 / o);
+                    }
+                }
+            }
+            assert!(darkest >= 94, "antialiased {antialiased}: a floor pixel at {darkest}%");
         }
     }
 

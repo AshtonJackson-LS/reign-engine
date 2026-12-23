@@ -97,7 +97,12 @@ text or command-line way in, and a way to see the result.
 - [x] A drop shadow or outline on Text (`effect`, `effect_color`), for
   reading over busy backgrounds.
 - [x] **Camera follow**: smooth follow with bounds; more than one camera.
-- [ ] **Scale and rotation** on `Transform`.
+- [x] **Scale and rotation** on `Transform`: `rotation` (degrees) and
+  `scale` compose down the hierarchy; sprites, images and world text draw
+  turned and stretched; colliders stretch; `ctx.rotation`/`set_rotation`/
+  `rotate`/`scale`/`set_scale`; the Scene view's W/E/R tools work in 2D;
+  `--set Obj.rotation=45`. Next: rotated box colliders (boxes stay upright
+  except quarter turns), per-axis scale handles, tilemaps that turn.
 - [x] **Finding and spawning**: `ctx.find("Name")` and
   `ctx.spawn("prefabs/x.prefab.ron", at)`, ready to set up on the same tick.
 - [x] **Tags**: one per object, in the Inspector and scene files, from a
@@ -108,6 +113,12 @@ text or command-line way in, and a way to see the result.
 - [x] **Scripting conveniences**: `CircleCollider`, friction and
   bounciness on every surface (max combine), colliders on child objects
   belonging to the nearest ancestor body.
+- [x] **2D physics broad phase**: a grid of 64-pixel cells
+  (`app/src/physics_broad.rs`) finds what each moving body could reach in a
+  tick and what each collider could touch, so crowded scenes scale with how
+  close things are rather than with object count (2,000 boxes: 80 ms →
+  4.5 ms a tick). Results are identical to testing everything; a test
+  checks this on random crowded scenes.
 - [ ] Kinematic platforms that carry riders; other slope angles.
 
 ## 2½. 3D
