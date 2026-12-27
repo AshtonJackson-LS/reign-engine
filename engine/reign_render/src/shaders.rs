@@ -362,6 +362,9 @@ struct Post {
     // Anamorphic streaks, lens dirt, light wrap, unused.
     lens: vec4<f32>,
     streak_tint: vec4<f32>,
+    // Glow over figures: share from behind, share on the side facing it, how
+    // far in that fades (view pixels), whether either differs from all.
+    figure: vec4<f32>,
 };
 "#;
 
@@ -470,6 +473,7 @@ pub const COMPOSITE: &str = r#"
 @group(0) @binding(4) var lin: sampler;
 @group(0) @binding(5) var pixel: sampler;
 @group(0) @binding(6) var<uniform> post: Post;
+@group(0) @binding(7) var material: texture_2d<f32>;
 
 // Leaves colours below the knee as drawn and rolls highlights off softly.
 fn shoulder(x: vec3<f32>) -> vec3<f32> {
@@ -572,6 +576,47 @@ fn wrap_glow(uv: vec2<f32>) -> vec3<f32> {
     return tint * glow;
 }
 
+// Whether a figure is frontmost there (see the material target's alpha).
+fn is_figure(uv: vec2<f32>) -> bool {
+    let a = textureSampleLevel(material, pixel, uv, 0.0).a;
+    return a > 0.15 && a < 0.9;
+}
+
+fn glow_at(uv: vec2<f32>) -> f32 {
+    return dot(textureSampleLevel(bloom, lin, uv, 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// How much of the glow lands on a figure's pixel. Where the glow comes from
+// is read off the glow itself: brighter to one side, that's where its source
+// is; the same all round, it's behind him. From a side it fades across him,
+// from his edge facing the source inwards.
+fn figure_glow(uv: vec2<f32>) -> f32 {
+    let px = vec2(1.0 / 640.0, 1.0 / 360.0);
+    let around = 26.0;
+    let right = glow_at(uv + vec2(around, 0.0) * px);
+    let left = glow_at(uv - vec2(around, 0.0) * px);
+    let down = glow_at(uv + vec2(0.0, around) * px);
+    let up = glow_at(uv - vec2(0.0, around) * px);
+    let slope = vec2(right - left, down - up) / max(right + left + down + up, 1e-4) * 2.0;
+    let steep = length(slope);
+    if steep < 1e-3 {
+        return post.figure.x;
+    }
+    let toward = slope / steep;
+    // How deep inside him the pixel is, seen from the source.
+    let steps = 12;
+    var depth = 1.0;
+    for (var i = 1; i <= steps; i++) {
+        let part = f32(i) / f32(steps);
+        if !is_figure(uv + toward * part * post.figure.z * px) {
+            depth = part;
+            break;
+        }
+    }
+    let facing = (1.0 - smoothstep(0.0, 1.0, depth)) * smoothstep(0.08, 0.5, steep);
+    return mix(post.figure.x, post.figure.y, facing);
+}
+
 // Horizontal streaks: the bloom smeared sideways, fading with distance.
 fn streaks(uv: vec2<f32>) -> vec3<f32> {
     var sum = vec3(0.0);
@@ -638,14 +683,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         c += wrap_glow(uv) * post.lens.z;
     }
     let glow = textureSample(bloom, lin, uv).rgb;
-    c += glow * post.bloom.x * post.bloom_tint.rgb;
+    var spill = glow * post.bloom.x * post.bloom_tint.rgb;
     if post.lens.x > 0.0 {
-        c += streaks(uv) * post.lens.x * post.streak_tint.rgb;
+        spill += streaks(uv) * post.lens.x * post.streak_tint.rgb;
     }
     if post.lens.y > 0.0 {
-        c += glow * lens_dirt(in.uv) * post.lens.y;
+        spill += glow * lens_dirt(in.uv) * post.lens.y;
     }
-    c += textureSample(shafts, lin, uv).rgb * post.shaft.z;
+    spill += textureSample(shafts, lin, uv).rgb * post.shaft.z;
+    if post.figure.w > 0.5 && is_figure(uv) {
+        spill *= figure_glow(uv);
+    }
+    c += spill;
     if post.effects.z > 0.5 {
         let b = post.balance;
         c = max(vec3(dot(b[0].xyz, c), dot(b[1].xyz, c), dot(b[2].xyz, c)), vec3(0.0));

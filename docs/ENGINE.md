@@ -528,7 +528,9 @@ is shaded per pixel; the engine's own lights are otherwise plain discs.
   light the scenery with it as usual, and the figures with a copy at a height
   near 0, so they catch it only on the side facing it and someone right in
   front stays unlit. `Renderer::set_sprite_gain` makes whole figures a little
-  darker or brighter than what's around them. All three last one frame and
+  darker or brighter than what's around them. `Renderer::set_figure_glow` keeps
+  a bright background's glow from washing figures out: one share for glow from
+  behind, another for the side facing a glow beside them. All four last one frame and
   change nothing by default. The material target's alpha carries the layer.
 - **Making the maps**: `reign_assets::lighting` has the maths with no editor in
   it (`generate_normal_map`, `generate_light_mask`, the `Selection` and edit

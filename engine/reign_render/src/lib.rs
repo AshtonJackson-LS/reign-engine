@@ -67,8 +67,8 @@ pub use ocean::{
     underwater as ocean_underwater, underwater_absorption, underwater_transmittance, wake_segments,
 };
 pub use post::{
-    CameraEffects, LensDistortion, Light, LightLayers, Lighting, Shafts, Tonemapping, WhiteBalance,
-    white_balance_matrix,
+    CameraEffects, FigureGlow, LensDistortion, Light, LightLayers, Lighting, Shafts, Tonemapping,
+    WhiteBalance, white_balance_matrix,
 };
 use post::{HDR_FORMAT, Post};
 pub use ssao::AmbientOcclusion;
@@ -1547,6 +1547,18 @@ impl Renderer {
         self.post.light_layers = layers;
     }
 
+    /// How much of the frame's glow (bloom, streaks, lens dirt and light
+    /// shafts) lands on figures ([`SpriteLayer::Figures`]): all of it by
+    /// default, again each frame. Glow is added over the whole picture, so a
+    /// bright background washes out a dark figure in front of it. A smaller
+    /// share from behind keeps him clear while the background glows as
+    /// before, and a larger one from the side still lights the side of him
+    /// facing a glow, fading across him. Fog and anything else drawn in front
+    /// of a figure isn't glow, and covers him as ever.
+    pub fn set_figure_glow(&mut self, glow: FigureGlow) {
+        self.post.figure_glow = glow;
+    }
+
     /// Multiplies the colour and alpha of the sprites queued after this
     /// call, on top of their tint: linear light, and the colour may pass 1.
     /// All ones by default, again each frame. For making a whole figure a
@@ -2001,6 +2013,7 @@ impl Renderer {
         self.sprite_gain = [1.0; 4];
         self.figures = false;
         self.post.light_layers = LightLayers::ALL;
+        self.post.figure_glow = FigureGlow::ALL;
         self.fog.clear();
         self.water.clear();
         self.frame_stats = self.meshes.take_stats();

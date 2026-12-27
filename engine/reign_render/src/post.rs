@@ -60,6 +60,29 @@ impl LightLayers {
     }
 }
 
+/// How much of the frame's glow (bloom, streaks, lens dirt and light shafts)
+/// lands on figures: see [`crate::Renderer::set_figure_glow`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FigureGlow {
+    /// The share of a glow behind him, or from no side in particular.
+    pub behind: f32,
+    /// The share on the side of him facing a glow beside him.
+    pub side: f32,
+    /// How far across him that fades to `behind`, in view pixels.
+    pub reach: f32,
+}
+
+impl FigureGlow {
+    /// All of it, as on scenery.
+    pub const ALL: FigureGlow = FigureGlow { behind: 1.0, side: 1.0, reach: 12.0 };
+}
+
+impl Default for FigureGlow {
+    fn default() -> Self {
+        FigureGlow::ALL
+    }
+}
+
 impl Default for LightLayers {
     fn default() -> Self {
         LightLayers::ALL
@@ -297,6 +320,8 @@ struct PostUniform {
     lens: [f32; 4],
     /// The streaks' colour.
     streak_tint: [f32; 4],
+    /// Glow over figures: [`FigureGlow`]'s fields, then whether it's in use.
+    figure: [f32; 4],
 }
 
 struct Mip {
@@ -334,6 +359,9 @@ pub(crate) struct Post {
     light_capacity: usize,
     lights: Vec<LightInstance>,
     pub light_layers: LightLayers,
+    /// How much of the glow lands on figures: see
+    /// [`crate::Renderer::set_figure_glow`].
+    pub figure_glow: FigureGlow,
     pub lighting: Lighting,
     pub effects: CameraEffects,
     targets: Targets,
@@ -369,7 +397,7 @@ impl Post {
         let prefilter_layout = layout(device, "prefilter bindings", &[Tex, Tex, Samp, Uniform]);
         let shafts_layout = layout(device, "shafts bindings", &[Tex, Samp, Uniform]);
         let composite_layout =
-            layout(device, "composite bindings", &[Tex, Tex, Tex, Tex, Samp, Samp, Uniform]);
+            layout(device, "composite bindings", &[Tex, Tex, Tex, Tex, Samp, Samp, Uniform, Tex]);
 
         let light_pipeline = light_pipeline(device, tex_layout);
         let fullscreen = |label: &str,
@@ -426,6 +454,7 @@ impl Post {
             light_capacity: INITIAL_LIGHT_CAPACITY,
             lights: Vec::new(),
             light_layers: LightLayers::ALL,
+            figure_glow: FigureGlow::ALL,
             lighting: Lighting::default(),
             effects: CameraEffects::default(),
             targets,
@@ -496,7 +525,7 @@ impl Post {
             [r, g, b, 0.0]
         };
         let [sr, sg, sb, _] = shafts.color.to_linear();
-        let uniform = PostUniform {
+        let mut uniform = PostUniform {
             shaft: [
                 shafts.x / VIEW_WIDTH as f32,
                 shafts.y / VIEW_HEIGHT as f32,
@@ -511,6 +540,13 @@ impl Post {
             time: [self.started.elapsed().as_secs_f32() % 1000.0, 0.0, 0.0, 0.0],
             ..effects_uniform(&self.effects)
         };
+        let glow = self.figure_glow;
+        uniform.figure = [
+            glow.behind.max(0.0),
+            glow.side.max(0.0),
+            glow.reach.max(1.0),
+            f32::from(glow.behind != 1.0 || glow.side != 1.0),
+        ];
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         if self.lights.len() > self.light_capacity {
             self.light_capacity = self.lights.len().next_power_of_two();
@@ -646,7 +682,7 @@ impl Targets {
     ) -> Self {
         // As big as the world, so a light shades each pixel of a normal map.
         let light = hdr_target(device, "light map", size);
-        let material = crate::bind_texture(device, tex_layout, material, nearest);
+        let material_read = crate::bind_texture(device, tex_layout, material, nearest);
         let mut mips = Vec::new();
         let (mut w, mut h) = (size.0 / 2, size.1 / 2);
         while mips.len() < BLOOM_LEVELS && w >= 8 && h >= 8 {
@@ -677,9 +713,10 @@ impl Targets {
                 Res::Samp(linear),
                 Res::Samp(nearest),
                 Res::Buf(uniform),
+                Res::Tex(material),
             ],
         );
-        Targets { light, material, mips, shafts, prefilter, shafts_read, composite }
+        Targets { light, material: material_read, mips, shafts, prefilter, shafts_read, composite }
     }
 }
 
@@ -1065,6 +1102,69 @@ mod layer_tests {
         assert!(darker < figure && figure < brighter, "{darker} {figure} {brighter}");
     }
 
+    /// A dark figure and dark scenery in front of a glowing wall, with
+    /// `glow` of it let onto figures: how red each is.
+    fn against_a_glow(glow: f32) -> Option<[u8; 2]> {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut r = pollster::block_on(Renderer::headless((VIEW_WIDTH, VIEW_HEIGHT), format))
+            .map_err(|e| eprintln!("No GPU adapter ({e}): skipping"))
+            .ok()?;
+        let tex = r.load_texture(&[20, 20, 20, 255].repeat(40 * 40), 40, 40);
+        r.set_lighting(Lighting {
+            bloom: 0.8,
+            bloom_threshold: 0.5,
+            vignette: 0.0,
+            ..Lighting::default()
+        });
+        r.rect(0.0, 0.0, 640.0, 360.0, Color::WHITE);
+        let src = [0.0, 0.0, 40.0, 40.0];
+        r.sprite(tex, src, 200.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        r.set_sprite_layer(SpriteLayer::Figures);
+        r.sprite(tex, src, 400.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        r.set_figure_glow(FigureGlow { behind: glow, side: glow, ..FigureGlow::ALL });
+        r.present(Color::BLACK);
+        let f = r.read_offscreen()?;
+        Some([220, 420].map(|x| f[((180 * VIEW_WIDTH + x) * 4) as usize]))
+    }
+
+    #[test]
+    fn glow_can_be_kept_off_figures_alone() {
+        let Some([scenery, all]) = against_a_glow(1.0) else { return };
+        assert!(scenery > 60 && scenery.abs_diff(all) <= 1, "washed alike: {scenery} {all}");
+        let [s, half] = against_a_glow(0.5).unwrap();
+        let [_, none] = against_a_glow(0.0).unwrap();
+        assert_eq!(s, scenery);
+        assert!(all > half + 5 && half > none + 5, "{all} {half} {none}");
+        assert!(none.abs_diff(20) <= 2, "as drawn: {none}");
+    }
+
+    #[test]
+    fn glow_from_a_side_fades_across_a_figure() {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let Ok(mut r) = pollster::block_on(Renderer::headless((VIEW_WIDTH, VIEW_HEIGHT), format))
+        else {
+            return;
+        };
+        let tex = r.load_texture(&[20, 20, 20, 255].repeat(40 * 40), 40, 40);
+        r.set_lighting(Lighting {
+            bloom: 0.8,
+            bloom_threshold: 0.5,
+            vignette: 0.0,
+            ..Lighting::default()
+        });
+        // The glow is all on his left.
+        r.rect(240.0, 130.0, 60.0, 100.0, Color::WHITE);
+        r.set_sprite_layer(SpriteLayer::Figures);
+        let src = [0.0, 0.0, 40.0, 40.0];
+        r.sprite(tex, src, 300.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        r.set_figure_glow(FigureGlow { behind: 0.0, side: 1.0, reach: 12.0 });
+        r.present(Color::BLACK);
+        let f = r.read_offscreen().unwrap();
+        let [edge, inside, far] = [301, 306, 336].map(|x| f[((180 * VIEW_WIDTH + x) * 4) as usize]);
+        assert!(edge > inside + 5 && inside > far + 5, "{edge} {inside} {far}");
+        assert!(far.abs_diff(20) <= 2, "his far side is as drawn: {far}");
+    }
+
     #[test]
     fn layers_and_gain_last_one_frame() {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -1075,9 +1175,11 @@ mod layer_tests {
         r.set_sprite_layer(SpriteLayer::Figures);
         r.set_sprite_gain([0.0; 4]);
         r.set_light_layers(LightLayers::FIGURES);
+        r.set_figure_glow(FigureGlow { behind: 0.0, ..FigureGlow::ALL });
         r.present(Color::BLACK);
         assert_eq!(r.sprite_layer, SpriteLayer::Scenery);
         assert_eq!(r.sprite_gain, [1.0; 4]);
         assert_eq!(r.post.light_layers, LightLayers::ALL);
+        assert_eq!(r.post.figure_glow, FigureGlow::ALL);
     }
 }
