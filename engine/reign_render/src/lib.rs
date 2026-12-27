@@ -67,7 +67,7 @@ pub use ocean::{
     underwater as ocean_underwater, underwater_absorption, underwater_transmittance, wake_segments,
 };
 pub use post::{
-    CameraEffects, LensDistortion, Light, Lighting, Shafts, Tonemapping, WhiteBalance,
+    CameraEffects, LensDistortion, Light, LightLayers, Lighting, Shafts, Tonemapping, WhiteBalance,
     white_balance_matrix,
 };
 use post::{HDR_FORMAT, Post};
@@ -95,9 +95,9 @@ const MATERIAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_RECT_CAPACITY: usize = 1024;
 const INITIAL_SPRITE_CAPACITY: usize = 64;
 /// A sprite instance's attributes, for the pipelines that draw sprites.
-const SPRITE_ATTRS: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+const SPRITE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2,
-    7 => Float32, 8 => Float32x4, 9 => Float32x2
+    7 => Float32, 8 => Float32x4, 9 => Float32x2, 10 => Float32
 ];
 
 #[repr(C)]
@@ -132,6 +132,8 @@ struct SpriteInstance {
     /// pixels. [`UNTURNED`] leaves it as placed.
     turn: [f32; 4],
     pivot: [f32; 2],
+    /// Its [`SpriteLayer`]: 0 scenery, 1 figures.
+    layer: f32,
 }
 
 /// A sprite drawn as placed, neither turned nor scaled.
@@ -156,6 +158,17 @@ struct Texture {
     /// The normal map and light mask packed into one image of the same size,
     /// from [`Renderer::set_material`].
     material: Option<wgpu::BindGroup>,
+}
+
+/// What a sprite is to the lights: see [`Renderer::set_sprite_layer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpriteLayer {
+    /// The world the figures stand in.
+    #[default]
+    Scenery,
+    /// Characters, and anything else that lights should be able to treat
+    /// apart from what's behind it.
+    Figures,
 }
 
 /// How a draw combines with what's under it.
@@ -245,6 +258,10 @@ pub struct Renderer {
     /// depth sprites queued from now on get.
     sprite_depths: Vec<f32>,
     sprite_depth: Option<f32>,
+    sprite_layer: SpriteLayer,
+    sprite_gain: [f32; 4],
+    /// Whether a figure is queued, so the material pass has to run.
+    figures: bool,
     /// The depths' instance buffer and its capacity, once depth of field
     /// has needed it.
     sprite_depth_buffer: Option<(wgpu::Buffer, usize)>,
@@ -521,6 +538,9 @@ impl Renderer {
             sprites: Vec::with_capacity(INITIAL_SPRITE_CAPACITY),
             sprite_depths: Vec::new(),
             sprite_depth: None,
+            sprite_layer: SpriteLayer::default(),
+            sprite_gain: [1.0; 4],
+            figures: false,
             sprite_depth_buffer: None,
             rect_depths: Vec::new(),
             rect_depth_buffer: None,
@@ -927,17 +947,21 @@ impl Renderer {
         let (v0, v1) = (src[1] / th as f32, (src[1] + src[3]) / th as f32);
         let (u0, u1) = if flip { (u1, u0) } else { (u0, u1) };
         let (pos, k) = self.place((x, y));
+        let color = tint.to_linear();
+        let figure = self.sprite_layer == SpriteLayer::Figures;
         self.sprites.push(SpriteInstance {
             pos,
             size: [w * k[0], h * k[1]],
             uv_min: [u0, v0],
             uv_max: [u1, v1],
-            color: tint.to_linear(),
+            color: std::array::from_fn(|i| color[i] * self.sprite_gain[i]),
             crimson: [0.0; 2],
             sway: 0.0,
             turn: UNTURNED,
             pivot: [0.0; 2],
+            layer: if figure { 1.0 } else { 0.0 },
         });
+        self.figures |= figure;
         self.sprite_depths.push(self.sprite_depth.unwrap_or(-1.0));
         let end = self.sprites.len() as u32;
         let blend = self.blend;
@@ -1507,6 +1531,30 @@ impl Renderer {
         self.sprite_depth = depth.map(|d| d.max(0.0));
     }
 
+    /// Which layer the sprites queued after this call are on (scenery by
+    /// default, again each frame). It only matters to lights that are kept to
+    /// one layer with [`Renderer::set_light_layers`]. The frontmost sprite at
+    /// a pixel decides, whether or not it has a material.
+    pub fn set_sprite_layer(&mut self, layer: SpriteLayer) {
+        self.sprite_layer = layer;
+    }
+
+    /// Which sprites the lights queued after this call reach: all by
+    /// default, again each frame. A fire standing behind a 2.5D game's
+    /// walkway can light the scenery one way and the figures in front of it
+    /// another. Rectangles, fog and meshes count as scenery.
+    pub fn set_light_layers(&mut self, layers: LightLayers) {
+        self.post.light_layers = layers;
+    }
+
+    /// Multiplies the colour and alpha of the sprites queued after this
+    /// call, on top of their tint: linear light, and the colour may pass 1.
+    /// All ones by default, again each frame. For making a whole figure a
+    /// little darker or brighter than its surroundings.
+    pub fn set_sprite_gain(&mut self, gain: [f32; 4]) {
+        self.sprite_gain = gain;
+    }
+
     /// Shifts everything queued after this call, in world pixels. For
     /// screen shake now, and the camera later.
     pub fn set_offset(&mut self, x: f32, y: f32) {
@@ -1754,7 +1802,7 @@ impl Renderer {
             let none = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
             let mut pass =
                 begin_pass(&mut encoder, &self.target.material, Some(none), "material pass");
-            if self.materials > 0 {
+            if self.materials > 0 || self.figures {
                 self.draw_materials(&mut pass);
             }
         }
@@ -1949,6 +1997,10 @@ impl Renderer {
         self.sprite_depths.clear();
         self.rect_depths.clear();
         self.sprite_depth = None;
+        self.sprite_layer = SpriteLayer::default();
+        self.sprite_gain = [1.0; 4];
+        self.figures = false;
+        self.post.light_layers = LightLayers::ALL;
         self.fog.clear();
         self.water.clear();
         self.frame_stats = self.meshes.take_stats();
@@ -2787,6 +2839,7 @@ mod tests {
             sway: 0.0,
             turn: UNTURNED,
             pivot: [0.0; 2],
+            layer: 0.0,
         };
         let instances = [sprite(10.0, 10.0), sprite(12.0, 10.0)];
         let buffer = create_instance_buffer::<SpriteInstance>(&device, 2);

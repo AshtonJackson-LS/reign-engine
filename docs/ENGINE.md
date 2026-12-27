@@ -522,6 +522,14 @@ is shaded per pixel; the engine's own lights are otherwise plain discs.
   sprite without maps in front of one with them lights the plain way). The
   light map is the same size, and each light reads the material target. Additive
   sprites, rectangles and fog don't change a pixel's material.
+- **Layers**: a sprite is scenery or a figure (`Renderer::set_sprite_layer`),
+  and a light reaches both unless `Renderer::set_light_layers` keeps it to one.
+  In a 2.5D scene this tells a fire behind the walkway from one beside it:
+  light the scenery with it as usual, and the figures with a copy at a height
+  near 0, so they catch it only on the side facing it and someone right in
+  front stays unlit. `Renderer::set_sprite_gain` makes whole figures a little
+  darker or brighter than what's around them. All three last one frame and
+  change nothing by default. The material target's alpha carries the layer.
 - **Making the maps**: `reign_assets::lighting` has the maths with no editor in
   it (`generate_normal_map`, `generate_light_mask`, the `Selection` and edit
   functions, `shade_image`), and the Lighting tab is its interface. The normal

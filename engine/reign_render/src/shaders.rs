@@ -129,7 +129,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// shaded by the pixel's normal and scaled by its light mask; elsewhere it is
 /// the plain radial light it always was. The material target is the same size
 /// as the light map and holds, per pixel, the normal's x and y in red and
-/// green (0.5 is zero), the mask in blue, and 1 in alpha for pixels with maps.
+/// green (0.5 is zero), the mask in blue, and in alpha whether the pixel has
+/// maps (over a half) and is a figure's: 0 and 1 are scenery without and with
+/// maps, 0.3 and 0.75 figures.
 /// `reign_assets::lighting::shade_pixel` is the same formula, for the editor.
 pub const LIGHT: &str = r#"
 const VIEW: vec2<f32> = vec2<f32>(640.0, 360.0);
@@ -179,6 +181,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let edge = clamp(1.0 - d2, 0.0, 1.0);
     let f = edge * edge / (1.0 + 8.0 * d2);
     let m = textureSampleLevel(material, material_sampler, in.world / VIEW, 0.0);
+    // The light may be kept to scenery (1) or to figures (2).
+    let figure = m.a > 0.15 && m.a < 0.9;
+    if (u32(in.color.a + 0.5) & select(1u, 2u, figure)) == 0u {
+        return vec4(0.0);
+    }
     var shade = 1.0;
     var glow = 0.0;
     // A light behind the sprites (negative height) is a rim light: it
@@ -247,6 +254,8 @@ struct Sprite {
     // Turned and scaled about `pivot`: the images of the x and y axes.
     @location(8) turn: vec4<f32>,
     @location(9) pivot: vec2<f32>,
+    // 1 for a figure's sprite.
+    @location(10) layer: f32,
 };
 
 // A corner of a sprite, turned about its pivot. An unturned sprite keeps
@@ -266,6 +275,7 @@ struct VsOut {
     @location(2) @interpolate(flat) mirrored: f32,
     // How the sprite is turned, to turn its normals with it.
     @location(3) @interpolate(flat) turn: vec4<f32>,
+    @location(4) @interpolate(flat) layer: f32,
 };
 
 @vertex
@@ -280,6 +290,7 @@ fn vs_main(@builtin(vertex_index) i: u32, s: Sprite) -> VsOut {
     out.clip = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(s.uv_min, s.uv_max, c);
     out.alpha = s.color.a;
+    out.layer = s.layer;
     out.mirrored = select(0.0, 1.0, s.uv_max.x < s.uv_min.x);
     out.turn = s.turn;
     return out;
@@ -304,6 +315,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let len = max(length(t), 1e-6);
         let along = t / len * length(n);
         m = vec4(vec2(along.x, -along.y) * 0.5 + 0.5, m.b, m.a);
+    }
+    // A figure's alpha says so, and still whether it has maps.
+    if in.layer > 0.5 {
+        m.a = select(0.3, 0.75, m.a > 0.5);
     }
     return m;
 }

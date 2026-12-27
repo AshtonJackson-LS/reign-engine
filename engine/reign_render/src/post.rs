@@ -42,6 +42,30 @@ impl Light {
     pub const DEFAULT_HEIGHT: f32 = 24.0;
 }
 
+/// The sprites a light reaches: see [`crate::Renderer::set_light_layers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightLayers {
+    pub scenery: bool,
+    pub figures: bool,
+}
+
+impl LightLayers {
+    pub const ALL: LightLayers = LightLayers { scenery: true, figures: true };
+    pub const SCENERY: LightLayers = LightLayers { scenery: true, figures: false };
+    pub const FIGURES: LightLayers = LightLayers { scenery: false, figures: true };
+
+    /// As the light shader reads them: 1 for scenery, 2 for figures, added.
+    fn bits(self) -> f32 {
+        f32::from(self.scenery) + 2.0 * f32::from(self.figures)
+    }
+}
+
+impl Default for LightLayers {
+    fn default() -> Self {
+        LightLayers::ALL
+    }
+}
+
 /// God rays streaming out from around one light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shafts {
@@ -227,6 +251,7 @@ struct LightInstance {
     pos: [f32; 2],
     radius: f32,
     height: f32,
+    /// Linear, times its intensity; the layers it reaches in the last.
     color: [f32; 4],
 }
 
@@ -308,6 +333,7 @@ pub(crate) struct Post {
     light_buffer: wgpu::Buffer,
     light_capacity: usize,
     lights: Vec<LightInstance>,
+    pub light_layers: LightLayers,
     pub lighting: Lighting,
     pub effects: CameraEffects,
     targets: Targets,
@@ -399,6 +425,7 @@ impl Post {
             light_buffer,
             light_capacity: INITIAL_LIGHT_CAPACITY,
             lights: Vec::new(),
+            light_layers: LightLayers::ALL,
             lighting: Lighting::default(),
             effects: CameraEffects::default(),
             targets,
@@ -441,7 +468,7 @@ impl Post {
             pos: [light.x + offset[0], light.y + offset[1]],
             radius: light.radius,
             height: light.height,
-            color: [r * i, g * i, b * i, 1.0],
+            color: [r * i, g * i, b * i, self.light_layers.bits()],
         });
     }
 
@@ -971,5 +998,86 @@ mod rim_tests {
         assert!(w > l + 10, "wrap glows over it: {l} -> {w}");
         // Off the sprite, a rim light lights nothing.
         assert_eq!(red(&lit, 360, 100), red(&dark, 360, 100));
+    }
+}
+
+#[cfg(all(test, feature = "hooks"))]
+mod layer_tests {
+    use crate::*;
+
+    /// Two grey squares under a dim ambient, scenery at x 200 and a figure at
+    /// x 400 (drawn with `gain`), with or without maps, and one wide light
+    /// kept to `layers`: how red the scenery, the figure and the bare ground
+    /// between them are.
+    fn lit(layers: Option<LightLayers>, maps: bool, gain: [f32; 4]) -> Option<[u8; 3]> {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut r = pollster::block_on(Renderer::headless((VIEW_WIDTH, VIEW_HEIGHT), format))
+            .map_err(|e| eprintln!("No GPU adapter ({e}): skipping"))
+            .ok()?;
+        let tex = r.load_texture(&vec![128u8; 40 * 40 * 4], 40, 40);
+        if maps {
+            let flat: Vec<u8> = (0..40 * 40).flat_map(|_| [128u8, 128, 255, 255]).collect();
+            r.set_material(tex, &flat, 40, 40);
+        }
+        r.set_lighting(Lighting { ambient_intensity: 0.2, vignette: 0.0, ..Lighting::default() });
+        r.rect(0.0, 0.0, 640.0, 360.0, Color::rgb8(128, 128, 128));
+        let src = [0.0, 0.0, 40.0, 40.0];
+        r.sprite(tex, src, 200.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        r.set_sprite_layer(SpriteLayer::Figures);
+        r.set_sprite_gain(gain);
+        r.sprite(tex, src, 400.0, 160.0, 40.0, 40.0, false, Color::WHITE);
+        if let Some(layers) = layers {
+            r.set_light_layers(layers);
+            r.light(Light {
+                x: 320.0,
+                y: 180.0,
+                radius: 400.0,
+                color: Color::WHITE,
+                intensity: 1.0,
+                height: 200.0,
+            });
+        }
+        r.present(Color::BLACK);
+        let f = r.read_offscreen()?;
+        Some([220, 420, 320].map(|x| f[((180 * VIEW_WIDTH + x) * 4) as usize]))
+    }
+
+    #[test]
+    fn a_light_kept_to_one_layer_leaves_the_other_dark() {
+        for maps in [false, true] {
+            let one = [1.0; 4];
+            let Some([dark, dark_figure, dark_ground]) = lit(None, maps, one) else { return };
+            assert_eq!(dark, dark_figure);
+            let [s, f, g] = lit(Some(LightLayers::ALL), maps, one).unwrap();
+            assert!(s > dark + 10 && g > dark_ground + 10, "all: {s} {f} {g} from {dark}");
+            assert!(s.abs_diff(f) <= 1, "both the same distance away: {s} {f}");
+            assert_eq!(lit(Some(LightLayers::SCENERY), maps, one), Some([s, dark, g]));
+            assert_eq!(lit(Some(LightLayers::FIGURES), maps, one), Some([dark, f, dark_ground]));
+        }
+    }
+
+    #[test]
+    fn gain_changes_only_the_sprites_it_is_set_for() {
+        let Some([scenery, figure, _]) = lit(None, false, [1.0; 4]) else { return };
+        let [s, darker, _] = lit(None, false, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        let [_, brighter, _] = lit(None, false, [2.0, 2.0, 2.0, 1.0]).unwrap();
+        assert_eq!(s, scenery);
+        assert!(darker < figure && figure < brighter, "{darker} {figure} {brighter}");
+    }
+
+    #[test]
+    fn layers_and_gain_last_one_frame() {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let Ok(mut r) = pollster::block_on(Renderer::headless((VIEW_WIDTH, VIEW_HEIGHT), format))
+        else {
+            return;
+        };
+        r.set_sprite_layer(SpriteLayer::Figures);
+        r.set_sprite_gain([0.0; 4]);
+        r.set_light_layers(LightLayers::FIGURES);
+        r.present(Color::BLACK);
+        assert_eq!(r.sprite_layer, SpriteLayer::Scenery);
+        assert_eq!(r.sprite_gain, [1.0; 4]);
+        assert_eq!(r.post.light_layers, LightLayers::ALL);
     }
 }
