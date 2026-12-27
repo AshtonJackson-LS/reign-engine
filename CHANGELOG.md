@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0 (2026-12-27)
+
+### Features
+
+- Rts performance (#23)
+
+### Other changes
+
+- Updated Readme.md
+
 ## v0.3.0 (2026-12-05)
 
 ### Features
