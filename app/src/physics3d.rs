@@ -49,6 +49,9 @@ use std::sync::Arc;
 use crate::physics::{BodyType, Contact};
 use crate::scene3d::Transform3D;
 
+#[path = "colliders3d.rs"]
+mod colliders3d;
+
 #[path = "joints3d.rs"]
 pub mod joints3d;
 pub use joints3d::{Joint3D, JointGizmo, JointKind};
@@ -543,7 +546,7 @@ pub fn move_by(scene: &mut Scene, id: ObjectId, delta: P3) {
 }
 
 /// One 3D collider this tick, in world space.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Collider {
     id: ObjectId,
     /// Its shape; for a terrain, a box round it (for the broad phase).
@@ -615,91 +618,67 @@ fn surface(trigger: bool, layer: u8, mask: u32, friction: u8, bounciness: u8) ->
 /// Every active 3D collider's world shape and whether it's a trigger, in
 /// object order: what the Scene view outlines. Terrains aren't listed.
 pub fn colliders(scene: &Scene) -> Vec<(ObjectId, Shape3D, bool)> {
-    gather(scene)
-        .into_iter()
-        .filter(|c| c.field.is_none())
-        .map(|c| (c.id, c.shape, c.surface.trigger))
-        .collect()
+    colliders3d::with(scene, |all| {
+        let shapes = all.list.iter().filter(|c| c.field.is_none());
+        shapes.map(|c| (c.id, c.shape, c.surface.trigger)).collect()
+    })
 }
 
-/// Every solid (not trigger) 3D collider's world shape and layer, and
-/// whether its object moves (a Dynamic or Kinematic [`Rigidbody3D`]), in
-/// object order. Terrains aren't listed. What navigation bakes from.
-pub(crate) fn solids(scene: &Scene) -> Vec<(ObjectId, Shape3D, u8, bool)> {
-    gather(scene)
-        .into_iter()
-        .filter(|c| c.field.is_none() && !c.surface.trigger)
-        .map(|c| (c.id, c.shape, c.surface.layer, c.moves))
-        .collect()
+/// The world shapes of every solid (not trigger) 3D collider whose object
+/// doesn't move (as a Dynamic or Kinematic [`Rigidbody3D`] does) and that
+/// `wanted` picks by its object, layer and shape, in object order. Terrains
+/// aren't listed. What navigation bakes from.
+pub(crate) fn still_solids(
+    scene: &Scene,
+    wanted: impl Fn(ObjectId, u8, &Shape3D) -> bool,
+) -> Vec<Shape3D> {
+    colliders3d::with(scene, |all| {
+        all.list
+            .iter()
+            .filter(|c| c.field.is_none() && !c.surface.trigger && !c.moves)
+            .filter(|c| wanted(c.id, c.surface.layer, &c.shape))
+            .map(|c| c.shape)
+            .collect()
+    })
 }
 
-/// Every active 3D collider in the scene, in object order (boxes, then
-/// spheres, then capsules for an object with more than one).
-fn gather(scene: &Scene) -> Vec<Collider> {
-    let mut out = Vec::new();
-    let moves = |id| scene.get::<Rigidbody3D>(id).is_some_and(|b| b.body_type != BodyType::Static);
-    let centre =
-        |f: &Frame, offset: FxVec3| f.origin + f.basis.apply(times(P3::from_fx(offset), f.scale));
-    for (id, c) in scene.iter::<BoxCollider3D>() {
-        let f = frame(scene, id);
-        let half = times(P3::from_fx(c.size).abs(), f.scale).div_int(2);
-        out.push(Collider {
-            id,
-            shape: Shape3D::Box { centre: centre(&f, c.offset), axes: f.basis, half },
-            field: None,
-            surface: surface(c.is_trigger, c.layer, c.mask, c.friction, c.bounciness),
-            moves: moves(id),
-        });
-    }
-    for (id, c) in scene.iter::<SphereCollider3D>() {
-        let f = frame(scene, id);
-        let radius = mul(precise::from_fx(c.radius).abs(), f.scale.max_element());
-        out.push(Collider {
-            id,
-            shape: Shape3D::sphere(centre(&f, c.offset), radius),
-            field: None,
-            surface: surface(c.is_trigger, c.layer, c.mask, c.friction, c.bounciness),
-            moves: moves(id),
-        });
-    }
-    for (id, c) in scene.iter::<CapsuleCollider3D>() {
-        let f = frame(scene, id);
-        let axis = match c.axis {
-            CapsuleAxis::X => 0,
-            CapsuleAxis::Y => 1,
-            CapsuleAxis::Z => 2,
-        };
-        let across = (0..3).filter(|&i| i != axis).map(|i| f.scale.get(i)).max().unwrap_or(ONE);
-        let radius = mul(precise::from_fx(c.radius).abs(), across);
-        let length = mul(precise::from_fx(c.height).abs(), f.scale.get(axis));
-        let reach = (length / 2 - radius).max(0);
-        let mid = centre(&f, c.offset);
-        let along = f.basis.0[axis] * reach;
-        out.push(Collider {
-            id,
-            shape: Shape3D::Round { a: mid - along, b: mid + along, radius },
-            field: None,
-            surface: surface(c.is_trigger, c.layer, c.mask, c.friction, c.bounciness),
-            moves: moves(id),
-        });
-    }
-    // A character controller is its own upright capsule.
-    for (id, c) in scene.iter::<CharacterController3D>() {
-        out.push(character3d::collider(scene, id, c));
-    }
-    for (id, t, field) in crate::terrain::colliders(scene) {
-        let bb = field.aabb();
-        let half = (bb.max - bb.min).div_int(2);
-        out.push(Collider {
-            id,
-            shape: Shape3D::Box { centre: bb.min + half, axes: Basis::IDENTITY, half },
-            field: Some(field),
-            surface: surface(false, t.layer, t.mask, t.friction, t.bounciness),
-            moves: false,
-        });
-    }
-    out.sort_by_key(|c| c.id);
-    out
+/// How high the lowest of `id`'s own solid 3D colliders reaches down to.
+pub(crate) fn lowest(scene: &Scene, id: ObjectId) -> Option<P> {
+    colliders3d::with(scene, |all| {
+        let solid = all.of(id).iter().filter(|c| c.field.is_none() && !c.surface.trigger);
+        solid.map(|c| c.shape.aabb().min.y).min()
+    })
+}
+
+/// A collider things can stand on, for [`crate::Foliage`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GroundCollider {
+    /// Its object, and which of that object's colliders it is.
+    pub key: (ObjectId, usize),
+    pub bounds: shape3d::Aabb3,
+    shape: Shape3D,
+    field: Option<Arc<Heightfield>>,
+}
+
+/// Every solid 3D collider and terrain, by [`GroundCollider::key`], unless
+/// none has changed since `seen` was given here (then `None`).
+pub(crate) fn ground_colliders(scene: &Scene, seen: &mut u64) -> Option<Vec<GroundCollider>> {
+    colliders3d::with(scene, |all| {
+        if std::mem::replace(seen, all.version) == all.version {
+            return None;
+        }
+        let mut out: Vec<GroundCollider> = Vec::with_capacity(all.list.len());
+        for c in all.list.iter().filter(|c| !c.surface.trigger) {
+            let n = out.last().filter(|l| l.key.0 == c.id).map_or(0, |l| l.key.1 + 1);
+            out.push(GroundCollider {
+                key: (c.id, n),
+                bounds: c.shape.aabb(),
+                shape: c.shape,
+                field: c.field.clone(),
+            });
+        }
+        Some(out)
+    })
 }
 
 /// A rigidbody during a tick.
@@ -994,7 +973,7 @@ pub fn step(scene: &mut Scene) -> Vec<Contact> {
 /// [`step`], and which objects' [`Joint3D`]s broke this tick (with the
 /// force that broke each, in whole units), in object order.
 pub fn step_with_breaks(scene: &mut Scene) -> (Vec<Contact>, Vec<(ObjectId, i64)>) {
-    let mut colliders = gather(scene);
+    let mut colliders = colliders3d::with(scene, |all| all.list.clone());
     let mut bodies: Vec<Body> = scene
         .iter::<Rigidbody3D>()
         .filter(|(_, b)| b.body_type != BodyType::Static)
@@ -1041,9 +1020,10 @@ pub fn step_with_breaks(scene: &mut Scene) -> (Vec<Contact>, Vec<(ObjectId, i64)
             body
         })
         .collect();
+    // Both go by object id.
     let owner: Vec<Option<usize>> = colliders
         .iter()
-        .map(|c| c.field.is_none().then(|| bodies.iter().position(|b| b.id == c.id)).flatten())
+        .map(|c| c.field.is_none().then(|| bodies.binary_search_by_key(&c.id, |b| b.id).ok())?)
         .collect();
     // The colliders of bodies that turn, in their body's own space, to be
     // put back in the world as it turns.
@@ -1417,10 +1397,9 @@ pub(crate) fn kick(scene: &mut Scene, id: ObjectId, impulse: P3, angular: P3) {
         let f = frame(scene, id);
         let unit =
             Shape3D::Box { centre: f.origin, axes: f.basis, half: P3::units(1, 1, 1).div_int(2) };
-        let shape = gather(scene)
-            .into_iter()
-            .find(|c| c.id == id && c.field.is_none())
-            .map_or(unit, |c| c.shape);
+        let shape = colliders3d::with(scene, |all| {
+            all.of(id).iter().find(|c| c.field.is_none()).map_or(unit, |c| c.shape)
+        });
         let m = world_inverse_inertia(f.basis, inverse_inertia(&shape, f.basis, mass), rb.locks());
         times_rows(&m, angular)
     });
@@ -1518,25 +1497,17 @@ pub fn raycast(
     if max <= 0 {
         return None;
     }
-    gather(scene)
-        .iter()
-        .filter(|c| {
-            (include_triggers || !c.surface.trigger) && layers & (1 << (c.surface.layer & 31)) != 0
-        })
-        .filter_map(|c| {
-            let (t, normal) = match &c.field {
-                Some(f) => f.raycast(from, dir, max)?,
-                None => shape3d::raycast(&c.shape, from, dir, max)?,
-            };
-            Some((t, c.id, normal))
-        })
-        .min_by_key(|&(t, id, _)| (t, id))
-        .map(|(t, object, normal)| RaycastHit3D {
+    let counts = |c: &Collider| {
+        (include_triggers || !c.surface.trigger) && layers & (1 << (c.surface.layer & 31)) != 0
+    };
+    colliders3d::with(scene, |all| all.ray(from, dir, max, counts)).map(|(t, object, normal)| {
+        RaycastHit3D {
             object,
             point: (from + dir * t).to_fx(),
             normal: normal.to_fx(),
             distance: precise::to_fx(t),
-        })
+        }
+    })
 }
 
 /// What [`move_and_slide`] did.
@@ -1560,17 +1531,18 @@ pub struct MoveResult3D {
 /// Give the object a Kinematic [`Rigidbody3D`] (velocity left at zero)
 /// so moves finer than an `Fx` a tick add up exactly.
 pub fn move_and_slide(scene: &mut Scene, id: ObjectId, velocity: FxVec3) -> MoveResult3D {
-    let all = gather(scene);
-    let (mine, others): (Vec<Collider>, Vec<Collider>) = all.into_iter().partition(|c| c.id == id);
-    let mine: Vec<Collider> =
-        mine.into_iter().filter(|c| !c.surface.trigger && c.field.is_none()).collect();
-    let others: Vec<Collider> = others
-        .into_iter()
-        .filter(|o| !o.surface.trigger && mine.iter().any(|m| m.meets(o)))
-        .collect();
+    let (moved, out) = colliders3d::with(scene, |all| slide(all, id, velocity));
+    move_by(scene, id, moved);
+    out
+}
+
+/// What [`move_and_slide`] does, before anything moves: the way it goes.
+fn slide(all: &colliders3d::Colliders, id: ObjectId, velocity: FxVec3) -> (P3, MoveResult3D) {
+    let own = all.of(id).iter().filter(|c| !c.surface.trigger && c.field.is_none());
+    let mine: Vec<&Collider> = own.collect();
     let hz = TICK_HZ as i64;
     let mut v = P3::from_fx(velocity);
-    let thin = mine.iter().map(Collider::thickness).min().unwrap_or(ONE).max(ONE / 64);
+    let thin = mine.iter().map(|c| c.thickness()).min().unwrap_or(ONE).max(ONE / 64);
     let travel = v.length() / hz;
     let room = (thin / 2).max(ONE / 64);
     let substeps = ((travel + room - 1) / room).clamp(1, 16);
@@ -1586,7 +1558,10 @@ pub fn move_and_slide(scene: &mut Scene, id: ObjectId, velocity: FxVec3) -> Move
         for _ in 0..4 {
             let mut deepest: Option<shape3d::Touch> = None;
             for (s, m) in shapes.iter().zip(&mine) {
-                for o in &others {
+                // Shapes whose bounding boxes don't overlap don't touch.
+                let bounds = s.aabb();
+                let near = all.near(&bounds).filter(|o| o.id != id && !o.surface.trigger);
+                for o in near.filter(|o| m.meets(o)) {
                     if let Some(t) = m.touch_as(s, o, 0)
                         && t.depth > 0
                         && deepest.is_none_or(|b| t.depth > b.depth)
@@ -1616,9 +1591,8 @@ pub fn move_and_slide(scene: &mut Scene, id: ObjectId, velocity: FxVec3) -> Move
             }
         }
     }
-    move_by(scene, id, moved);
     out.velocity = v.to_fx();
-    out
+    (moved, out)
 }
 
 #[cfg(test)]

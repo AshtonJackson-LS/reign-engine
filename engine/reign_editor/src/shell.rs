@@ -33,26 +33,27 @@ use crate::prefab_ui;
 use crate::scenes::{self, Answer, NewScene, SaveChoice, Switch};
 use crate::slicer::Slicer;
 use crate::tilemap_painter::TilemapPainter;
-use crate::{EditorApp, EditorConfig, Heard, SceneView, hierarchy, inspector};
+use crate::{EditorApp, EditorConfig, Heard, SceneView, StartOptions, hierarchy, inspector};
 
 /// The tint the editor takes on during a run, like Unity's play-mode tint.
 const PLAY_TINT: Color32 = Color32::from_rgb(70, 110, 170);
 /// The Game tab's outline while paused.
 const PAUSE_TINT: Color32 = Color32::from_rgb(190, 130, 40);
 
-pub(crate) fn run<A, F>(config: EditorConfig, make: F)
+pub(crate) fn run<A, F>(config: EditorConfig, options: StartOptions, make: F)
 where
     A: EditorApp,
     F: FnOnce(&mut Ctx) -> A,
 {
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut editor = Editor { config, make: Some(make), session: None };
+    let mut editor = Editor { config, options, make: Some(make), session: None };
     event_loop.run_app(&mut editor).expect("run event loop");
 }
 
 struct Editor<A: EditorApp, F> {
     config: EditorConfig,
+    options: StartOptions,
     make: Option<F>,
     session: Option<Session<A>>,
 }
@@ -287,8 +288,8 @@ struct Session<A: EditorApp> {
     /// A hash of the scene file's text when last saved or opened; `None`
     /// until the next frame takes it.
     saved: Option<u64>,
-    /// The scene hash the dirty flag was last worked out for, and the flag.
-    dirty_cache: Option<(u64, bool)>,
+    /// The scene the dirty flag was last worked out for, and the flag.
+    dirty_cache: Option<(Scene, bool)>,
     /// Unsaved changes when the run began (the title keeps them).
     dirty_at_play: bool,
     /// The configured title, and the title as last shown.
@@ -327,6 +328,9 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
         let pads = Pads::new();
         let mut app = make(&mut Ctx::hosted(&window, &mut renderer, &pads, event_loop, None));
         let mut play = PlayControl::new(self.config.app.tick_hz);
+        if self.options.no_vsync {
+            renderer.set_vsync(false);
+        }
         if self.config.start_playing {
             play.play(|| app.snapshot());
         }
@@ -377,7 +381,8 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
             material_preview: None,
             material_preview_unsupported: false,
             canvas_design: None,
-            fullscreen_applied: false,
+            // The window itself opens fullscreen then.
+            fullscreen_applied: self.options.game_fullscreen,
             fullscreen_applied_at: Instant::now(),
             dock,
             layout_file,
@@ -416,7 +421,7 @@ impl<A: EditorApp, F: FnOnce(&mut Ctx) -> A> ApplicationHandler for Editor<A, F>
                 tilemap_was_visible: false,
                 status: None,
                 command: false,
-                game_fullscreen: false,
+                game_fullscreen: self.options.game_fullscreen,
                 fullscreen_since: None,
                 fill_view: false,
                 scene_space: None,
@@ -614,6 +619,8 @@ impl<A: EditorApp> Session<A> {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        reign_profile::frame();
+        let _t = reign_profile::scope("frame");
         let now = Instant::now();
         let elapsed = now - self.last_frame;
         let dt = elapsed.as_secs_f32().min(0.1);
@@ -634,6 +641,7 @@ impl<A: EditorApp> Session<A> {
                 self.fullscreen_applied_at = Instant::now();
             }
             FullscreenSync::UserLeft => {
+                log::info!("the window left fullscreen: the Game view follows");
                 self.panels.game_fullscreen = false;
                 self.panels.fullscreen_since = None;
                 self.fullscreen_applied = false;
@@ -674,6 +682,7 @@ impl<A: EditorApp> Session<A> {
             let mut ctx =
                 Ctx::hosted(&self.window, &mut self.renderer, &self.pads, event_loop, view);
             self.app.update(&mut ctx, &frame);
+            reign_profile::count("ticks", f64::from(ticks));
             for index in 0..ticks {
                 self.app.tick(&mut TickCtx::hosted(&self.pads, event_loop, index, ticks));
             }
@@ -691,7 +700,6 @@ impl<A: EditorApp> Session<A> {
             self.app.sync_scene();
         }
         let base = self.app.scene().cloned();
-        let base_hash = base.as_ref().map(checksum);
         if self.saved.is_none() {
             self.saved = base.as_ref().map(saved_text_hash);
             self.dirty_cache = None;
@@ -701,8 +709,7 @@ impl<A: EditorApp> Session<A> {
         {
             self.panels.selected = None;
         }
-        let dirty =
-            if self.play.in_run() { self.dirty_at_play } else { self.dirty(&base, base_hash) };
+        let dirty = if self.play.in_run() { self.dirty_at_play } else { self.dirty(&base) };
         self.update_title(dirty);
 
         // The editor UI, over the whole window.
@@ -745,9 +752,11 @@ impl<A: EditorApp> Session<A> {
             ..
         } = self;
         let prefab_name = prefab_mode.as_ref().map(|m| m.name.clone());
+        let panels_scope = reign_profile::scope("editor: panels");
         let output = egui.run_ui(input, |ui| {
             shortcuts(ui, app, panels, &mut requests);
             let fullscreen = panels.game_fullscreen;
+            reign_profile::count("game fullscreen", f64::from(u8::from(fullscreen)));
             let panels_maximized = panels.maximized;
             if !fullscreen {
                 let state = ToolbarState {
@@ -757,6 +766,7 @@ impl<A: EditorApp> Session<A> {
                     dirty_at_play,
                     dock: &mut *dock,
                 };
+                let _t = reign_profile::scope("editor: toolbar");
                 toolbar(ui, app, play, panels, state, &mut requests);
             }
             let style = crate::theme::dock_style(ui.style());
@@ -825,6 +835,7 @@ impl<A: EditorApp> Session<A> {
             }
             scene_dialogs(ui.ctx(), app, panels, &mut requests);
         });
+        drop(panels_scope);
         self.app.set_play_mode(self.play.mode());
         self.panels.scene_shown = self.panels.scene_shown_now;
         self.panels.game_shown = self.panels.game_shown_now;
@@ -855,7 +866,10 @@ impl<A: EditorApp> Session<A> {
         self.draw_material_preview();
         self.draw_canvas_design();
         let quit = requests.quit;
-        self.track_edits(base, base_hash, requests);
+        {
+            let _t = reign_profile::scope("editor: notice edits");
+            self.track_edits(base, requests);
+        }
         self.auto_save_prefab();
         self.answer_switch();
         self.import_dropped(dropped);
@@ -863,6 +877,7 @@ impl<A: EditorApp> Session<A> {
             event_loop.exit();
         }
         self.egui_winit.handle_platform_output(&self.window, output.platform_output);
+        let _present = reign_profile::scope("editor: draw UI");
         let ppp = output.pixels_per_point;
         let jobs = self.egui.tessellate(output.shapes, ppp);
         // Drained, not just read: egui checks every delta was applied.
@@ -1366,12 +1381,12 @@ impl<A: EditorApp> Session<A> {
 
     /// Notices scene edits made through the UI and records them for undo,
     /// then carries out undo, redo, save and open.
-    fn track_edits(&mut self, base: Option<Scene>, base_hash: Option<u64>, requests: Requests) {
+    fn track_edits(&mut self, base: Option<Scene>, requests: Requests) {
         if requests.run_changed || std::mem::take(&mut self.swapped) {
             // Play, Stop or Prefab Mode swapped the scene; that isn't an
             // edit.
             self.edit_base = None;
-        } else if self.app.scene().map(checksum) != base_hash {
+        } else if self.app.scene() != base.as_ref() {
             if self.edit_base.is_none() {
                 self.edit_base = base;
             }
@@ -1431,8 +1446,7 @@ impl<A: EditorApp> Session<A> {
             return self.dirty_at_play;
         }
         let scene = self.app.scene().cloned();
-        let hash = scene.as_ref().map(checksum);
-        self.dirty(&scene, hash)
+        self.dirty(&scene)
     }
 
     /// Carries out the "Save changes?" answer, once given.
@@ -1668,8 +1682,7 @@ impl<A: EditorApp> Session<A> {
         let pointer_down = self.egui.input(|i| i.pointer.any_down());
         let typing = self.egui.egui_wants_keyboard_input();
         let scene = self.app.scene().cloned();
-        let hash = scene.as_ref().map(checksum);
-        let dirty = self.dirty(&scene, hash);
+        let dirty = self.dirty(&scene);
         if prefab_ui::auto_save_due(true, dirty, pointer_down, typing) {
             self.save_prefab();
         }
@@ -1912,13 +1925,13 @@ impl<A: EditorApp> Session<A> {
     /// Whether saving would change the file. Worked out from the text that
     /// would be written, so runtime-only objects and fields don't count, and
     /// only again when the scene changed.
-    fn dirty(&mut self, scene: &Option<Scene>, hash: Option<u64>) -> bool {
-        let (Some(scene), Some(hash)) = (scene, hash) else { return false };
-        match self.dirty_cache {
-            Some((seen, dirty)) if seen == hash => dirty,
+    fn dirty(&mut self, scene: &Option<Scene>) -> bool {
+        let Some(scene) = scene else { return false };
+        match &self.dirty_cache {
+            Some((seen, dirty)) if seen == scene => *dirty,
             _ => {
                 let dirty = Some(saved_text_hash(scene)) != self.saved;
-                self.dirty_cache = Some((hash, dirty));
+                self.dirty_cache = Some((scene.clone(), dirty));
                 dirty
             }
         }
@@ -2423,6 +2436,15 @@ impl<A: EditorApp> TabViewer for Viewer<'_, A> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        let _t = reign_profile::scope(match tab {
+            Tab::Scene => "editor: Scene tab",
+            Tab::Game => "editor: Game tab",
+            Tab::Hierarchy => "editor: Hierarchy tab",
+            Tab::Inspector => "editor: Inspector tab",
+            Tab::Project => "editor: Project tab",
+            Tab::Console => "editor: Console tab",
+            _ => "editor: other tabs",
+        });
         match tab {
             Tab::Scene => self.scene_view(ui),
             Tab::Game if self.prefab_mode.is_some() => {
@@ -3270,6 +3292,12 @@ mod view_scale_tests {
         // Ultrawide: the height fits 4x exactly, so the sides have bars
         // either way; it stays crisp.
         assert_eq!(game_view_scale((3440, 1440), true), (4, false));
+        assert_eq!(game_view_scale((2560, 1080), true), (3, false));
+        assert_eq!(game_view_scale((5120, 1440), true), (4, false));
+        // An ultrawide Game tab that no whole scale fits: the next one up,
+        // shrunk onto its height (1920x1080 into 1000 tall).
+        assert_eq!(game_view_scale((3000, 1000), true), (3, true));
+        assert_eq!(game_view_scale((3000, 1000), false), (2, false));
         // Smaller than the view: unchanged.
         assert_eq!(game_view_scale((300, 200), true), (1, false));
     }

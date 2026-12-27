@@ -789,6 +789,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1294,6 +1303,18 @@ dependencies = [
  "bytemuck",
  "serde",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "endi"
@@ -3284,6 +3305,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3550,6 +3583,7 @@ dependencies = [
  "reign_net",
  "reign_particles",
  "reign_physics",
+ "reign_profile",
  "reign_render",
  "reign_scene",
  "reign_ui",
@@ -3565,6 +3599,7 @@ dependencies = [
  "pollster 1.0.1",
  "reign_assets",
  "reign_core",
+ "reign_profile",
  "reign_render",
  "winit",
 ]
@@ -3601,6 +3636,7 @@ version = "0.3.0"
 dependencies = [
  "reign_assets",
  "reign_core",
+ "reign_profile",
  "reign_scene",
  "serde",
 ]
@@ -3652,6 +3688,7 @@ dependencies = [
  "reign_combat",
  "reign_core",
  "reign_particles",
+ "reign_profile",
  "reign_render",
  "reign_scene",
  "ron",
@@ -3704,6 +3741,7 @@ name = "reign_net"
 version = "0.3.0"
 dependencies = [
  "ggrs",
+ "postcard",
  "reign_core",
 ]
 
@@ -3726,6 +3764,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "reign_profile"
+version = "0.3.0"
+
+[[package]]
 name = "reign_render"
 version = "0.3.0"
 dependencies = [
@@ -3733,6 +3775,7 @@ dependencies = [
  "log",
  "pollster 1.0.1",
  "reign_assets",
+ "reign_profile",
  "wgpu",
 ]
 

@@ -71,8 +71,9 @@ pub trait Game: Clone + Hash + Sized + 'static {
 /// `start`. Part of the game's world, so it rolls back with it.
 #[derive(Clone, Debug, Default)]
 pub struct BehaviourState {
-    /// (type, object), sorted.
-    started: Vec<(&'static str, ObjectId)>,
+    /// (object, type), sorted: numbers first, as this is searched for every
+    /// Behaviour every tick and text is slow to compare.
+    started: Vec<(ObjectId, &'static str)>,
     /// The scene's revision when `start` last ran: nothing new since then
     /// means nothing to start. A cache, so not part of `Hash` or `Eq`.
     checked: Option<u64>,
@@ -94,7 +95,7 @@ impl std::hash::Hash for BehaviourState {
 
 impl BehaviourState {
     fn is_started(&self, name: &'static str, id: ObjectId) -> bool {
-        self.started.binary_search(&(name, id)).is_ok()
+        self.started.binary_search(&(id, name)).is_ok()
     }
 
     /// What carries over when objects are copied into a new scene: the
@@ -102,7 +103,7 @@ impl BehaviourState {
     /// were, so their `start` doesn't run again.
     pub fn carried(&self, pairs: &[(ObjectId, ObjectId)]) -> BehaviourState {
         let mut out = BehaviourState::default();
-        for &(name, id) in &self.started {
+        for &(id, name) in &self.started {
             if let Some(&(_, copy)) = pairs.iter().find(|(old, _)| *old == id) {
                 out.mark(name, copy);
             }
@@ -111,8 +112,8 @@ impl BehaviourState {
     }
 
     fn mark(&mut self, name: &'static str, id: ObjectId) {
-        if let Err(at) = self.started.binary_search(&(name, id)) {
-            self.started.insert(at, (name, id));
+        if let Err(at) = self.started.binary_search(&(id, name)) {
+            self.started.insert(at, (id, name));
         }
     }
 }
@@ -331,6 +332,7 @@ impl<G: Game> Behaviours<G> {
     /// this tick waits for its `start`, which runs before its first update.
     fn each(&self, ctx: &mut Ctx<'_, G>, what: fn(&Entry<G>) -> Call<'static, G::Message>) {
         for entry in &self.entries {
+            let _t = reign_profile::scope(entry.name);
             for id in (entry.ids)(ctx.game.scene()) {
                 if !ctx.game.behaviours().is_started(entry.name, id) {
                     continue;
@@ -364,7 +366,7 @@ impl<G: Game> Behaviours<G> {
         // ones are kept: start runs once per object, as in Unity).
         let mut started = std::mem::take(&mut state.started);
         let scene = ctx.game.scene();
-        started.retain(|(name, id)| {
+        started.retain(|(id, name)| {
             self.entries.iter().any(|e| e.name == *name && (e.has)(scene, *id))
         });
         ctx.game.behaviours().started = started;
@@ -597,6 +599,14 @@ impl<G: Game> Schedule<G> {
             current: None,
         };
         for stage in &self.stages {
+            let _t = reign_profile::scope(match stage {
+                Stage::Start => "tick: start",
+                Stage::Systems(_) => "tick: systems",
+                Stage::FixedUpdate => "tick: fixed_update",
+                Stage::Messages => "tick: messages",
+                Stage::LateUpdate => "tick: late_update",
+                Stage::Commands => "tick: commands",
+            });
             let flow = match stage {
                 Stage::Start => {
                     behaviours.start(&mut ctx);
@@ -605,6 +615,7 @@ impl<G: Game> Schedule<G> {
                 Stage::Systems(name) => {
                     let mut flow = Flow::Continue;
                     for system in self.systems.iter().filter(|s| s.stage == *name) {
+                        let _t = reign_profile::scope(system.name);
                         flow = (system.run)(&mut ctx);
                         if flow == Flow::EndTick {
                             break;

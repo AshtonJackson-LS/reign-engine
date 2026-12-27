@@ -421,7 +421,7 @@ pub fn check_settings(settings: Result<Settings, String>, db: &AssetDb, report: 
 }
 
 /// The project's `input.ron`: `None` if it has none, an error if it's wrong.
-fn input_map(db: &AssetDb) -> Result<InputMap, String> {
+pub(crate) fn input_map(db: &AssetDb) -> Result<InputMap, String> {
     match db.bytes_at(INPUT_FILE) {
         Ok(bytes) => InputMap::parse(&String::from_utf8_lossy(&bytes)),
         Err(_) => Ok(InputMap::default()),
@@ -596,6 +596,25 @@ pub fn parse_input(spec: &str, map: &InputMap) -> Result<Vec<Hold>, String> {
         holds.push(Hold { button: Button::ALL[index], from, to, look });
     }
     Ok(holds)
+}
+
+/// Presses what `holds` hold on tick `tick`.
+fn hold_at(holds: &[Hold], tick: u64, frame: &mut InputFrame) {
+    let (mut dx, mut dy) = (0, 0);
+    for hold in holds.iter().filter(|h| h.from <= tick && tick <= h.to) {
+        match hold.look {
+            Some((x, y)) => (dx, dy) = (dx + x, dy + y),
+            None => frame.set(hold.button, true),
+        }
+    }
+    frame.set_look(dx, dy);
+}
+
+/// The input `holds` make on tick `tick`.
+pub(crate) fn input_at(holds: &[Hold], tick: u64) -> InputFrame {
+    let mut frame = InputFrame::default();
+    hold_at(holds, tick, &mut frame);
+    frame
 }
 
 /// Where a `--click` points.
@@ -814,20 +833,6 @@ impl NetTest {
     }
 }
 
-/// The input of `seat` on `tick` from its held actions.
-fn held_frame(holds: &[Hold], tick: u64) -> InputFrame {
-    let mut frame = InputFrame::default();
-    let (mut dx, mut dy) = (0, 0);
-    for hold in holds.iter().filter(|h| h.from <= tick && tick <= h.to) {
-        match hold.look {
-            Some((x, y)) => (dx, dy) = (dx + x, dy + y),
-            None => frame.set(hold.button, true),
-        }
-    }
-    frame.set_look(dx, dy);
-    frame
-}
-
 /// Every object (or just the watched ones) as JSON: where it is in the
 /// world, and its components' values.
 fn snapshot(world: &mut World, watch: &[String]) -> Json {
@@ -940,16 +945,9 @@ fn simulate_world(
         } else if !sim.clicks.is_empty() {
             frame.set_pointer(pointer.pointer(&world.scene, screen, None, false, cells));
         }
-        let (mut dx, mut dy) = (0, 0);
-        for hold in sim.input.iter().filter(|h| h.from <= tick && tick <= h.to) {
-            match hold.look {
-                Some((x, y)) => (dx, dy) = (dx + x, dy + y),
-                None => frame.set(hold.button, true),
-            }
-        }
-        frame.set_look(dx, dy);
+        hold_at(&sim.input, tick, &mut frame);
         let mut frames = vec![frame];
-        frames.extend(sim.seats.iter().map(|holds| held_frame(holds, tick)));
+        frames.extend(sim.seats.iter().map(|holds| input_at(holds, tick)));
         let ticked =
             runtime::tick_seats(&mut world, &frames, &behaviours, &schedule, &registry, Some(db));
         for event in ticked {
@@ -1121,7 +1119,7 @@ fn net_test(
             let began = Instant::now();
             for peer in &mut peers {
                 let tick = peer.session.current_frame().max(0) as u64;
-                let played = peer.tick(held_frame(&holds[peer.seat], tick));
+                let played = peer.tick(input_at(&holds[peer.seat], tick));
                 if peer.seat == 0 {
                     events.extend(played.into_iter().map(|e| (tick, e)));
                 }
@@ -1236,7 +1234,7 @@ fn sync_test(
     for tick in 0..sim.ticks {
         for (seat, holds) in holds.iter().enumerate() {
             session
-                .add_local_input(seat, held_frame(holds, tick).pack())
+                .add_local_input(seat, input_at(holds, tick).pack())
                 .map_err(|e| e.to_string())?;
         }
         match session.advance_frame() {

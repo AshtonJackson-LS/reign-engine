@@ -2911,6 +2911,11 @@ impl MeshPass {
         }
     }
 
+    /// Whether a probe will be captured this frame.
+    pub fn will_capture(&self) -> bool {
+        self.probes.iter().flatten().any(|(probe, captured)| !captured || probe.realtime)
+    }
+
     /// Picks the probes to capture this frame (new, changed or realtime)
     /// and writes their faces' views. Before [`MeshPass::upload`].
     pub fn plan_captures(&mut self, queue: &wgpu::Queue) {

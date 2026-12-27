@@ -506,7 +506,9 @@ impl NavGrid {
             }
         };
         let mut points = vec![snap(a, from)];
-        points.extend(cells[1..cells.len().saturating_sub(1)].iter().map(|&k| self.point(k)));
+        // Nothing is between the ends when they're in one cell or two.
+        let between = cells.get(1..cells.len() - 1).unwrap_or_default();
+        points.extend(between.iter().map(|&k| self.point(k)));
         points.push(snap(b, to));
         Some(self.smooth(&points))
     }
@@ -604,13 +606,9 @@ fn key(scene: &Scene, id: ObjectId, s: &NavMeshSurface) -> BakeKey {
             && b.max.y >= lo.y
             && b.min.y <= hi.y + settings.height
     };
-    let solids = physics3d::solids(scene)
-        .into_iter()
-        .filter(|(oid, sh, layer, moves)| {
-            !moves && on(*layer) && !scene.has::<NavAgent3D>(*oid) && near(sh)
-        })
-        .map(|(_, sh, _, _)| sh)
-        .collect();
+    let solids = physics3d::still_solids(scene, |oid, layer, sh| {
+        on(layer) && !scene.has::<NavAgent3D>(oid) && near(sh)
+    });
     let fields = crate::terrain::colliders(scene)
         .into_iter()
         .filter(|(_, t, _)| on(t.layer))
@@ -851,17 +849,11 @@ pub fn tick(scene: &mut Scene) -> Vec<(ObjectId, &'static str)> {
             (id, physics3d::frame(scene, id).origin, r)
         })
         .collect();
-    // How far below each agent's origin its feet are.
-    let solids = physics3d::solids(scene);
+    let lowest: Vec<Option<P>> = ids.iter().map(|&id| physics3d::lowest(scene, id)).collect();
     let mut out = Vec::new();
-    for id in ids {
-        let origin = physics3d::frame(scene, id).origin;
-        let feet = solids
-            .iter()
-            .filter(|(oid, ..)| *oid == id)
-            .map(|(_, sh, ..)| sh.aabb().min.y - origin.y)
-            .min()
-            .unwrap_or(0);
+    for (id, lowest) in ids.into_iter().zip(lowest) {
+        // How far below its origin its feet are.
+        let feet = lowest.map_or(0, |y| y - physics3d::frame(scene, id).origin.y);
         step(scene, id, &grids, &others, feet, &mut out);
     }
     out

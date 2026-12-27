@@ -236,6 +236,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     target: Target,
+    /// Percent of the window's size the world is drawn at.
+    render_scale: u32,
     /// Indexed by [`Blend`].
     rect_pipelines: [wgpu::RenderPipeline; 2],
     rect_buffer: wgpu::Buffer,
@@ -568,6 +570,7 @@ impl Renderer {
             layer: Layer::World,
             offset: [0.0, 0.0],
             draw_scale: 1.0,
+            render_scale: 100,
             blend: Blend::Alpha,
             tex_layout,
             sampler,
@@ -622,7 +625,8 @@ impl Renderer {
     /// Resizes the HDR target to the output's whole-number view scale.
     fn fit_target(&mut self) {
         let (width, height) = self.output_size();
-        let scale = view_scale(width, height);
+        // Part of the window's size, rounded up to a whole-number scale.
+        let scale = (view_scale(width, height) * self.render_scale).div_ceil(100).max(1);
         if scale != self.target.scale {
             self.target = create_target(&self.device, scale);
             self.meshes.resize(&self.device, self.target.size());
@@ -636,6 +640,19 @@ impl Renderer {
                 &self.target.material,
                 self.target.size(),
             );
+        }
+    }
+
+    /// Draws the world at this percent of the window's size (25 to 100) and
+    /// enlarges it to fit; overlays and the UI stay sharp. Pixels are most of
+    /// a 3D frame's cost on the GPU, and 75 needs about half as many. The
+    /// target stays a whole multiple of the view, so it's rounded up: at 2560
+    /// by 1440, 75 is 1920 by 1080 and 50 is 1280 by 720.
+    pub fn set_render_scale(&mut self, percent: u32) {
+        let percent = percent.clamp(25, 100);
+        if self.render_scale != percent {
+            self.render_scale = percent;
+            self.fit_target();
         }
     }
 
@@ -1297,6 +1314,13 @@ impl Renderer {
         self.meshes.bounds(mesh)
     }
 
+    /// Whether anything in this sphere may show this frame other than by its
+    /// shadow: it's in the current 3D camera's view, or a reflection probe
+    /// is being captured. For leaving out whole groups of copies.
+    pub fn may_see(&self, centre: Vec3, radius: f32) -> bool {
+        mesh::sphere_in_view(&self.camera3d.0, centre, radius) || self.meshes.will_capture()
+    }
+
     pub fn submesh_count(&self, mesh: MeshId) -> usize {
         self.meshes.submesh_count(mesh)
     }
@@ -1594,12 +1618,16 @@ impl Renderer {
         };
         let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_frame(clear, &frame_view, (self.config.width, self.config.height));
+        let _t = reign_profile::scope("render: present");
         self.queue.present(frame);
     }
 
     /// The window's next texture, or `None` to skip this frame.
     fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+        let _t = reign_profile::scope("render: wait for a window image");
         let surface = self.surface.as_ref()?;
+        reign_profile::count("window width", f64::from(self.config.width));
+        reign_profile::count("window height", f64::from(self.config.height));
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1620,6 +1648,11 @@ impl Renderer {
     /// Draws the queued world, post chain and overlay into `view`, `size`
     /// pixels, letterboxed at a whole-number scale, and submits it.
     fn render_frame(&mut self, clear: Color, view: &wgpu::TextureView, size: (u32, u32)) {
+        if reign_profile::on() {
+            timing::watch(&self.device, &self.queue);
+        }
+        let encoding = reign_profile::scope("render: encode");
+        let uploading = reign_profile::scope("render: upload");
         self.mesh_stats = self.batches.iter().fold((0, 0), |(calls, n), b| match b {
             Batch::Meshes(d) => (calls + 1, n + (d.end - d.start) as usize),
             _ => (calls, n),
@@ -1677,6 +1710,7 @@ impl Renderer {
             .collect();
         self.meshes.plan_shadow_cache(&draws);
         self.meshes.upload(&self.device, &self.queue);
+        drop(uploading);
 
         let mut encoder = self
             .device
@@ -1819,7 +1853,14 @@ impl Renderer {
             }
         }
         let viewport = integer_viewport(size.0, size.1);
-        self.post.render(&self.device, &self.queue, &mut encoder, view, viewport);
+        self.post.render(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            view,
+            viewport,
+            self.target.size(),
+        );
         if !self.overlay.is_empty() {
             let mut pass = begin_pass(&mut encoder, view, None, "overlay pass");
             let (x, y, w, h) = viewport;
@@ -1832,7 +1873,12 @@ impl Renderer {
             self.draw_batches(&mut pass, &self.screen, true);
         }
         timing::resolve(&mut encoder);
-        self.queue.submit([encoder.finish()]);
+        drop(encoding);
+        {
+            let _t = reign_profile::scope("render: submit");
+            self.queue.submit([encoder.finish()]);
+        }
+        timing::submitted();
         self.clear_queue();
     }
 
@@ -2112,8 +2158,12 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("host frame") });
         let size = (self.config.width, self.config.height);
         let mut buffers = draw(&self.device, &self.queue, &mut encoder, &view, size);
-        buffers.push(encoder.finish());
-        self.queue.submit(buffers);
+        {
+            let _t = reign_profile::scope("render: submit");
+            buffers.push(encoder.finish());
+            self.queue.submit(buffers);
+        }
+        let _t = reign_profile::scope("render: present");
         self.queue.present(frame);
     }
 }
@@ -2558,6 +2608,43 @@ fn create_texture_binding(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The world is drawn smaller and fills the same window.
+    #[cfg(feature = "hooks")]
+    #[test]
+    fn render_scale_draws_a_smaller_world_into_the_same_window() {
+        let size = (VIEW_WIDTH * 4, VIEW_HEIGHT * 4);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut r = match pollster::block_on(Renderer::headless(size, format)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("No GPU adapter available ({e}): skipping the render scale test");
+                return;
+            }
+        };
+        let mut look = |percent| {
+            r.set_render_scale(percent);
+            // Half the view red, the other half as it's cleared.
+            let (w, h) = (VIEW_WIDTH as f32, VIEW_HEIGHT as f32);
+            r.rect(0.0, 0.0, w / 2.0, h, Color::rgb8(255, 0, 0));
+            r.present(Color::rgb8(0, 0, 255));
+            let pixels = r.read_offscreen().expect("headless");
+            let at = |x: u32, y: u32| {
+                let i = ((y * size.0 + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            };
+            let (x, y) = (size.0 / 4, size.1 / 2);
+            (r.target.size(), at(x, y), at(x * 3, y))
+        };
+        let (full, red, blue) = look(100);
+        assert_eq!(full, size);
+        assert!(red[0] > 200 && red[2] < 60 && blue[2] > 200 && blue[0] < 60, "{red:?} {blue:?}");
+        for (percent, scale) in [(75, 3), (65, 3), (50, 2), (25, 1), (1, 1)] {
+            let (target, r, b) = look(percent);
+            assert_eq!(target, (VIEW_WIDTH * scale, VIEW_HEIGHT * scale), "at {percent}%");
+            assert_eq!((r, b), (red, blue), "the picture at {percent}%");
+        }
+    }
 
     /// egui wants a texture of plain bytes, so the editor must be able to
     /// view the sRGB frame as non-sRGB without a validation error.

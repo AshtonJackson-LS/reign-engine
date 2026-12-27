@@ -520,7 +520,7 @@ impl Code {
             ui.colored_label(egui::Color32::LIGHT_RED, "Build failed: see Console");
         } else if self.relaunch == Some(Relaunch::Waiting) && self.mode != PlayMode::Edit {
             ui.weak("Scripts ready: Stop to reload");
-        } else if self.needs_build() && !self.cargo {
+        } else if !self.cargo && self.needs_build() {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
                 "This project has code, but Rust isn't installed",

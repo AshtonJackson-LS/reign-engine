@@ -90,6 +90,7 @@ reign-engine PROJECT --describe       # components, fields, inputs, tags, assets
 reign-engine PROJECT --check-code     # does the code compile?
 reign-engine PROJECT --simulate 240 --input "Right,Jump@30-45" --watch Player
 reign-engine PROJECT --simulate 240 --screenshot shot.png
+reign-engine PROJECT --play --profile frames.json --ticks 600-1800   # where each frame's time goes
 reign-engine PROJECT --spawn Coin --set "Coin.position=(120, 40)"
 reign-engine PROJECT --export OUT_DIR
 ```

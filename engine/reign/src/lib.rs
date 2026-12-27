@@ -18,6 +18,7 @@
 //! | [`audio`] | `reign_audio` | PCM playback, spatial mixing and buses. |
 //! | [`net`] | `reign_net` | Rollback netcode over the deterministic simulation. |
 //! | [`assets`] | `reign_assets` | Asset decoding (PNG). |
+//! | [`profile`] | `reign_profile` | Where a frame's time goes: named scopes for `--profile`. |
 //! | [`scene`] | `reign_scene` | Game objects, components, reflection and scene files. |
 //! | [`behaviour`] | `reign_behaviour` | Behaviours: per-object scripts run in fixed stages, with messages. |
 //! | [`app`] | `reign_app` | Window, event loop, fixed-tick loop and gamepads. Re-exports `winit` and `gilrs`. |
@@ -35,6 +36,7 @@ pub use reign_foliage as foliage;
 pub use reign_net as net;
 pub use reign_particles as particles;
 pub use reign_physics as physics;
+pub use reign_profile as profile;
 pub use reign_render as render;
 pub use reign_scene as scene;
 pub use reign_ui as ui;

@@ -33,6 +33,7 @@ mod code;
 mod components;
 pub mod daynight;
 pub mod decal;
+pub mod display;
 mod editor;
 mod exe_icon;
 mod export;
@@ -43,7 +44,8 @@ mod font;
 mod gizmos;
 pub mod headless;
 pub mod icon;
-mod input;
+pub mod input;
+mod live;
 mod lod;
 pub mod navmesh;
 pub mod net;
@@ -76,7 +78,7 @@ use std::time::Duration;
 
 use reign::app::AppConfig;
 use reign::assets::AssetDb;
-use reign::editor::{EditorConfig, init_logger, run_editor};
+use reign::editor::{EditorConfig, StartOptions, init_logger, run_editor_with};
 
 pub use audio3d::{AudioListener3D, AudioSource3D, Rolloff};
 pub use clouds::Clouds;
@@ -90,6 +92,7 @@ pub use fog3d::{FogVolume3D, VolumetricQuality};
 pub use foliage::Foliage;
 pub use foliage2d::Foliage2D;
 pub use navmesh::{NavAgent3D, NavMeshSurface, NavStatus};
+pub use net::NetTransport;
 pub use ocean::{Buoyancy3D, Ocean3D};
 pub use ocean_spray::OceanSpray;
 pub use particles3d::ParticleSystem3D;
@@ -155,7 +158,8 @@ pub mod prelude {
     pub use crate::{NavAgent3D, NavMeshSurface, NavStatus};
 }
 
-const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--exit-after SECONDS]
+const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [--fullscreen] [--exit-after SECONDS]
+                                  [--profile FILE] [--ticks FROM-TO] [--input SPEC] [--no-vsync]
        reign-engine [PROJECT_DIR] --export OUT_DIR
        reign-engine [PROJECT_DIR] --check
        reign-engine [PROJECT_DIR] --describe
@@ -168,6 +172,11 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
        reign-engine [PROJECT_DIR] --screenshot FILE [--scene ASSET_PATH] [--size WIDTHxHEIGHT]
        reign-engine [PROJECT_DIR] --new-scene ASSET_PATH
        reign-engine [PROJECT_DIR] [--scene ASSET_PATH] (--spawn NAME | --set TARGET=VALUE | --remove TARGET)... [--dry-run]
+  --play      start in Play; --fullscreen with the Game view over the whole screen, as F11 does
+  --profile   write where each frame's time went to FILE, as JSON: ticks, scripts, drawing, waiting,
+              the editor and the GPU's passes (with --play, or on the game itself)
+  --ticks     play the first FROM ticks at once, then quit after tick TO; --input works here too
+  --no-vsync  don't wait for the display, to see what a frame costs
   --check     load every scene and prefab; print problems as JSON (exit 1 on errors)
   --check-code compile the project's code (cargo check); print errors and warnings with file and
               line as JSON (exit 1 if it doesn't compile)
@@ -193,7 +202,7 @@ const USAGE: &str = "usage: reign-engine [PROJECT_DIR] [--scene FILE] [--play] [
   --screenshot draw the last tick (or, without --simulate, the scene as it starts) into a PNG,
               as the game's window shows it
   --size      the screenshot's (and --click's screen's) size in pixels (default: the game window's,
-              from Project Settings)
+              from Project Settings); without a command, the editor window's
   --bench     draw the last tick FRAMES times on the GPU; print frame times and draw-call counts
   --spawn     add an object called NAME to the scene
   --set       set a field: Object.Component.field=value, or Object.position / name / tag / active /
@@ -215,6 +224,8 @@ pub fn run(scripts: Scripts) {
     let mut project_dir = None;
     let mut scene = None;
     let mut start_playing = false;
+    let mut fullscreen = false;
+    let mut live = live::Live::default();
     let mut exit_after = None;
     let mut export_to = None;
     let mut headless = None;
@@ -226,7 +237,15 @@ pub fn run(scripts: Scripts) {
     let (mut edits, mut dry_run) = (Vec::new(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(taken) = live.flag(&arg, || args.next()) {
+            if let Err(e) = taken {
+                eprintln!("{e}\n{USAGE}");
+                std::process::exit(2);
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--fullscreen" => fullscreen = true,
             "--play" => start_playing = true,
             "--scene" => {
                 let Some(path) = args.next() else {
@@ -525,7 +544,17 @@ pub fn run(scripts: Scripts) {
         ..config.app
     };
     config.start_playing = start_playing;
-    run_editor(config, move |_ctx| ReignEngine::new(project, scripts, scene));
+    config.app.fullscreen = fullscreen;
+    if let Some(size) = shot_size {
+        config.app.size = size;
+    }
+    let options = StartOptions { game_fullscreen: fullscreen, no_vsync: live.no_vsync };
+    live.input = sim_input;
+    if let Err(e) = live.begin(DB.get()) {
+        eprintln!("{e}\n{USAGE}");
+        std::process::exit(2);
+    }
+    run_editor_with(config, options, move |_ctx| ReignEngine::new(project, scripts, scene));
 }
 
 /// A headless command named on the command line.

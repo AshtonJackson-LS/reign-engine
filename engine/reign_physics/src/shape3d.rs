@@ -724,6 +724,18 @@ pub struct Heightfield {
     /// Each point's height above `origin.y`, a row of x at a time: point
     /// `(i, j)` (i along x, j along z) is at `j * (cells + 1) + i`.
     pub heights: Vec<P>,
+    /// The lowest and highest of `heights`. Kept, as every ray and moving
+    /// body asks for the bounds each tick.
+    range: (P, P),
+}
+
+impl Heightfield {
+    /// `heights` is `(cells + 1) * (cells + 1)` long.
+    pub fn new(origin: P3, cell: (P, P), cells: usize, heights: Vec<P>) -> Heightfield {
+        let lo = heights.iter().copied().min().unwrap_or(0);
+        let hi = heights.iter().copied().max().unwrap_or(0);
+        Heightfield { origin, cell, cells, heights, range: (lo, hi) }
+    }
 }
 
 /// One of a heightfield's triangles: its corners, wound so the normal
@@ -752,8 +764,7 @@ impl Heightfield {
     }
 
     pub fn aabb(&self) -> Aabb3 {
-        let lo = self.heights.iter().copied().min().unwrap_or(0);
-        let hi = self.heights.iter().copied().max().unwrap_or(0);
+        let (lo, hi) = self.range;
         let n = self.cells as P;
         Aabb3 {
             min: P3::new(self.origin.x, self.origin.y + lo, self.origin.z),
@@ -1074,6 +1085,14 @@ mod tests {
     }
 
     #[test]
+    fn a_heightfields_bounds_are_its_lowest_and_highest_points() {
+        let mut heights = vec![ONE; 9];
+        (heights[2], heights[7]) = (-3 * ONE, 5 * ONE);
+        let f = Heightfield::new(P3::units(10, 1, 0), (ONE, 2 * ONE), 2, heights);
+        assert_eq!(f.aabb(), Aabb3 { min: P3::units(10, -2, 0), max: P3::units(12, 6, 4) });
+    }
+
+    #[test]
     fn spheres_overlap_along_their_centres() {
         let t = touch(&ball(0, 0, 0, ONE), &ball(1, 0, 0, ONE), 0).unwrap();
         assert_eq!(t, Touch { normal: P3::X, depth: ONE });
@@ -1250,7 +1269,7 @@ mod heightfield_tests {
     /// A 4 x 4 grid of 1-unit cells rising one unit per cell along x.
     fn ramp() -> Heightfield {
         let heights = (0..25).map(|k| (k % 5) as P * ONE).collect();
-        Heightfield { origin: P3::ZERO, cell: (ONE, ONE), cells: 4, heights }
+        Heightfield::new(P3::ZERO, (ONE, ONE), 4, heights)
     }
 
     #[test]
