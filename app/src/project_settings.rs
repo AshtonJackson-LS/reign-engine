@@ -196,6 +196,10 @@ impl ProjectSettings {
         self.saved.take()
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Draws the dialog while it is open. `scenes` are the project's scene
     /// paths.
     pub fn dialog(&mut self, ctx: &egui::Context, root: &Path, scenes: &[String]) {

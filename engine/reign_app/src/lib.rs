@@ -352,6 +352,8 @@ impl<A: App> Running<A> {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        reign_profile::frame();
+        let _t = reign_profile::scope("frame");
         let now = Instant::now();
         let elapsed = now - self.last_frame;
         let dt = elapsed.as_secs_f32().min(0.1);
@@ -361,6 +363,7 @@ impl<A: App> Running<A> {
 
         let (app, mut ctx) = self.ctx(event_loop);
         app.update(&mut ctx, &frame);
+        reign_profile::count("ticks", f64::from(ticks));
         for index in 0..ticks {
             let mut tick = TickCtx { pads: &self.pads, event_loop, index, count: ticks };
             self.app.tick(&mut tick);

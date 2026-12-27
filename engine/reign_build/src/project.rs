@@ -69,7 +69,7 @@ impl EngineSource {
 /// where each lives there. A new project uses the first three; a hand-made
 /// one (like Exreign) may name any of them. Kept in step with the
 /// workspace's members by a test.
-const ENGINE_CRATES: [(&str, &str); 19] = [
+const ENGINE_CRATES: [(&str, &str); 20] = [
     ("reign_engine", "app"),
     ("reign", "engine/reign"),
     ("reign_build", "engine/reign_build"),
@@ -84,6 +84,7 @@ const ENGINE_CRATES: [(&str, &str); 19] = [
     ("reign_net", "engine/reign_net"),
     ("reign_particles", "engine/reign_particles"),
     ("reign_physics", "engine/reign_physics"),
+    ("reign_profile", "engine/reign_profile"),
     ("reign_render", "engine/reign_render"),
     ("reign_scene", "engine/reign_scene"),
     ("reign_ui", "engine/reign_ui"),

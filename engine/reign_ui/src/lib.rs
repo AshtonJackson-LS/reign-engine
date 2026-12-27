@@ -6,7 +6,8 @@
 //! - [`Anchors`] places a rectangle inside its parent as Unity's
 //!   RectTransform does: anchors, pivot, position and size.
 //! - [`scale_with_screen`] is a canvas's scale for a screen size, from a
-//!   reference resolution.
+//!   reference resolution; [`scale_with_screen_fit`] also keeps the whole
+//!   reference on screens of another shape, such as ultrawides.
 //! - [`row`], [`column`] and [`grid`] place children as layout groups do.
 //! - [`nearest`] picks what keyboard or pad navigation moves to.
 //! - [`nine_slice`] cuts an image into the nine pieces that stretch a
@@ -258,10 +259,27 @@ pub fn scale_with_screen(
     match_height: u8,
     pixel_perfect: bool,
 ) -> Fx {
+    scale_with_screen_fit(reference, screen, match_height, false, pixel_perfect)
+}
+
+/// [`scale_with_screen`], and with `fit`, never so big that the whole
+/// `reference` no longer fits on the screen: on a screen of another shape
+/// (an ultrawide 21:9 or 32:9, a 4:3) the blend would otherwise push the
+/// short side's edges off it, so a panel designed to fit the reference's
+/// height runs off the top and bottom. On a screen of the reference's
+/// shape it changes nothing.
+pub fn scale_with_screen_fit(
+    reference: [u16; 2],
+    screen: (Fx, Fx),
+    match_height: u8,
+    fit: bool,
+    pixel_perfect: bool,
+) -> Fx {
     let [rw, rh] = reference.map(|v| Fx::from_px(i32::from(v.max(1))));
     let (sw, sh) = (div(screen.0, rw), div(screen.1, rh));
     let m = ratio(i32::from(match_height.min(100)), 100);
     let s = sw + (sh - sw) * m;
+    let s = if fit { s.min(sw).min(sh) } else { s };
     let s = if pixel_perfect && s >= Fx::ONE { Fx::from_px(s.floor_px()) } else { s };
     s.max(Fx::from_subpx(0, 16))
 }
@@ -360,9 +378,10 @@ pub enum Dir {
 /// those whose centre lies that way, the nearest, distance straight along
 /// counting once and off to the side twice. Candidates in line come first
 /// (overlapping `from` across the direction: beside it for Left and Right,
-/// above or below it for Up and Down), then those within 45 degrees, so a
-/// wide box above never beats the one beside. `None` when nothing lies
-/// that way; ties go to the earlier.
+/// above or below it for Up and Down), nearest first however far to the
+/// side their centres are; then those within 45 degrees, so a wide box
+/// above never beats the one beside. `None` when nothing lies that way;
+/// ties go to the earlier.
 pub fn nearest<K: Copy>(
     from: Rect,
     candidates: impl IntoIterator<Item = (K, Rect)>,
@@ -384,7 +403,10 @@ pub fn nearest<K: Copy>(
             Dir::Up | Dir::Down => rect.x < from.right() && from.x < rect.right(),
             Dir::Left | Dir::Right => rect.y < from.bottom() && from.y < rect.bottom(),
         };
-        let rank = (!in_line, side > along, along + 2 * side);
+        // In line, the nearest wins even off to the side: a tab over the
+        // right end of a list goes down to its first row, not the first row
+        // inside the cone.
+        let rank = (!in_line, !in_line && side > along, along + 2 * side);
         if along > 0 && best.is_none_or(|(b, _)| rank < b) {
             best = Some((rank, key));
         }
@@ -479,6 +501,40 @@ mod tests {
     }
 
     #[test]
+    fn fitting_keeps_the_reference_on_ultrawide_and_narrow_screens() {
+        let fit = |w, h, m, pp| scale_with_screen_fit([640, 360], (px(w), px(h)), m, true, pp);
+        let blend = |w, h, m, pp| scale_with_screen([640, 360], (px(w), px(h)), m, pp);
+        // 16:9 screens: fitting changes nothing.
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for m in [0, 50, 100] {
+                assert_eq!(fit(w, h, m, true), blend(w, h, m, true), "{w}x{h} at {m}");
+            }
+        }
+        // 32:9 (5120x1440): the half-and-half blend is 6, which leaves only
+        // 240 canvas pixels of height; fitting holds it to the height's 4.
+        assert_eq!(blend(5120, 1440, 50, true), px(6));
+        assert_eq!(fit(5120, 1440, 50, true), px(4));
+        assert_eq!(fit(5120, 1440, 0, false), px(4));
+        // 21:9: 3440x1440 by height is 4 (860x360 canvas pixels), and
+        // 2560x1080 is 3 (853x360) whether pixel perfect or not.
+        assert_eq!(fit(3440, 1440, 50, false), px(4));
+        assert_eq!(fit(3440, 1440, 50, true), px(4));
+        assert_eq!(fit(2560, 1080, 50, false), px(3));
+        // 4:3 and 16:10: the width holds it instead.
+        assert_eq!(fit(1600, 1200, 50, true), px(2));
+        assert_eq!(fit(1920, 1200, 100, false), px(3));
+        // Every match keeps the whole reference on screen.
+        for (w, h) in [(2560, 1080), (3440, 1440), (5120, 1440), (1024, 768), (1080, 1920)] {
+            for m in [0, 25, 50, 75, 100] {
+                for pp in [false, true] {
+                    let s = fit(w, h, m, pp);
+                    assert!(px(640) * s <= px(w) && px(360) * s <= px(h), "{w}x{h} m{m} {pp}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rows_columns_and_grids_place_children() {
         let sizes = [FxVec2::from_px(20, 10), FxVec2::from_px(30, 10)];
         let stack = Stack { spacing: px(5), align: Align::Center, ..Stack::default() };
@@ -525,6 +581,11 @@ mod tests {
         let above = Rect::px(60, -40, 200, 34);
         assert_eq!(nearest(from, [(0, beside), (9, above)], Dir::Left), Some(0));
         assert_eq!(nearest(from, [(0, beside), (9, above)], Dir::Up), Some(9));
+        // A tab above the right end of a column of rows goes down to the
+        // first row, though its centre is well off to the side.
+        let tab = Rect::px(180, 0, 90, 18);
+        let rows = (0..4).map(|i| (i, Rect::px(100, 30 + 20 * i, 120, 10)));
+        assert_eq!(nearest(tab, rows, Dir::Down), Some(0));
         assert_eq!(topmost(all(), FxVec2::from_px(55, 55)), Some(4));
         assert_eq!(topmost(all(), FxVec2::from_px(45, 5)), None, "in the gap");
     }

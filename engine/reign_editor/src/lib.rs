@@ -549,6 +549,16 @@ pub struct EditorConfig {
     pub start_playing: bool,
 }
 
+/// More about how the editor starts, for measuring it: see
+/// [`run_editor_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartOptions {
+    /// Start with the Game view over the whole screen, as F11 does.
+    pub game_fullscreen: bool,
+    /// Don't wait for the display between frames.
+    pub no_vsync: bool,
+}
+
 impl Default for EditorConfig {
     fn default() -> Self {
         EditorConfig {
@@ -570,7 +580,18 @@ where
     A: EditorApp,
     F: FnOnce(&mut Ctx) -> A,
 {
-    shell::run(config, make);
+    run_editor_with(config, StartOptions::default(), make);
+}
+
+/// [`run_editor`] with more [`StartOptions`]. They're not in
+/// [`EditorConfig`] because games with their own editor write that out field
+/// by field: another field there stops them compiling.
+pub fn run_editor_with<A, F>(config: EditorConfig, options: StartOptions, make: F)
+where
+    A: EditorApp,
+    F: FnOnce(&mut Ctx) -> A,
+{
+    shell::run(config, options, make);
 }
 
 /// The process's arguments for a game's own flags: everything after the

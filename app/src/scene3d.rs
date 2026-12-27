@@ -956,6 +956,10 @@ pub struct Camera3D {
     /// Draws meshes at the world's own resolution, one texel per world
     /// pixel, so 3D sits with 1x pixel art. Not antialiased.
     pub pixelated: bool,
+    /// Draws the world at this percent of the window's size and enlarges it
+    /// to fit, which is faster; the UI stays sharp.
+    #[reflect(range(25, 100))]
+    pub render_scale: i32,
 }
 
 impl Default for Camera3D {
@@ -970,6 +974,7 @@ impl Default for Camera3D {
             far: Fx::from_px(500),
             antialiasing: true,
             pixelated: false,
+            render_scale: 100,
         }
     }
 }
@@ -1084,14 +1089,16 @@ pub fn object_camera(scene: &Scene, id: ObjectId, camera: &Camera3D) -> RenderCa
     }
 }
 
-/// How meshes are drawn: (antialiased, pixelated), from the scene's
-/// highest-priority [`Camera3D`], or the defaults.
-pub fn scene_quality(scene: &Scene) -> (bool, bool) {
+/// How meshes are drawn: (antialiased, pixelated, render scale), from the
+/// scene's highest-priority [`Camera3D`], or the defaults.
+pub fn scene_quality(scene: &Scene) -> (bool, bool, u32) {
     scene
         .iter::<Camera3D>()
         .filter(|(id, _)| crate::seat::is_local_view(scene, *id))
         .min_by_key(|(id, c)| (std::cmp::Reverse(c.priority), *id))
-        .map_or((true, false), |(_, c)| (c.antialiasing, c.pixelated))
+        .map_or((true, false, 100), |(_, c)| {
+            (c.antialiasing, c.pixelated, c.render_scale.clamp(25, 100) as u32)
+        })
 }
 
 /// The light meshes are shaded by: the scene's first [`DirectionalLight`],

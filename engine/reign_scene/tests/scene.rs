@@ -329,3 +329,58 @@ fn querying_absent_stores_preserves_hash_and_equality() {
 fn split_query_refuses_aliasing() {
     Scene::new().query_mut::<(Health, Speed, Health)>();
 }
+
+#[test]
+fn stamps_show_which_objects_were_written() {
+    let mut scene = Scene::new();
+    let a = scene.spawn("a");
+    let b = scene.spawn_child(a, "b");
+    let (before, newest) = (scene.object_stamps().to_vec(), scene.objects_stamp());
+    let copy = scene.clone();
+    let moved = |scene: &Scene| -> Vec<bool> {
+        scene.object_stamps().iter().zip(&before).map(|(x, y)| x != y).collect()
+    };
+    assert_eq!(moved(&scene), [false, false]);
+    scene.object_mut(b).unwrap().name = "c".into();
+    assert_eq!(moved(&scene), [false, true]);
+    assert_ne!(scene.objects_stamp(), newest);
+    assert_eq!(copy.objects_stamp(), newest, "a clone keeps its own");
+    scene.despawn(b);
+    assert_eq!(moved(&scene), [true, true], "a parent loses a child");
+    assert_eq!((copy.len(), scene.len()), (2, 1));
+}
+
+#[test]
+fn changes_names_the_objects_whose_component_was_written() {
+    let mut scene = Scene::new();
+    let ids: Vec<ObjectId> = (0..5).map(|_| scene.spawn("x")).collect();
+    let mut seen = Default::default();
+    let mut look = |scene: &Scene| {
+        let mut out = Vec::new();
+        let members = scene.changes::<Health>(&mut seen, |id| out.push(id));
+        (members, out)
+    };
+    assert_eq!(look(&scene), (false, vec![]));
+    for id in [ids[3], ids[1], ids[0]] {
+        scene.insert(id, Health { hp: 1 });
+    }
+    assert_eq!(look(&scene), (true, vec![ids[0], ids[1], ids[3]]));
+    assert_eq!(look(&scene), (false, vec![]));
+    let snapshot = scene.clone();
+    scene.get_mut::<Health>(ids[1]).unwrap().hp = 2;
+    assert_eq!(look(&scene), (false, vec![ids[1]]));
+    scene.component_mut(ids[3], "Health").unwrap();
+    assert_eq!(look(&scene), (false, vec![ids[3]]));
+    scene.insert(ids[0], Health { hp: 3 });
+    assert_eq!(look(&scene), (false, vec![ids[0]]), "replacing one writes it");
+    scene.remove::<Health>(ids[0]);
+    scene.insert(ids[4], Health { hp: 9 });
+    assert_eq!(look(&scene), (true, vec![ids[0], ids[4]]));
+    // Rolled back: everything written since is different again.
+    assert_eq!(look(&snapshot), (true, vec![ids[0], ids[1], ids[3], ids[4]]));
+    scene.iter_mut::<Health>().for_each(drop);
+    assert_eq!(look(&scene).1.len(), 4);
+    scene.query_mut::<(Health, Speed)>();
+    assert_eq!(look(&scene), (false, vec![ids[1], ids[3], ids[4]]));
+    assert_eq!(scene.ids_with::<Health>().collect::<Vec<_>>(), [ids[1], ids[3], ids[4]]);
+}

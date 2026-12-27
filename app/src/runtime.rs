@@ -29,11 +29,14 @@ pub struct Scripts {
     pub register: fn(&mut ComponentRegistry),
     /// Registers the project's Behaviours.
     pub behaviours: fn(&mut Behaviours<World>),
+    /// How an online game reaches peers that aren't UDP addresses: the
+    /// project's [`crate::NetTransport`], if it has one.
+    pub transport: Option<crate::net::Connect>,
 }
 
 impl Scripts {
     pub const fn none() -> Self {
-        Scripts { project: None, register: |_| {}, behaviours: |_| {} }
+        Scripts { project: None, register: |_| {}, behaviours: |_| {}, transport: None }
     }
 }
 
@@ -394,6 +397,11 @@ impl World {
         &self.ui
     }
 
+    /// The next tick's number: how many have run.
+    pub(crate) fn now(&self) -> u64 {
+        self.tick
+    }
+
     /// Whether a script locked the cursor with `ctx.lock_cursor`.
     pub fn cursor_locked(&self) -> bool {
         self.cursor_locked
@@ -680,13 +688,22 @@ pub fn tick_seats(
     world.use_registry(registry);
     let mut events = world.step_seats_with(inputs, behaviours, schedule, assets);
     if let Some(path) = world.take_scene_request() {
+        let started = std::time::Instant::now();
+        let mut ready = false;
         let loaded = match assets {
-            Some(db) => crate::player::load_scene(db, registry, &path),
+            Some(db) => match take_ready_scene(&path) {
+                Some(scene) => {
+                    ready = true;
+                    Ok(scene)
+                }
+                None => crate::player::load_scene(db, registry, &path),
+            },
             None => Err("the project's assets aren't loaded".to_owned()),
         };
         match loaded {
             Ok(scene) => {
-                log::info!("entering {path}");
+                let how = if ready { "read ahead" } else { "read now" };
+                log::info!("entering {path} ({how}, {} ms)", started.elapsed().as_millis());
                 let ui = (world.ui.events.iter())
                     .map(|(from, m, v)| {
                         (world.scene.name(*from).unwrap_or("?").to_owned(), m.clone(), *v)
@@ -694,6 +711,14 @@ pub fn tick_seats(
                     .collect();
                 world.enter(scene);
                 events.push(Event::SceneEntered { path, ui });
+                // The new scene's objects start now, with a paused tick (UI
+                // and `late_update` too, nothing moving), not at the top of
+                // the next tick: the frame drawn in between would show them
+                // as saved, before any `start` had put them right (a player
+                // carried in through a door, a menu not yet hidden).
+                let started = paused_schedule().run(behaviours, world, assets);
+                events.extend(started);
+                crate::components::update_cameras(&mut world.scene);
             }
             Err(e) => log::error!("load_scene({path:?}): {e}"),
         }
@@ -1042,6 +1067,24 @@ pub trait CtxExt {
     /// now; its Behaviours `start` before their first update. `None` (and a
     /// warning) if there's no prefab at that path.
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId>;
+    /// Loads a prefab and the models, materials and textures it draws with
+    /// (nested prefabs included), so its first [`spawn`](Self::spawn)
+    /// doesn't stall a tick decoding them: call it from `start` for what a
+    /// level will spawn later (enemies, gibs, effects). Only the asset cache
+    /// changes, never the world, so it's safe online and in replays.
+    fn preload(&mut self, path: &str);
+    /// Gets a scene ready ahead of [`load_scene`](Self::load_scene): reads
+    /// and stamps it, and decodes every model, material and texture it
+    /// draws with, on a thread of its own in the game's window (here and
+    /// now elsewhere), so walking into it later is a quick swap rather than
+    /// a stall. Call it when the way out opens. Only caches change, never
+    /// the world, so it's safe online and in replays.
+    fn preload_scene(&mut self, path: &str);
+    /// Whether a scene [`preload_scene`](Self::preload_scene) was asked for
+    /// is read and decoded, so [`load_scene`](Self::load_scene) would be a
+    /// quick swap: an elevator can ride until it is. It depends on this
+    /// machine's speed, so don't let it decide anything with several seats.
+    fn scene_ready(&self, path: &str) -> bool;
     /// Turns an object (and everything under it) on or off, like its
     /// `active` box: a menu panel, a pickup.
     fn set_active(&mut self, id: ObjectId, active: bool);
@@ -1627,6 +1670,66 @@ impl CtxExt for Ctx<'_> {
         }
     }
 
+    fn preload(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
+            warn_once(format!("ctx.preload: no prefab at {path:?}"));
+            return;
+        };
+        let Some(prefabs) = self.game.prefabs.0.clone() else { return };
+        match prefabs.with(db).template(Handle::new(guid)) {
+            Ok(template) => preload_scene_assets(db, &template.scene),
+            Err(e) => warn_once(format!("ctx.preload({path:?}): {e}")),
+        }
+    }
+
+    fn preload_scene(&mut self, path: &str) {
+        let Some(db) = self.assets() else { return };
+        let Some(registry) = self.game.prefabs.0.as_ref().map(|p| p.registry().clone()) else {
+            return;
+        };
+        if db.guid(path).is_none_or(|g| db.kind(g) != Some(AssetKind::Scene)) {
+            warn_once(format!("ctx.preload_scene: no scene at {path:?}"));
+            return;
+        }
+        {
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            if ready.iter().any(|(p, _)| p == path) {
+                return;
+            }
+            // Claimed now (with no scene yet), so it's only read once.
+            ready.push((path.to_owned(), None));
+        }
+        let path = path.to_owned();
+        let work = move |db: &AssetDb| {
+            let scene = crate::player::load_scene(db, &registry, &path);
+            if let Ok(scene) = &scene {
+                preload_scene_assets(db, scene);
+            }
+            let mut ready = READY_SCENES.lock().expect("ready scenes");
+            match (scene, ready.iter_mut().find(|(p, _)| *p == path)) {
+                (Ok(scene), Some(slot)) => slot.1 = Some(scene),
+                (Err(e), _) => {
+                    log::warn!("ctx.preload_scene({path:?}): {e}");
+                    ready.retain(|(p, _)| *p != path);
+                }
+                _ => {}
+            }
+        };
+        // The game's window holds the database for the whole run, so a
+        // thread can borrow it; anywhere else it's done here and now.
+        match crate::DB.get().filter(|d| std::ptr::eq(*d, db)) {
+            Some(db) => {
+                std::thread::spawn(move || work(db));
+            }
+            None => work(db),
+        }
+    }
+
+    fn scene_ready(&self, path: &str) -> bool {
+        READY_SCENES.lock().expect("ready scenes").iter().any(|(p, s)| p == path && s.is_some())
+    }
+
     fn spawn(&mut self, path: &str, at: FxVec2) -> Option<ObjectId> {
         let db = self.assets()?;
         let Some(guid) = db.guid(path).filter(|g| db.kind(*g) == Some(AssetKind::Prefab)) else {
@@ -1992,6 +2095,9 @@ impl Keyboard {
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed && !event.repeat {
+                    crate::input::hear_key(code);
+                }
                 match event.state {
                     ElementState::Pressed if !self.held.contains(&code) => self.held.push(code),
                     ElementState::Released => self.held.retain(|k| *k != code),
@@ -1999,7 +2105,10 @@ impl Keyboard {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed if !self.mouse.contains(button) => self.mouse.push(*button),
+                ElementState::Pressed if !self.mouse.contains(button) => {
+                    crate::input::hear_mouse(*button);
+                    self.mouse.push(*button)
+                }
                 ElementState::Released => self.mouse.retain(|b| b != button),
                 _ => {}
             },
@@ -2026,7 +2135,9 @@ impl Keyboard {
     /// the cursor is over and whether the left button is held. While the
     /// pointer is on UI, the mouse buttons don't press the game's actions.
     pub fn frame_with_ui(&mut self, pads: Option<&reign::app::Pads>, scene: &Scene) -> InputFrame {
-        let down = self.mouse.contains(&MouseButton::Left);
+        // Binding a mouse button mustn't also click the screen under it.
+        let quiet = crate::input::quiet(&self.held, &self.mouse, pads);
+        let down = !quiet && self.mouse.contains(&MouseButton::Left);
         let pointer = self.pointer.pointer(
             scene,
             self.screen,
@@ -2073,4 +2184,58 @@ impl Keyboard {
 #[cfg(test)]
 pub fn touching_for_tests(world: &World, id: ObjectId) -> Vec<ObjectId> {
     world.touching(id)
+}
+
+/// Decodes (in parallel) every model, material and texture `scene`'s mesh
+/// renderers and 3D particle systems use, into the asset cache.
+/// Scenes [`Ctx::preload_scene`] has read (or is reading: `None`), by path.
+static READY_SCENES: std::sync::Mutex<Vec<(String, Option<Scene>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A scene [`Ctx::preload_scene`] finished reading, taken out; `None` if it
+/// isn't ready (then it's read now, as before). Any other ready scene is
+/// dropped: a scene is only kept ready until the next load.
+fn take_ready_scene(path: &str) -> Option<Scene> {
+    let mut ready = READY_SCENES.lock().expect("ready scenes");
+    let found = ready.iter().position(|(p, s)| p == path && s.is_some());
+    let scene = found.and_then(|i| ready.swap_remove(i).1);
+    ready.retain(|(_, s)| s.is_none());
+    scene
+}
+
+fn preload_scene_assets(db: &AssetDb, scene: &Scene) {
+    use reign::assets::{Material, Texture};
+    let mut meshes = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures: Vec<Handle<Texture>> = Vec::new();
+    for (_, m) in scene.iter::<crate::scene3d::MeshRenderer>() {
+        meshes.push(m.mesh);
+        materials.push(m.material);
+        materials.extend(m.materials.iter().copied());
+    }
+    for (_, p) in scene.iter::<crate::particles3d::ParticleSystem3D>() {
+        textures.push(p.texture);
+    }
+    db.preload(meshes.iter().copied());
+    db.preload(materials.iter().copied());
+    let mut maps = |m: &Material| {
+        textures.extend([
+            m.base_map,
+            m.emission_map,
+            m.normal_map,
+            m.metallic_map,
+            m.occlusion_map,
+        ]);
+    };
+    for h in materials.iter().filter(|h| !h.is_none()) {
+        if let Ok(m) = db.load(*h) {
+            maps(&m);
+        }
+    }
+    for h in meshes.iter().filter(|h| !h.is_none()) {
+        if let Ok(mesh) = db.load(*h) {
+            mesh.materials.iter().for_each(&mut maps);
+        }
+    }
+    db.preload(textures);
 }

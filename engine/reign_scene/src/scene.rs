@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use reign_core::{Fx, FxVec2};
 
-use crate::component::{Bounds, Component, ErasedStorage, Storage};
+use crate::component::{Bounds, Component, ErasedStorage, Seen, Storage, next_stamp};
 use crate::object::{GameObject, ObjectId, Transform};
 use crate::reflect::Reflect;
 use crate::registry::ComponentInfo;
@@ -34,6 +34,11 @@ pub struct Scene {
     /// Shared twice over: the table, and each slot, so a snapshot copies
     /// only the slots changed after it.
     slots: Arc<Vec<Arc<Slot>>>,
+    /// For each slot, a value that changes whenever its object may have:
+    /// see [`Scene::object_stamps`]. Not content.
+    stamps: Arc<Vec<u64>>,
+    /// The newest of `stamps`, or 0.
+    newest: u64,
     /// Free slot indices, highest first: the last (lowest) is reused
     /// first, so objects spawned one after another get ascending ids and
     /// iterate in the order they were made.
@@ -60,17 +65,22 @@ impl Hash for Scene {
     }
 }
 
+/// Quick for a scene and a clone of it: only the objects and storages one of
+/// them has changed since are compared.
 impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
-        fn filled(s: &Scene) -> Vec<(&'static str, &dyn ErasedStorage)> {
-            s.components.iter().filter(|(_, c)| c.len() > 0).map(|(n, c)| (*n, &**c)).collect()
+        fn filled(s: &Scene) -> Vec<&(&'static str, Arc<dyn ErasedStorage>)> {
+            s.components.iter().filter(|(_, c)| c.len() > 0).collect()
         }
         let (a, b) = (filled(self), filled(other));
         self.slots == other.slots
             && self.free == other.free
             && self.roots == other.roots
             && a.len() == b.len()
-            && a.iter().zip(&b).all(|((na, sa), (nb, sb))| na == nb && sa.eq_dyn(*sb))
+            && a.iter().zip(&b).all(|((na, sa), (nb, sb))| {
+                // Still shared by both, as after a clone: nothing to compare.
+                na == nb && (Arc::ptr_eq(sa, sb) || sa.eq_dyn(&**sb))
+            })
     }
 }
 
@@ -93,7 +103,8 @@ impl Scene {
 
     /// Live objects.
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.object.is_some()).count()
+        // Every empty slot is free.
+        self.slots.len() - self.free.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -105,12 +116,51 @@ impl Scene {
         self.revision
     }
 
+    /// For each object, at its id's `index`: a value that changes whenever
+    /// it was spawned, despawned or borrowed mutably (its parent, children,
+    /// active flag, name or 2D transform may have changed), and never comes
+    /// back. Components have [`Scene::content_stamp`]. Tells a renderer
+    /// which objects to look at again when [`Scene::revision`] has moved.
+    pub fn object_stamps(&self) -> &[u64] {
+        &self.stamps
+    }
+
+    /// A value that changes whenever any of [`Scene::object_stamps`] does,
+    /// and never comes back.
+    pub fn objects_stamp(&self) -> u64 {
+        self.newest
+    }
+
+    /// Gives the slot at `index` a new stamp.
+    fn touch(&mut self, index: usize) {
+        let stamps = Arc::make_mut(&mut self.stamps);
+        if stamps.len() <= index {
+            stamps.resize_with(index + 1, next_stamp);
+        }
+        self.newest = next_stamp();
+        stamps[index] = self.newest;
+    }
+
     /// A value that changes whenever any `T` in the scene may have changed
     /// (and never comes back), or 0 if the scene has never had a `T`. With
     /// [`Scene::revision`], lets a renderer keep what it worked out from
     /// these components until they change.
     pub fn content_stamp<T: Component>(&self) -> u64 {
         self.typed_index::<T>().map_or(0, |i| self.components[i].1.stamp())
+    }
+
+    /// Calls `changed` with each object whose `T` was added, removed or may
+    /// have been written since `seen` was last given here (with this scene
+    /// or any other), in id order, and brings `seen` up to date. Whether
+    /// any was added or removed. For keeping something worked out from many
+    /// components while a few of them change.
+    pub fn changes<T: Component>(&self, seen: &mut Seen, changed: impl FnMut(ObjectId)) -> bool {
+        seen.update(self.storage::<T>(), changed)
+    }
+
+    /// Every object with a `T`, active or not, by id.
+    pub fn ids_with<T: Component>(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.storage::<T>().into_iter().flat_map(|s| s.items.iter().map(|(id, _)| *id))
     }
 
     /// Whether `id` names a live object (not a despawned one, nor whatever
@@ -124,10 +174,16 @@ impl Scene {
         slot.object.as_ref().filter(|_| slot.generation == id.generation)
     }
 
+    /// The object whose id has this `index`, if there is one now.
+    pub fn object_in_slot(&self, index: usize) -> Option<&GameObject> {
+        self.slots.get(index)?.object.as_ref()
+    }
+
     pub fn object_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
         self.contains(id).then_some(())?;
         // It may become active: count it as a structural change.
         self.revision += 1;
+        self.touch(id.index as usize);
         Arc::make_mut(&mut Arc::make_mut(&mut self.slots)[id.index as usize]).object.as_mut()
     }
 
@@ -252,6 +308,8 @@ impl Scene {
 
     fn allocate(&mut self, object: GameObject) -> ObjectId {
         self.revision += 1;
+        let index = self.free.last().map_or(self.slots.len(), |&i| i as usize);
+        self.touch(index);
         let slots = Arc::make_mut(&mut self.slots);
         match self.free.pop() {
             Some(index) => {
@@ -287,6 +345,9 @@ impl Scene {
                     storage.remove(*d);
                 }
             }
+        }
+        for d in &doomed {
+            self.touch(d.index as usize);
         }
         let slots = Arc::make_mut(&mut self.slots);
         for d in doomed.iter().rev() {
@@ -537,7 +598,7 @@ impl Scene {
     pub fn get_mut<T: Component>(&mut self, id: ObjectId) -> Option<&mut T> {
         let i = self.typed_index::<T>()?;
         let at = downcast::<T>(&*self.components[i].1).find(id).ok()?;
-        Some(&mut downcast_mut::<T>(unique(&mut self.components[i].1)).items[at].1)
+        Some(downcast_mut::<T>(unique(&mut self.components[i].1)).at_mut(at))
     }
 
     /// How many objects have a `T` (active or not).
@@ -560,7 +621,7 @@ impl Scene {
         let index = self.typed_index::<T>();
         let Scene { slots, components, .. } = self;
         let items = match index {
-            Some(i) => &mut downcast_mut::<T>(unique(&mut components[i].1)).items[..],
+            Some(i) => downcast_mut::<T>(unique(&mut components[i].1)).all_mut(),
             None => &mut [][..],
         };
         let slots = &**slots;
@@ -601,8 +662,8 @@ impl Scene {
             (&mut hi[0].1, &mut lo[ib].1)
         };
         Join2 {
-            a: downcast_mut::<A>(unique(sa)).items.iter_mut().peekable(),
-            b: downcast_mut::<B>(unique(sb)).items.iter_mut().peekable(),
+            a: downcast_mut::<A>(unique(sa)).all_mut().iter_mut().peekable(),
+            b: downcast_mut::<B>(unique(sb)).all_mut().iter_mut().peekable(),
             slots,
         }
     }
@@ -662,8 +723,9 @@ impl Scene {
         active: bool,
         transform: Transform,
     ) {
-        let slots = Arc::make_mut(&mut self.slots);
         let index = id.index as usize;
+        self.touch(index);
+        let slots = Arc::make_mut(&mut self.slots);
         if slots.len() <= index {
             slots.resize(index + 1, Arc::new(Slot { generation: 0, object: None }));
         }
@@ -768,7 +830,7 @@ macro_rules! query_tuple {
                 #[allow(non_snake_case)]
                 let [$($t),+] = stores;
                 ($(ComponentViewMut {
-                    items: &mut downcast_mut::<$t>(unique(&mut $t.1)).items,
+                    items: downcast_mut::<$t>(unique(&mut $t.1)).all_mut(),
                     slots: &scene.slots,
                 },)+)
             }

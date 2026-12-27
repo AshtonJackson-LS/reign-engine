@@ -35,7 +35,7 @@ use reign::physics::shape3d::{self, Shape3D};
 use reign::scene::{Component, ObjectId, Reflect, Scene};
 use serde::{Deserialize, Serialize};
 
-use super::{Collider, GRAVITY, Rigidbody3D, ancestors, frame, gather, split, surface, times};
+use super::{Collider, GRAVITY, Rigidbody3D, ancestors, colliders3d, frame, split, surface, times};
 use crate::physics::BodyType;
 use crate::scene3d::Transform3D;
 use crate::{Ctx, CtxExt, Message};
@@ -239,7 +239,7 @@ fn set_world(scene: &mut Scene, id: ObjectId, at: P3) {
     crate::script3d::set_position(scene, id, (P3::from_fx(own) + d).to_fx());
 }
 
-/// A controller's capsule as a collider, for [`gather`].
+/// A controller's capsule as a collider, for [`colliders3d`].
 pub(super) fn collider(scene: &Scene, id: ObjectId, c: &CharacterController3D) -> Collider {
     Collider {
         id,
@@ -289,11 +289,13 @@ impl Mover {
     fn new(scene: &Scene, id: ObjectId, c: &CharacterController3D, motion: P3, reach: P) -> Self {
         let me = collider(scene, id, c);
         let bounds = me.shape.aabb().swept(motion).grown(reach + ONE / 8);
-        let others = gather(scene)
-            .into_iter()
-            .filter(|o| o.id != id && !o.surface.trigger && me.meets(o))
-            .filter(|o| o.shape.aabb().overlaps(&bounds))
-            .collect();
+        let others = colliders3d::with(scene, |all| {
+            all.near(&bounds)
+                .filter(|o| o.id != id && !o.surface.trigger && me.meets(o))
+                .filter(|o| o.shape.aabb().overlaps(&bounds))
+                .cloned()
+                .collect()
+        });
         let step = precise::from_fx(c.step_offset).max(0) + precise::from_fx(c.skin_width).max(0);
         let room = (c.radius_p() / 2).max(ONE / 64);
         Mover { me, others, cos_limit: c.cos_limit(), room, step }
@@ -592,15 +594,8 @@ pub(crate) fn carry(scene: &mut Scene) {
 /// The first static collider or terrain a ray meets (not triggers, nor
 /// anything that moves), as a distance: what pulls the camera in.
 fn scenery_ray(scene: &Scene, from: P3, dir: P3, max: P) -> Option<P> {
-    gather(scene)
-        .iter()
-        .filter(|c| !c.surface.trigger && !c.moves)
-        .filter_map(|c| match &c.field {
-            Some(f) => f.raycast(from, dir, max),
-            None => shape3d::raycast(&c.shape, from, dir, max),
-        })
-        .map(|(t, _)| t)
-        .min()
+    let still = |c: &Collider| !c.surface.trigger && !c.moves;
+    colliders3d::with(scene, |all| all.ray(from, dir, max, still)).map(|(t, ..)| t)
 }
 
 /// Whether the project has an input action called `name`.

@@ -30,7 +30,7 @@ pub mod reflect;
 mod registry;
 mod scene;
 
-pub use component::{Bounds, Component};
+pub use component::{Bounds, Component, Seen};
 pub use file::SceneError;
 pub use gizmos::{GizmoLine, Gizmos};
 pub use object::{GameObject, ObjectId, Transform};

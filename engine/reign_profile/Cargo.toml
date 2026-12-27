@@ -1,0 +1,8 @@
+[package]
+name = "reign_profile"
+description = "Where a frame's time goes: named scopes, counted per frame, with no cost when off"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

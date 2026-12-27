@@ -39,6 +39,7 @@ cargo run --bin <crate>-editor -- . --describe        # components, fields, defa
 cargo run --bin <crate>-editor -- . --simulate 240    # play 2 seconds, print every object
 cargo run --bin <crate>-editor -- . --new-scene scenes/level2.scene.ron   # a new scene with a camera
 cargo run --bin <crate>-editor -- . --simulate 240 --screenshot shot.png  # ...and a picture of the end
+cargo run --bin <crate>-editor -- . --play --profile frames.json --ticks 600-1800  # is it slow? opens the window, says where the time goes
 cargo run --bin <crate>-editor -- . --spawn Coin --set "Coin.position=(120, 40)" --set Coin.BoxCollider.is_trigger=true
 ```
 
@@ -184,7 +185,9 @@ A scene is RON. Objects are listed parents before children.
   top-left corner. `align` is `Left`, `Center` or `Right`. `effect: Shadow`
   or `effect: Outline` (in `effect_color`, black by default) keeps it
   readable over busy backgrounds.
-- UI: a `Canvas` object (`render_mode: ScreenOverlay` covers the window)
+- UI: a `Canvas` object (`render_mode: ScreenOverlay` covers the window,
+  scaled so its `reference` of 640x360 fits it; on an ultrawide the extra
+  width goes to the sides, so anchor HUD elements to the edges)
   holds elements, each with a `RectTransform` (`anchor_min`, `anchor_max`,
   `pivot`: fractions; `position`, `size`: canvas pixels from the anchors)
   and any of `UiImage` (`sheet`, `sprite`, `color`, 9-slice `slice: (8, 8,
@@ -271,7 +274,9 @@ A scene is RON. Objects are listed parents before children.
   Spot, color: (r: 255, g: 220, b: 180, a: 255), intensity: "3", range: "8", angle: "40")`
   beside a `Transform3D` is a point or spot light (a spot shines down -z).
   `"Environment3D": ()` gives a sky gradient background and lighting; with
-  `ambient_occlusion: true` (and `ao_radius`, `ao_intensity`) creases and contact points darken. Up to 1024 lights a
+  `ambient_occlusion: true` (and `ao_radius`, `ao_intensity`) creases and contact points darken.
+  A `Camera3D`'s `render_scale` (25 to 100 percent) draws the world smaller and enlarges it,
+  the quickest way to ease the GPU; the UI stays sharp. Up to 1024 lights a
   frame, shaded per cluster of the view (Forward+), so many small lights are cheap.
   For a walking 3D player with no code: GameObject > 3D Object > Character > Third Person Player
   (`PlayerController3D`). In code, `ctx.move_character3d(me, motion)` / `ctx.simple_move3d(me,

@@ -430,3 +430,12 @@ fn a_big_bake_and_a_long_path_are_quick() {
     assert!(path.len() >= 8, "it zig-zags through the gaps: {}", path.len());
     assert!(baked.as_secs_f32() < 2.0 && found.as_secs_f32() < 1.0);
 }
+
+#[test]
+fn a_path_within_one_cell_is_just_its_ends() {
+    let (scene, _) = level();
+    let (a, b) = (v3(2.02, 0.0, 2.02), v3(2.05, 0.0, 2.04));
+    let path = navmesh::find_path(&scene, a, b).expect("there is a way");
+    assert_eq!(path.len(), 2, "{path:?}");
+    assert_eq!(navmesh::find_path(&scene, a, a).expect("already there").len(), 2);
+}

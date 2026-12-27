@@ -210,7 +210,13 @@ pub struct ProjectState {
     pub make_prefab: Option<(reign_scene::ObjectId, String)>,
     /// What happened, for the toolbar's status.
     pub status: Option<String>,
+    /// The project's assets and folders, and the database's generation they
+    /// were listed at.
+    listed: Option<(u64, Arc<Listing>)>,
 }
+
+/// Every asset and every folder.
+type Listing = (Vec<AssetInfo>, Vec<String>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -506,15 +512,23 @@ pub fn project(ui: &mut Ui, db: &AssetDb, state: &mut ProjectState) {
             ui.visuals().strong_text_color(),
         );
     }
-    let assets = db.assets();
-    let folders = db.folders();
+    let generation = db.generation();
+    let listed = match &state.listed {
+        Some((of, listed)) if *of == generation => Arc::clone(listed),
+        _ => {
+            let listed = Arc::new((db.assets(), db.folders()));
+            state.listed = Some((generation, Arc::clone(&listed)));
+            listed
+        }
+    };
+    let (assets, folders) = &*listed;
     egui::Panel::left("project folders").resizable(true).default_size(170.0).show(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            folder_tree(ui, db, state, &folders, "");
+            folder_tree(ui, db, state, folders, "");
         });
     });
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        grid(ui, db, state, &assets, &folders);
+        grid(ui, db, state, assets, folders);
     });
     confirm_delete(ui, db, state);
 }

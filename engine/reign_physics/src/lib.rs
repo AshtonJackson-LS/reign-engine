@@ -5,7 +5,8 @@
 //! through thin geometry and results are exact on every machine.
 //!
 //! For 3D, [`precise`] has 16-bit fixed point for what one tick does to a
-//! body, and [`shape3d`] the shapes, their overlaps and raycasts.
+//! body, [`shape3d`] the shapes, their overlaps and raycasts, and [`tree3d`]
+//! the quick way to the few of many shapes that could meet something.
 
 mod aabb;
 mod body;
@@ -13,6 +14,7 @@ mod platform;
 pub mod precise;
 pub mod shape3d;
 mod tilemap;
+pub mod tree3d;
 
 pub use aabb::Aabb;
 pub use body::Body;
