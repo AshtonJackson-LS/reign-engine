@@ -11,6 +11,7 @@
 //! state, so a rollback shows as a small correction, not a stall.
 
 pub mod lobby;
+mod local;
 pub mod sim_net;
 pub mod transport;
 
@@ -27,6 +28,7 @@ use reign_core::{InputFrame, TICK_HZ};
 pub use ggrs::UdpNonBlockingSocket as Udp;
 pub use ggrs::{GgrsError, GgrsEvent, Message, NonBlockingSocket, SessionState};
 pub use lobby::{Lobby, Match};
+pub use local::LocalUdp;
 pub use transport::{Routed, Transport};
 
 /// A deterministic game state that can be rolled back.
@@ -73,6 +75,14 @@ pub type Session<S> = P2PSession<Net<S>>;
 pub fn udp(port: u16) -> Result<Udp, GgrsError> {
     Udp::bind_to_port(port).map_err(|e| GgrsError::InvalidRequest {
         info: format!("could not open UDP port {port}: {e}"),
+    })
+}
+
+/// Opens a UDP socket on `port` that only this machine can reach, for
+/// [`start`]. Tests use it: a firewall has nothing to ask about.
+pub fn local_udp(port: u16) -> Result<LocalUdp, GgrsError> {
+    LocalUdp::bind(port).map_err(|e| GgrsError::InvalidRequest {
+        info: format!("could not open local UDP port {port}: {e}"),
     })
 }
 

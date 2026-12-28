@@ -1,5 +1,5 @@
 //! Persistent LAN lobby with ready states and a host-controlled mesh handoff.
-use crate::{GgrsError, Seat, Session, Simulation, connect};
+use crate::{GgrsError, Seat, Session, Simulation, connect, local_udp};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ struct Peer {
 }
 pub struct Lobby {
     socket: UdpSocket,
+    /// Reachable from this machine only, as the session it starts will be.
+    local: bool,
     port: u16,
     host: Option<SocketAddr>,
     tag: Vec<u8>,
@@ -45,17 +47,27 @@ pub struct Lobby {
 }
 impl Lobby {
     pub fn host(port: u16, tag: &str) -> io::Result<Self> {
-        Self::open(port, None, tag)
+        Self::open(Ipv4Addr::UNSPECIFIED, port, None, tag)
     }
     pub fn join(host: SocketAddr, tag: &str) -> io::Result<Self> {
-        Self::open(0, Some(host), tag)
+        Self::open(Ipv4Addr::UNSPECIFIED, 0, Some(host), tag)
     }
-    fn open(port: u16, host: Option<SocketAddr>, tag: &str) -> io::Result<Self> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+    /// [`Lobby::host`] for tests: only this machine can reach it, so a
+    /// firewall has nothing to ask about. Guests use [`Lobby::join_local`].
+    pub fn host_local(port: u16, tag: &str) -> io::Result<Self> {
+        Self::open(Ipv4Addr::LOCALHOST, port, None, tag)
+    }
+    /// [`Lobby::join`] for a [`Lobby::host_local`] lobby.
+    pub fn join_local(host: SocketAddr, tag: &str) -> io::Result<Self> {
+        Self::open(Ipv4Addr::LOCALHOST, 0, Some(host), tag)
+    }
+    fn open(ip: Ipv4Addr, port: u16, host: Option<SocketAddr>, tag: &str) -> io::Result<Self> {
+        let socket = UdpSocket::bind((ip, port))?;
         socket.set_nonblocking(true)?;
         let port = socket.local_addr()?.port();
         Ok(Self {
             socket,
+            local: ip.is_loopback(),
             port,
             host,
             tag: tag.as_bytes().to_vec(),
@@ -303,8 +315,13 @@ impl Lobby {
         let _ = self.socket.send_to(&packet, to);
     }
     pub fn start<S: Simulation>(self, found: &Match) -> Result<Session<S>, GgrsError> {
+        let local = self.local;
         drop(self);
-        connect(found.port, &found.seats)
+        if local {
+            crate::start(local_udp(found.port)?, &found.seats)
+        } else {
+            connect(found.port, &found.seats)
+        }
     }
 }
 impl Drop for Lobby {
@@ -362,9 +379,9 @@ mod tests {
     }
     #[test]
     fn party_waits_for_readiness_and_explicit_host_launch() {
-        let mut host = Lobby::host(0, "test").unwrap();
+        let mut host = Lobby::host_local(0, "test").unwrap();
         let mut guests: Vec<_> =
-            (0..3).map(|_| Lobby::join(address(&host), "test").unwrap()).collect();
+            (0..3).map(|_| Lobby::join_local(address(&host), "test").unwrap()).collect();
         host.toggle_ready();
         pump(&mut host, &mut guests);
         assert_eq!(host.players(), 4);
@@ -413,8 +430,8 @@ mod tests {
     }
     #[test]
     fn changing_character_revokes_ready_and_updates_the_host_manifest() {
-        let mut host = Lobby::host(0, "test").unwrap();
-        let mut guests = vec![Lobby::join(address(&host), "test").unwrap()];
+        let mut host = Lobby::host_local(0, "test").unwrap();
+        let mut guests = vec![Lobby::join_local(address(&host), "test").unwrap()];
         host.toggle_ready();
         guests[0].toggle_ready();
         pump(&mut host, &mut guests);
@@ -430,10 +447,10 @@ mod tests {
 
     #[test]
     fn leaving_and_host_closure_update_the_lobby() {
-        let mut host = Lobby::host(0, "test").unwrap();
+        let mut host = Lobby::host_local(0, "test").unwrap();
         let mut guests = vec![
-            Lobby::join(address(&host), "test").unwrap(),
-            Lobby::join(address(&host), "test").unwrap(),
+            Lobby::join_local(address(&host), "test").unwrap(),
+            Lobby::join_local(address(&host), "test").unwrap(),
         ];
         pump(&mut host, &mut guests);
         drop(guests.pop());
@@ -456,8 +473,8 @@ mod tests {
     }
     #[test]
     fn expired_peer_is_removed_before_launch_and_fails_during_launch() {
-        let mut host = Lobby::host(0, "test").unwrap();
-        let mut guests = vec![Lobby::join(address(&host), "test").unwrap()];
+        let mut host = Lobby::host_local(0, "test").unwrap();
+        let mut guests = vec![Lobby::join_local(address(&host), "test").unwrap()];
         pump(&mut host, &mut guests);
         assert_eq!(host.poll(Instant::now() + TIMEOUT), Status::Waiting);
         assert_eq!(host.players(), 1);
@@ -470,8 +487,8 @@ mod tests {
     }
     #[test]
     fn incompatible_or_unrelated_packets_cannot_join_or_start() {
-        let mut host = Lobby::host(0, "v1").unwrap();
-        let mut guest = Lobby::join(address(&host), "v2").unwrap();
+        let mut host = Lobby::host_local(0, "v1").unwrap();
+        let mut guest = Lobby::join_local(address(&host), "v2").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             assert!(Instant::now() < deadline, "incompatible version was not rejected");
@@ -481,7 +498,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mut guest = Lobby::join(address(&host), "v1").unwrap();
+        let mut guest = Lobby::join_local(address(&host), "v1").unwrap();
         assert_eq!(guest.receive(b"random bytes", address(&host), Instant::now()), None);
         assert_eq!(guest.players(), 1);
     }
